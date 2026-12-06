@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 const runtime = process.env.GEMINI_CHAN_DATA_DIR || join(homedir(), '.antigravity-gemini-chan');
 export const hookStatePath = join(runtime, 'state.json');
 export const settingsPath = join(runtime, 'settings.json');
+export const customQuotesPath = join(runtime, 'custom-quotes.json');
 
 export function readJson(path) {
   try {

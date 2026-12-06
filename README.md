@@ -16,13 +16,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/gemini-chan-preview.gif" width="520" alt="Gemini-chan cycles through all ten animated states" />
+  <img src="docs/images/gemini-chan-preview.gif" width="520" alt="Gemini-chan cycles through all 18 animated states" />
 </p>
 
 ## Highlights
 
 - **Native Antigravity plugin.** Uses Antigravity’s official plugin format with `plugin.json`, six lifecycle hooks in `hooks.json`, and an auxiliary-pane sidecar. Gemini-chan is an unofficial fan project.
-- **10 original 2D anime chibi states.** Twenty transparent RGBA frames take her from a quiet idle to a full-blown quota celebration.
+- **18 animated states.** 36 original 2D chibi frames cover work, reactions, and downtime.
+- **156 randomized quotes and 4 comic bubble styles.** Speech, thought, burst, and love bubbles match the current pose. Gemini-chan draws a fresh line on state changes and at randomized intervals. Add your own lines through `custom-quotes.json`.
 - **A pet you can actually pet.** Left-click for a reaction, right-click for the action menu, or click her speech bubble for another line. Pin a favorite pose and switch back to **Auto** whenever you like.
 - **Live model quota in the pane.** The built-in monitor reads the local Antigravity language server’s `GetUserStatus` and shows remaining quota and reset times when available. No extra plugin is needed.
 - **Zero npm packages and zero prompt context.** The Node.js runtime and Antigravity’s bundled sidecar SDK handle the work. Pet updates stay out of the model context.
@@ -75,28 +76,51 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 The scripts copy the plugin to `~/.gemini/config/plugins/gemini-chan/` on macOS and Linux, or `%USERPROFILE%\.gemini\config\plugins\gemini-chan\` on Windows. To update, pull the latest changes and rerun the installer. Restart Antigravity after installing or updating.
 
-## All 10 States Showcase
+## All 18 States
 
-![A five-by-two grid of Gemini-chan’s ten illustrated states](docs/images/states-showcase.png)
+![A six-by-three grid of Gemini-chan’s 18 illustrated states](docs/images/states-showcase.png)
 
 | State | When you’ll see it in Auto |
 | --- | --- |
 | `idle` | Gemini-chan is ready for the next task. |
 | `thinking` | The agent starts working out what to do. |
 | `coding` | The agent writes or edits files. |
-| `reading` | The agent reads files, lists directories, or searches. |
+| `reading` | The agent reads files or lists directories. |
 | `running` | A command or another execution tool is running. |
 | `done` | The turn finishes successfully. |
 | `error` | A tool fails or the turn stops early. |
-| `low_quota` | A tracked model pool has less than 25% remaining and the agent is idle. |
+| `low_quota` | A tracked model pool has less than 25% remaining and the agent is idle and awake. |
 | `petting` | You left-click Gemini-chan. |
 | `reset_hype` | A previously low model pool refills to 90% or more. |
+| `searching` | The agent uses a search, find, grep, web, fetch, or similar lookup tool. |
+| `sweat` | The agent starts at least four tools within 15 seconds in the same conversation. |
+| `sleeping` | The pane has been idle for five minutes without agent activity or interaction. |
+| `coffee`, `proud`, `music`, `waiting`, `magic` | With **Ambient Chatter** on, idle periods can trigger one of these poses at random. |
+
+**Ambient Chatter** is on by default. Open **Actions** to toggle idle pose rotation and ambient quotes. The bubble draws another line every 18–26 seconds while visible. Click it or choose **Next Quote** to advance immediately.
+
+## Adding Your Own Quotes
+
+Create `custom-quotes.json` in `~/.antigravity-gemini-chan/` on macOS or Linux, or in `%USERPROFILE%\.antigravity-gemini-chan\` on Windows. If you set `GEMINI_CHAN_DATA_DIR`, use that folder. Each `states` key is an action ID, and `ambient` supplies extra idle chatter. Either section can be omitted.
+
+```json
+{
+  "states": {
+    "coffee": ["One espresso. Then we ship."],
+    "petting": ["Okay, one more headpat."]
+  },
+  "ambient": ["My build is purr-fect."]
+}
+```
+
+The sidecar merges these lines with the built-in pools and skips duplicates and blank entries. Reopen the pane to load your edits.
 
 ## Adding Your Own States
 
 1. Put two transparent PNGs in [`assets/states/`](assets/states/), ideally on matching 512 × 512 canvases so the pose stays aligned.
-2. Add an object to [`sidecars/gemini_chan/actions.json`](sidecars/gemini_chan/actions.json). Use a unique `id`, a menu `label`, a `work` or `reaction` group, an `icon`, the frame delay in milliseconds (`frameMs`), the two filenames in `frames`, and one or more speech lines in `quotes`.
-3. Reinstall from your local copy and restart Antigravity. Pick your new state in the right-click menu. Automatic triggers are defined by the plugin code.
+2. Add an object to [`sidecars/gemini_chan/actions.json`](sidecars/gemini_chan/actions.json). Use a unique `id`, a menu `label`, a `work`, `reaction`, or `vibe` group, an `icon`, the frame delay in milliseconds (`frameMs`), and two filenames in `frames`. Set `bubbleStyle` to `speech`, `thought`, `burst`, or `love`. Add `"idleAmbient": true` to include the pose in idle rotation.
+3. Add lines under the new ID in `custom-quotes.json` or in the bundled [`quotes.json`](sidecars/gemini_chan/quotes.json).
+4. Reinstall from your local copy and restart Antigravity. Pick your new state in the right-click menu.
 
 ## Series Links
 

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createIdleCycle } from '../sidecars/gemini_chan/idle.mjs';
+import { createQuotePicker, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
 import { countRunning, emptyQuota, parseQuota, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 
@@ -48,20 +50,115 @@ test('all six lifecycle handlers use the documented flat and matcher formats', (
   }
 });
 
-test('actions declare the ten built-in IDs, unique frames and short quotes', () => {
-  const actions = read('sidecars/gemini_chan/actions.json');
-  assert.deepEqual(actions.map(action => action.id), [
-    'idle', 'thinking', 'coding', 'reading', 'running', 'done',
-    'error', 'low_quota', 'petting', 'reset_hype'
-  ]);
+const actions = read('sidecars/gemini_chan/actions.json');
+const quotes = read('sidecars/gemini_chan/quotes.json');
+const originalIds = [
+  'idle', 'thinking', 'coding', 'reading', 'running', 'done',
+  'error', 'low_quota', 'petting', 'reset_hype'
+];
+const additions = [
+  ['searching', 'work', 'Searching', '⌕'],
+  ['sweat', 'work', 'Crunching', '⚡'],
+  ['sleeping', 'vibe', 'Napping', '☾'],
+  ['coffee', 'vibe', 'Coffee Break', '☕'],
+  ['proud', 'vibe', 'Smug SOTA', '★'],
+  ['music', 'vibe', 'Vibing', '♪'],
+  ['waiting', 'vibe', 'Waiting', '◔'],
+  ['magic', 'vibe', 'Starlight Cast', '✦']
+];
+const ids = [...originalIds, ...additions.map(([id]) => id)];
+
+test('all 18 actions declare valid groups, frames and bubble styles', () => {
+  assert.deepEqual(actions.map(action => action.id), ids);
+  const stateDir = join(root, 'assets/states');
+  assert.deepEqual(readdirSync(stateDir).filter(file => file.endsWith('.png')).sort(),
+    actions.flatMap(action => action.frames).sort());
+  assert.deepEqual(actions.slice(originalIds.length).map(({ id, group, label, icon }) => [id, group, label, icon]),
+    additions);
+  assert.deepEqual(actions.filter(action => action.idleAmbient).map(action => action.id),
+    ['coffee', 'proud', 'music', 'waiting', 'magic']);
+  const styles = {
+    thinking: 'thought', sleeping: 'thought', error: 'burst', reset_hype: 'burst',
+    sweat: 'burst', proud: 'burst', magic: 'burst', petting: 'love'
+  };
   for (const [index, action] of actions.entries()) {
-    assert.equal(action.group, index < 6 ? 'work' : 'reaction');
+    if (index < originalIds.length) assert.equal(action.group, index < 6 ? 'work' : 'reaction');
     assert.ok(action.label && action.icon);
     assert.equal(action.frameMs, 450);
     assert.deepEqual(action.frames, [action.id + '_01.png', action.id + '_02.png']);
-    assert.ok(action.quotes.length >= 3 && action.quotes.length <= 5);
-    assert.ok(action.quotes.every(quote => typeof quote === 'string' && quote.length <= 80));
+    assert.equal(action.bubbleStyle, styles[action.id] || 'speech');
+    for (const frame of action.frames) {
+      const png = readFileSync(join(stateDir, frame));
+      assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', frame);
+      assert.equal(png.subarray(12, 16).toString(), 'IHDR', frame);
+      assert.equal(png.readUInt32BE(16), 512, frame);
+      assert.equal(png.readUInt32BE(20), 512, frame);
+      assert.equal(png[25], 6, `${frame} must be RGBA`);
+    }
   }
+});
+
+test('quotes.json provides eight short lines per state and twelve ambient lines', () => {
+  assert.deepEqual(Object.keys(quotes.states), ids);
+  assert.ok(Object.values(quotes.states).every(lines => lines.length === 8));
+  assert.equal(quotes.ambient.length, 12);
+  const all = [...Object.values(quotes.states).flat(), ...quotes.ambient];
+  assert.equal(new Set(all).size, 156);
+  assert.ok(all.every(line => typeof line === 'string' && line === line.trim() && line.length <= 80));
+  assert.deepEqual(mergeQuotes(ids, quotes, null), quotes);
+});
+
+test('custom quotes extend known pools and ignore malformed or repeated entries', () => {
+  const custom = {
+    states: {
+      idle: ['  Fresh line. ', quotes.states.idle[0], ' ', null],
+      thinking: 'Not an array',
+      unknown: ['No corresponding action']
+    },
+    ambient: ['Fresh ambient line.', quotes.ambient[0]]
+  };
+  const merged = mergeQuotes(ids, quotes, custom);
+  assert.deepEqual(merged.states.idle, [...quotes.states.idle, 'Fresh line.']);
+  assert.deepEqual(merged.states.thinking, quotes.states.thinking);
+  assert.equal(merged.states.unknown, undefined);
+  assert.deepEqual(merged.ambient, [...quotes.ambient, 'Fresh ambient line.']);
+});
+
+test('quote bags exhaust each state independently without repeating at refill', () => {
+  const pick = createQuotePicker(quotes, () => 0);
+  let seen = [];
+  for (let index = 0; index < 8; index++) {
+    seen.push(pick('coding'));
+    assert.ok(quotes.states.thinking.includes(pick('thinking')));
+  }
+  assert.deepEqual(new Set(seen), new Set(quotes.states.coding));
+  assert.notEqual(pick('coding'), seen.at(-1));
+
+  const rolls = [0.99, 0.99, 0.5, 0];
+  const boundary = createQuotePicker({ states: { idle: ['A', 'B', 'C'] }, ambient: [] },
+    () => rolls.shift());
+  assert.equal(boundary('idle'), 'A');
+  assert.equal(boundary('idle'), 'B');
+  assert.equal(boundary('idle'), 'C');
+  assert.notEqual(boundary('idle'), 'C');
+});
+
+test('ambient and idle bags avoid shared lines in consecutive draws', () => {
+  const pick = createQuotePicker({ states: { idle: ['Same', 'Idle'] }, ambient: ['Same'] }, () => 0);
+  assert.deepEqual([pick('idle'), pick('idle'), pick('idle'), pick('idle', false), pick('idle', false)],
+    ['Same', 'Idle', 'Same', 'Idle', 'Same']);
+});
+
+test('Auto idle rotates briefly, naps at five minutes and wakes with activity', () => {
+  const idle = createIdleCycle(actions, () => 0);
+  const activity = 100;
+  assert.equal(idle(activity + 44_999, activity, true, false), 'idle');
+  assert.equal(idle(activity + 45_000, activity, true, false), 'coffee');
+  assert.equal(idle(activity + 53_000, activity, true, false), 'idle');
+  assert.equal(idle(activity + 98_000, activity, false, false), 'idle');
+  assert.equal(idle(activity + 299_999, activity, true, true), 'low_quota');
+  assert.equal(idle(activity + 300_000, activity, false, false), 'sleeping');
+  assert.equal(idle(activity + 300_001, activity + 300_001, true, false), 'idle');
 });
 
 function bridge(t) {
@@ -69,7 +166,7 @@ function bridge(t) {
   t.after(() => rmSync(runtime, { recursive: true, force: true }));
   const path = join(runtime, 'state.json');
 
-  return (event, fields = {}, invalidInput) => {
+  const hook = (event, fields = {}, invalidInput) => {
     const result = spawnSync(process.execPath, [join(root, 'scripts/hook-bridge.mjs')], {
       input: invalidInput ?? JSON.stringify({ conversationId: 'test-session', hookEventName: event, ...fields }),
       env: { ...process.env, GEMINI_CHAN_DATA_DIR: runtime },
@@ -82,6 +179,8 @@ function bridge(t) {
     assert.equal(result.stderr, '');
     return JSON.parse(readFileSync(path, 'utf8'));
   };
+  hook.seed = state => writeFileSync(path, JSON.stringify(state));
+  return hook;
 }
 
 test('hook lifecycle preserves work through the invocation and ends with six seconds of Done', t => {
@@ -108,13 +207,34 @@ test('tool groups include edits, reads, searches, shell, browser and subagents',
   const hook = bridge(t);
   const examples = {
     coding: ['write_file', 'edit_file', 'apply_edits', 'fast_apply_edits', 'CORTEX_STEP_TYPE_APPLY_PATCH'],
-    reading: ['read_file', 'view_file', 'search_web', 'batch_search', 'quick_outline', 'read_slices', 'list_dir', 'grep_search'],
+    reading: ['read_file', 'view_file', 'quick_outline', 'read_slices', 'list_dir'],
+    searching: ['search_web', 'batch_search', 'grep_search', 'find_files', 'glob', 'webfetch', 'query_index'],
     running: ['run_command', 'run_checks', 'invoke_subagent', 'browser_open'],
     thinking: ['set_task_status']
   };
   for (const [state, tools] of Object.entries(examples)) {
-    for (const name of tools) assert.equal(hook('PreToolUse', { toolCall: { name } }).state, state, name);
+    for (const name of tools) {
+      assert.equal(hook('PreToolUse', { conversationId: name, toolCall: { name } }).state, state, name);
+    }
   }
+});
+
+test('four tool starts in fifteen seconds trigger Crunching without counting completion hooks', t => {
+  const hook = bridge(t);
+  const fields = { toolCall: { name: 'search_index' } };
+  for (let index = 1; index <= 3; index++) {
+    assert.equal(hook('PreToolUse', fields).state, 'searching');
+    assert.equal(hook('PostToolUse', fields).recentTools.length, index);
+  }
+  const crunching = hook('PreToolUse', fields);
+  assert.equal(crunching.state, 'sweat');
+  assert.equal(hook('PostToolUse', fields).state, 'sweat');
+  assert.equal(hook('PostInvocation').state, 'sweat');
+  assert.equal(hook('PostToolUse', { ...fields, exitCode: 1 }).state, 'error');
+  assert.equal(hook('Stop').state, 'done');
+  hook.seed({ ...crunching, recentTools: crunching.recentTools.map(at => at - 15_000) });
+  assert.equal(hook('PreToolUse', fields).state, 'searching');
+  assert.equal(hook('PreToolUse', { ...fields, conversationId: 'a-different-session' }).recentTools.length, 1);
 });
 
 test('failed tools and canceled turns publish a bounded error reaction', t => {

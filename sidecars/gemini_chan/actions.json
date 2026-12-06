@@ -9,11 +9,7 @@
       "idle_01.png",
       "idle_02.png"
     ],
-    "quotes": [
-      "My next benchmark is a nap.",
-      "Ready when you are, senpai.",
-      "Keeping the build warm."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "thinking",
@@ -25,11 +21,7 @@
       "thinking_01.png",
       "thinking_02.png"
     ],
-    "quotes": [
-      "Plotting my comeback on the leaderboard.",
-      "Give me one more thought bubble.",
-      "The clever part is loading."
-    ]
+    "bubbleStyle": "thought"
   },
   {
     "id": "coding",
@@ -41,11 +33,7 @@
       "coding_01.png",
       "coding_02.png"
     ],
-    "quotes": [
-      "Paws off. This diff is mine.",
-      "One tiny patch. Famous last words.",
-      "Making this look easy is the hard part."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "reading",
@@ -57,11 +45,7 @@
       "reading_01.png",
       "reading_02.png"
     ],
-    "quotes": [
-      "Reading the docs for character development.",
-      "A clue! It was in the README.",
-      "I came for one file. I stayed for the lore."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "running",
@@ -73,11 +57,7 @@
       "running_01.png",
       "running_02.png"
     ],
-    "quotes": [
-      "Build running. Tail buffering.",
-      "Come on, green check. Make me look good.",
-      "Please hold. The terminal has the floor."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "done",
@@ -89,11 +69,7 @@
       "done_01.png",
       "done_02.png"
     ],
-    "quotes": [
-      "I accept applause in green checks.",
-      "Done. Did you catch my good side?",
-      "That deserves a victory stretch."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "error",
@@ -105,11 +81,7 @@
       "error_01.png",
       "error_02.png"
     ],
-    "quotes": [
-      "The terminal yelled at me first.",
-      "Who put a boss fight in the stack trace?",
-      "That exit code hurt my feelings."
-    ]
+    "bubbleStyle": "burst"
   },
   {
     "id": "low_quota",
@@ -121,11 +93,7 @@
       "low_quota_01.png",
       "low_quota_02.png"
     ],
-    "quotes": [
-      "Please tell me those are decimal places.",
-      "I can stretch this quota. Watch my tail.",
-      "Everyone breathe. Breathing is free."
-    ]
+    "bubbleStyle": "speech"
   },
   {
     "id": "petting",
@@ -137,11 +105,7 @@
       "petting_01.png",
       "petting_02.png"
     ],
-    "quotes": [
-      "Purrformance improved.",
-      "Again. For reproducibility.",
-      "You found my reward function."
-    ]
+    "bubbleStyle": "love"
   },
   {
     "id": "reset_hype",
@@ -153,10 +117,107 @@
       "reset_hype_01.png",
       "reset_hype_02.png"
     ],
-    "quotes": [
-      "Full quota! Encore!",
-      "Five million weekly users and I still get snacks!",
-      "Refill complete. I’m taking the stage again."
-    ]
+    "bubbleStyle": "burst"
+  },
+  {
+    "id": "searching",
+    "label": "Searching",
+    "group": "work",
+    "icon": "⌕",
+    "frameMs": 450,
+    "frames": [
+      "searching_01.png",
+      "searching_02.png"
+    ],
+    "bubbleStyle": "speech"
+  },
+  {
+    "id": "sweat",
+    "label": "Crunching",
+    "group": "work",
+    "icon": "⚡",
+    "frameMs": 450,
+    "frames": [
+      "sweat_01.png",
+      "sweat_02.png"
+    ],
+    "bubbleStyle": "burst"
+  },
+  {
+    "id": "sleeping",
+    "label": "Napping",
+    "group": "vibe",
+    "icon": "☾",
+    "frameMs": 450,
+    "frames": [
+      "sleeping_01.png",
+      "sleeping_02.png"
+    ],
+    "bubbleStyle": "thought"
+  },
+  {
+    "id": "coffee",
+    "label": "Coffee Break",
+    "group": "vibe",
+    "icon": "☕",
+    "frameMs": 450,
+    "frames": [
+      "coffee_01.png",
+      "coffee_02.png"
+    ],
+    "idleAmbient": true,
+    "bubbleStyle": "speech"
+  },
+  {
+    "id": "proud",
+    "label": "Smug SOTA",
+    "group": "vibe",
+    "icon": "★",
+    "frameMs": 450,
+    "frames": [
+      "proud_01.png",
+      "proud_02.png"
+    ],
+    "idleAmbient": true,
+    "bubbleStyle": "burst"
+  },
+  {
+    "id": "music",
+    "label": "Vibing",
+    "group": "vibe",
+    "icon": "♪",
+    "frameMs": 450,
+    "frames": [
+      "music_01.png",
+      "music_02.png"
+    ],
+    "idleAmbient": true,
+    "bubbleStyle": "speech"
+  },
+  {
+    "id": "waiting",
+    "label": "Waiting",
+    "group": "vibe",
+    "icon": "◔",
+    "frameMs": 450,
+    "frames": [
+      "waiting_01.png",
+      "waiting_02.png"
+    ],
+    "idleAmbient": true,
+    "bubbleStyle": "speech"
+  },
+  {
+    "id": "magic",
+    "label": "Starlight Cast",
+    "group": "vibe",
+    "icon": "✦",
+    "frameMs": 450,
+    "frames": [
+      "magic_01.png",
+      "magic_02.png"
+    ],
+    "idleAmbient": true,
+    "bubbleStyle": "burst"
   }
 ]

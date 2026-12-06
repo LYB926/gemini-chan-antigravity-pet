@@ -1,0 +1,198 @@
+{
+  "states": {
+    "idle": [
+      "My next benchmark is a nap.",
+      "Ready when you are, senpai.",
+      "Keeping the build warm.",
+      "I'm on standby. My tail is freelancing.",
+      "No tasks? Finally, a solo.",
+      "The sidebar is my dressing room.",
+      "Hmph. I saved you the good seat.",
+      "I've mastered doing nothing in O(1)."
+    ],
+    "thinking": [
+      "Plotting my comeback on the leaderboard.",
+      "Give me one more thought bubble.",
+      "The clever part is loading.",
+      "My ears move when the tokens get expensive.",
+      "Which branch has the better ending?",
+      "What if the bug has a second phase?",
+      "I need a whiteboard and one more whisker.",
+      "Senpai, this edge case has teeth."
+    ],
+    "coding": [
+      "Paws off. This diff is mine.",
+      "One tiny patch. Famous last words.",
+      "Making this look easy is the hard part.",
+      "This commit has choreography.",
+      "I put the braces where my paws can reach.",
+      "Senpai, your linter is heckling me.",
+      "I've cast a variable with a speaking role.",
+      "Even my TODOs have stage names."
+    ],
+    "reading": [
+      "Reading the docs for character development.",
+      "A clue! It was in the README.",
+      "I came for one file. I stayed for the lore.",
+      "Oh. That comment was a warning.",
+      "Three files in and I know everyone's grudges.",
+      "Who gave the config a tragic backstory?",
+      "These docs are older than my stage name.",
+      "The footnote has better lore than the main quest."
+    ],
+    "running": [
+      "Build running. Tail buffering.",
+      "Come on, green check. Make me look good.",
+      "Please hold. The terminal has the floor.",
+      "The compiler gets one solo. Then I'm up.",
+      "I'm watching stdout through my fingers.",
+      "That spinner owes me royalties.",
+      "The fans are spinning. Finally, a fan club.",
+      "I'm warming up my victory pose."
+    ],
+    "done": [
+      "I accept applause in green checks.",
+      "Done. Did you catch my good side?",
+      "That deserves a victory stretch.",
+      "Green lights. Cue my ending theme!",
+      "You may put my paw print on the release notes.",
+      "Good luck following that, regression suite.",
+      "Hmph. I rehearsed the little bow.",
+      "Tell the credits I did my own stunts."
+    ],
+    "error": [
+      "The terminal yelled at me first.",
+      "Who put a boss fight in the stack trace?",
+      "That exit code hurt my feelings.",
+      "Wait, that was the happy path?!",
+      "Who gave null a backstage pass?",
+      "The bug took a second health bar!",
+      "My ears heard the crash before I did.",
+      "The drumroll was a segfault."
+    ],
+    "low_quota": [
+      "Please tell me those are decimal places.",
+      "I can stretch this quota. Watch my tail.",
+      "Everyone breathe. Breathing is free.",
+      "My encore budget is one syllable.",
+      "Please put the tokens back in the bowl.",
+      "Can I pay for inference in photocards?",
+      "One more retry and I'm singing a cappella.",
+      "I just budgeted blinking."
+    ],
+    "petting": [
+      "Purrformance improved.",
+      "Again. For reproducibility.",
+      "You found my reward function.",
+      "H-hey. The left ear too.",
+      "One more, while the cameras are off.",
+      "You can keep my autograph. And my paw.",
+      "Fine. You're on the backstage list.",
+      "Bonus affection unlocked. Don't tell the linter."
+    ],
+    "reset_hype": [
+      "Full quota! Encore!",
+      "Five million weekly users and I still get snacks!",
+      "Refill complete. I’m taking the stage again.",
+      "My token bowl has a mountain in it!",
+      "Put the long version back on the setlist!",
+      "I can afford an intermission and an encore!",
+      "Look, senpai! All the little bars are green!",
+      "Somebody tell the expensive ideas to come back!"
+    ],
+    "searching": [
+      "If it exists, my whiskers will find it.",
+      "This is a codebase? I packed for a dungeon.",
+      "Grep, you're on backup vocals.",
+      "I can hear a stray config from three folders away.",
+      "One sec. The clue is hiding in a dotfile.",
+      "Found seven matches. Six are my own notes.",
+      "Mind the glob. It bites.",
+      "Every mystery has a strangely named folder."
+    ],
+    "sweat": [
+      "My paws need a thread pool!",
+      "I scheduled a break. It got preempted.",
+      "Someone fan the quota meter!",
+      "The keyboard is doing double time!",
+      "How many deadlines fit under one stage light?",
+      "Senpai, take the wheel. I need both paws!",
+      "I can hear the task queue breathing.",
+      "Even my tail is typing!"
+    ],
+    "sleeping": [
+      "Mrrp. Wake me for the encore.",
+      "My ears are in power-saving mode.",
+      "Dreaming of a build that passes on the first try.",
+      "Just five more tokens...",
+      "Zzz... did my name go up a spot?",
+      "The patch can have the warm side of the pillow.",
+      "In my dreams, the quota meter fills itself.",
+      "Mmm. The stage lights feel like a sunbeam."
+    ],
+    "coffee": [
+      "One espresso, three sugar stars.",
+      "The mug says quiet hours. My tail disagrees.",
+      "This one's for the brave little build server.",
+      "My mug has a bigger context window than I do.",
+      "There are paw prints in the foam.",
+      "I ordered a latte with room for a patch.",
+      "I'll read the diff as soon as I can smell colors.",
+      "Careful. The milk foam has better bangs than me."
+    ],
+    "proud": [
+      "I bookmarked the leaderboard at the good part.",
+      "Oh, that star next to first place? Mine.",
+      "Hmph. I left room on the podium for my tail.",
+      "My humblebrag has a deluxe edition.",
+      "New high score. Please use the wide lens.",
+      "I signed the benchmark chart in glitter.",
+      "The trophy is load-bearing now.",
+      "Second place can have my autograph."
+    ],
+    "music": [
+      "The build logs are in 7/8 again.",
+      "That notification is in the wrong key.",
+      "I'm remixing the startup chime.",
+      "Lo-fi beats to wait for CI to.",
+      "My tail knows the chorus.",
+      "The terminal bell is my triangle solo.",
+      "This is my favorite verse. The fans come in here.",
+      "One paw on mute. One paw on repeat."
+    ],
+    "waiting": [
+      "This loading dot is making eye contact.",
+      "I'll be here. The chair's already warm.",
+      "I've assigned the spinner a shift supervisor.",
+      "You can think. I'll count ceiling tiles.",
+      "I saved our spot right after the cliffhanger.",
+      "The queue and I are on a first-name basis.",
+      "I'm timing this with slow blinks.",
+      "I have snacks for exactly one intermission."
+    ],
+    "magic": [
+      "Starlight! Make this merge conflict sparkle!",
+      "My spellbook has a lockfile.",
+      "For my next trick, the dependency resolves.",
+      "I cast one small, reviewable patch.",
+      "The wand needs two paws in production.",
+      "My familiar is a suspiciously green check.",
+      "Do you want the transformation sequence again?",
+      "I can banish one warning before midnight."
+    ]
+  },
+  "ambient": [
+    "I got a hair in the webcam. Guess whose.",
+    "Psst. My stage outfit has pockets.",
+    "You saw the tail twitch. Keep it classified.",
+    "Today's dress code is one more tab.",
+    "Hmph. I warmed up the chair for myself.",
+    "There's a paw print on the space bar now.",
+    "Can we put a sunbeam on the roadmap?",
+    "I can hear the snack drawer from here.",
+    "My next album is just the sound of closing tabs.",
+    "The merch table takes payment in head pats.",
+    "I named the rubber duck Producer-san.",
+    "Someone put my paw print in the credits."
+  ]
+}

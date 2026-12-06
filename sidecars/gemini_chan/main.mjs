@@ -1,15 +1,26 @@
 import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { hookStatePath, readJson, settingsPath, writeJson } from '../../scripts/runtime-paths.mjs';
+import { customQuotesPath, hookStatePath, readJson, settingsPath, writeJson } from '../../scripts/runtime-paths.mjs';
+import { createIdleCycle } from './idle.mjs';
+import { mergeQuotes } from './quotes.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
 import { countRunning, emptyQuota, parseQuota, quotaSignals } from './quota.mjs';
 
 const app = new SidecarApp();
-const loadActions = () => JSON.parse(readFileSync(new URL('./actions.json', import.meta.url), 'utf8'));
-const actions = loadActions();
-const actionIds = new Set(actions.map(action => action.id));
-const defaults = { autoMode: true, sfxEnabled: false, showBubble: true, showQuota: true };
+const readConfig = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
+const actions = readConfig('./actions.json');
+const builtInQuotes = readConfig('./quotes.json');
+const actionIds = actions.map(action => action.id);
+const workStates = new Set(actions.filter(action => action.group === 'work' && !['idle', 'done'].includes(action.id))
+  .map(action => action.id));
+const idleState = createIdleCycle(actions);
+const defaults = { autoMode: true, sfxEnabled: false, showBubble: true, showQuota: true, ambientChatter: true };
+
+function actionsWithQuotes() {
+  const { states, ambient } = mergeQuotes(actionIds, builtInQuotes, readJson(customQuotesPath));
+  return { actions: actions.map(action => ({ ...action, quotes: states[action.id] })), ambient };
+}
 
 function settingChanges(data) {
   return Object.fromEntries(Object.keys(defaults)
@@ -19,7 +30,7 @@ function settingChanges(data) {
 const saved = readJson(settingsPath);
 let preferences = {
   settings: { ...defaults, ...settingChanges(saved?.settings) },
-  pinned: actionIds.has(saved?.pinned) ? saved.pinned : 'idle',
+  pinned: actionIds.includes(saved?.pinned) ? saved.pinned : 'idle',
   petCount: Number.isSafeInteger(saved?.petCount) && saved.petCount >= 0 ? saved.petCount : 0
 };
 let petUntil = 0;
@@ -28,6 +39,8 @@ let quota = emptyQuota;
 let lastAvailableQuota = emptyQuota;
 let activeCount = null;
 let quotaRequest;
+let lastActivity = Date.now();
+let lastBusy = 0;
 const resetMs = 8000;
 
 const address = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -67,14 +80,17 @@ async function refreshConversations() {
   const data = await rpc(conversationsService, {
     'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf
   }, { pageSize: 10, includeArchived: false });
-  activeCount = countRunning(data);
+  const count = countRunning(data);
+  if (count > 0 || activeCount > 0) lastBusy = Date.now();
+  activeCount = count;
 }
 
 function snapshot(now = Date.now()) {
   const hook = readJson(hookStatePath);
   const fresh = hook && now - hook.updatedAt < 15_000;
   const hookWork = hook?.resumeState || hook?.state;
-  const working = fresh && ['thinking', 'coding', 'reading', 'running'].includes(hookWork);
+  const working = fresh && workStates.has(hookWork);
+  const activityAt = Math.max(lastActivity, lastBusy, hook?.updatedAt || 0);
   const { pinned, petCount, settings } = preferences;
   let state = 'idle';
   if (!settings.autoMode) state = pinned;
@@ -83,7 +99,7 @@ function snapshot(now = Date.now()) {
   else if (hook?.state === 'done' && hook.until > now) state = 'done';
   else if ((activeCount ?? 0) > 0) state = working ? hookWork : 'running';
   else if (working) state = hookWork;
-  else if (quotaSignals(emptyQuota, quota).low) state = 'low_quota';
+  else state = idleState(now, activityAt, settings.ambientChatter, quotaSignals(emptyQuota, quota).low);
   if (petUntil > now) state = 'petting';
   return {
     state, pinned, petCount, settings, activeCount,
@@ -97,7 +113,7 @@ function snapshot(now = Date.now()) {
     },
     hook: hook && {
       tool: hook.errorUntil > now ? hook.errorTool : hook.tool,
-      event: hook.event, updatedAt: hook.updatedAt, welcome: hook.welcome && fresh,
+      event: hook.event, eventId: hook.eventId, updatedAt: hook.updatedAt, welcome: hook.welcome && fresh,
       relevant: working || hook.errorUntil > now
     }
   };
@@ -109,14 +125,24 @@ function save(patch) {
   preferences = next;
 }
 
+function interact() {
+  lastActivity = Date.now();
+  return lastActivity;
+}
+
 const mime = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png'
 };
 const noStore = { 'Cache-Control': 'no-store' };
+
+function jsonResponse(data) {
+  return new Response(JSON.stringify(data), { contentType: mime['.json'], headers: noStore });
+}
 
 function staticFile(file) {
   return () => {
@@ -131,9 +157,11 @@ function staticFile(file) {
 }
 
 app.page('/', staticFile('./index.html'));
-for (const file of ['styles.css', 'app.js', 'actions.json']) {
+for (const file of ['styles.css', 'app.js', 'quotes.mjs']) {
   app.api('/' + file, staticFile('./' + file), 'GET');
 }
+app.api('/actions.json', () => jsonResponse(actionsWithQuotes().actions), 'GET');
+app.api('/api/actions', () => jsonResponse(actionsWithQuotes()), 'GET');
 
 // The SDK uses exact paths. Register only known files, including frames that
 // may arrive after the sidecar starts, and keep runtime files outside this list.
@@ -145,11 +173,12 @@ for (const frame of frames) {
 }
 app.api('/assets/logo.png', staticFile('../../assets/logo.png'), 'GET');
 app.api('/api/state', () => snapshot(), 'GET');
+app.api('/api/activity', () => snapshot(interact()));
 app.api('/api/action', ({ action }) => {
   if (action === 'pet') {
     save({ petCount: preferences.petCount + 1 });
     petUntil = Date.now() + 2400;
-  } else if (action === 'auto' || actionIds.has(action)) {
+  } else if (action === 'auto' || actionIds.includes(action)) {
     save({
       pinned: action === 'auto' ? preferences.pinned : action,
       settings: { ...preferences.settings, autoMode: action === 'auto' }
@@ -160,13 +189,14 @@ app.api('/api/action', ({ action }) => {
       status: 400, contentType: mime['.json']
     });
   }
-  return snapshot();
+  return snapshot(interact());
 });
 app.api('/api/settings', data => {
   save({ settings: { ...preferences.settings, ...settingChanges(data) } });
-  return snapshot();
+  return snapshot(interact());
 });
 app.api('/api/quota/refresh', async () => {
+  interact();
   await refreshQuota();
   return snapshot();
 });

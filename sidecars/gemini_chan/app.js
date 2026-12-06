@@ -1,4 +1,4 @@
-'use strict';
+import { createQuotePicker } from './quotes.mjs';
 
 const $ = id => document.getElementById(id);
 const actions = new Map();
@@ -7,15 +7,16 @@ const imageCache = new Map();
 const placeholder = $('sprite').querySelector('.placeholder').cloneNode(true);
 const motion = matchMedia('(prefers-reduced-motion: reduce)');
 let data;
-let shown = 'idle';
+let shown;
 let requestedAction;
-let quoteIndex = -1;
+let pickQuote;
+let quoteTimer;
 let animation;
 let revision = 0;
 let pending = 0;
 let mutations = Promise.resolve();
 let audio;
-let welcomeSeen;
+let hookSeen;
 let lastQuota;
 
 async function request(path, body) {
@@ -82,12 +83,28 @@ async function animate(action) {
   }, action.frameMs || 450);
 }
 
-function nextQuote(reset = false) {
-  const quotes = actions.get(shown)?.quotes;
-  if (!quotes?.length) return;
-  quoteIndex = reset ? 0 : (quoteIndex + 1) % quotes.length;
-  $('quote').textContent = quotes[quoteIndex];
+function scheduleQuote() {
+  clearTimeout(quoteTimer);
+  if (shown && data?.settings.showBubble && !document.hidden) {
+    quoteTimer = setTimeout(nextQuote, 18_000 + Math.random() * 8_000);
+  }
 }
+
+function nextQuote() {
+  const quote = pickQuote?.(shown, data?.settings.ambientChatter);
+  if (!quote) return;
+  const bubble = $('quote');
+  $('quote-line').textContent = quote;
+  bubble.classList.remove('popping');
+  if (!bubble.hidden && !document.hidden && !motion.matches) {
+    // Commit the animation reset so rapid clicks and consecutive hooks replay it.
+    void bubble.offsetWidth;
+    bubble.classList.add('popping');
+  }
+  scheduleQuote();
+}
+
+document.addEventListener('visibilitychange', scheduleQuote);
 
 function setText(id, value) {
   const element = $(id);
@@ -122,24 +139,25 @@ function updateQuota(quota) {
 }
 
 function render(snapshot) {
+  const previous = data;
   data = snapshot;
   const { state, settings, hook, activeCount, pinned, petCount, quota } = snapshot;
   const action = actions.get(state) || actions.get('idle');
-  if (action && (shown !== action.id || quoteIndex < 0)) {
+  const hookId = hook?.eventId ?? hook?.updatedAt;
+  const newHook = hookId != null && hookId !== hookSeen;
+  const changed = shown !== action?.id;
+  hookSeen = hookId;
+  $('quote').hidden = !settings.showBubble;
+  if (action && changed) {
     shown = action.id;
-    nextQuote(true);
+    $('quote').dataset.bubbleStyle = action.bubbleStyle || 'speech';
     void animate(action);
   }
-  if (hook?.welcome && hook.updatedAt !== welcomeSeen) {
-    welcomeSeen = hook.updatedAt;
-    if (shown === 'idle') {
-      quoteIndex = 1;
-      setText('quote', actions.get('idle').quotes[quoteIndex]);
-    }
-  }
+  if (changed || newHook || petCount !== previous?.petCount) nextQuote();
+  else if (settings.showBubble !== previous?.settings.showBubble) scheduleQuote();
 
   const showTool = settings.autoMode && hook?.tool &&
-    (state === 'error' || (hook.relevant && ['coding', 'reading', 'running'].includes(state)));
+    (state === 'error' || (hook.relevant && action?.group === 'work' && state !== 'done'));
   setText('mode', settings.autoMode ? 'Auto' : 'Manual');
   setText('activity', (action?.label || 'Idle') + (showTool ? ' · ' + hook.tool : ''));
   $('active').hidden = !activeCount;
@@ -148,7 +166,6 @@ function render(snapshot) {
   setText('pet-count', '♡ ' + petCount);
   $('pet').setAttribute('aria-label', 'Pet Gemini-chan' + (petCount ? ' (' + petCount + ' pets)' : ''));
 
-  $('quote').hidden = !settings.showBubble;
   $('quota-card').hidden = !settings.showQuota;
   $('auto').setAttribute('aria-pressed', settings.autoMode);
   setText('auto-check', settings.autoMode ? '✓' : '↺');
@@ -160,6 +177,7 @@ function render(snapshot) {
   setToggle('sound', settings.sfxEnabled, settings.sfxEnabled ? 'Sound On' : 'Sound Off');
   setToggle('toggle-quota', settings.showQuota, settings.showQuota ? 'Hide Quota Card' : 'Show Quota Card');
   setToggle('toggle-bubble', settings.showBubble, settings.showBubble ? 'Hide Bubble' : 'Show Bubble');
+  $('ambient-chatter').setAttribute('aria-pressed', settings.ambientChatter);
   updateQuota(quota);
 }
 
@@ -260,7 +278,9 @@ function positionActions(x, y, context) {
 }
 
 $('actions').addEventListener('toggle', event => {
-  if (event.newState !== 'open' || contextMenu) return;
+  if (event.newState !== 'open') return;
+  if (data) void update('/api/activity', {});
+  if (contextMenu) return;
   const { right, bottom } = $('actions-button').getBoundingClientRect();
   positionActions(right - $('actions').offsetWidth, bottom + 5, false);
 });
@@ -303,15 +323,27 @@ async function refreshQuota() {
 }
 
 $('auto').addEventListener('click', () => selectAction('auto'));
-$('quote').addEventListener('click', () => nextQuote());
+function advanceQuote() {
+  if (!data) return;
+  if (!data.settings.showBubble) {
+    void update('/api/settings', { showBubble: true }).then(nextQuote);
+  } else {
+    nextQuote();
+    void update('/api/activity', {});
+  }
+}
+
+$('quote').addEventListener('click', advanceQuote);
 $('next-quote').addEventListener('click', () => {
   closeActions();
-  nextQuote();
-  if (data && !data.settings.showBubble) void update('/api/settings', { showBubble: true });
+  advanceQuote();
 });
 $('refresh').addEventListener('click', refreshQuota);
 $('menu-refresh').addEventListener('click', refreshQuota);
-for (const [id, key] of [['sound', 'sfxEnabled'], ['toggle-quota', 'showQuota'], ['toggle-bubble', 'showBubble']]) {
+for (const [id, key] of [
+  ['sound', 'sfxEnabled'], ['toggle-quota', 'showQuota'], ['toggle-bubble', 'showBubble'],
+  ['ambient-chatter', 'ambientChatter']
+]) {
   $(id).addEventListener('click', () => {
     closeActions();
     if (data) void update('/api/settings', () => ({ [key]: !data.settings[key] }));
@@ -320,7 +352,12 @@ for (const [id, key] of [['sound', 'sfxEnabled'], ['toggle-quota', 'showQuota'],
 
 async function start() {
   try {
-    for (const action of await json('/actions.json')) {
+    const { actions: catalog, ambient } = await json('/api/actions');
+    pickQuote = createQuotePicker({
+      states: Object.fromEntries(catalog.map(action => [action.id, action.quotes])),
+      ambient
+    });
+    for (const action of catalog) {
       actions.set(action.id, action);
       const button = document.createElement('button');
       button.type = 'button';

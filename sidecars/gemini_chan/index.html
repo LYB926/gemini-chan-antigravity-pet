@@ -6,7 +6,7 @@
   <title>Gemini-chan</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/preload.js"></script>
-  <script src="/app.js" defer></script>
+  <script src="/app.js" type="module"></script>
 </head>
 <body>
   <main class="panel">
@@ -18,7 +18,10 @@
     </header>
 
     <section class="studio" aria-label="Companion">
-      <button id="quote" class="bubble" title="Next quote" type="button">Ready when you are, senpai.</button>
+      <button id="quote" class="bubble" data-bubble-style="speech" title="Next quote" type="button" hidden>
+        <span id="quote-line" class="quote-line"></span>
+        <span class="bubble-heart" aria-hidden="true">♡</span>
+      </button>
       <button id="pet" class="pet" type="button" aria-label="Pet Gemini-chan" aria-controls="actions">
         <span class="sprite" id="sprite" aria-hidden="true">
           <svg class="placeholder" viewBox="0 0 160 160" fill="none" aria-hidden="true">
@@ -60,12 +63,16 @@
     <div id="reaction" class="menu-group" role="group" aria-labelledby="reaction-title">
       <h2 id="reaction-title">Reactions &amp; Specials</h2>
     </div>
+    <div id="vibe" class="menu-group" role="group" aria-labelledby="vibe-title">
+      <h2 id="vibe-title">Chill &amp; Vibes</h2>
+    </div>
     <div class="menu-group" role="group" aria-label="Quick actions">
       <button id="next-quote" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">…”</span>Next Quote</button>
       <button id="menu-refresh" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">↻</span>Refresh Quota</button>
       <button id="sound" class="menu-button" type="button" aria-pressed="false"></button>
       <button id="toggle-quota" class="menu-button" type="button" aria-pressed="true"></button>
       <button id="toggle-bubble" class="menu-button" type="button" aria-pressed="true"></button>
+      <button id="ambient-chatter" class="menu-button" type="button" aria-pressed="true">Ambient Chatter</button>
     </div>
   </div>
 </body>
