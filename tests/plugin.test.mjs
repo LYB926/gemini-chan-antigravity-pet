@@ -10,6 +10,7 @@ import { createQuotePicker, mergeQuotes } from '../sidecars/gemini_chan/quotes.m
 import { countRunning, emptyQuota, parseQuota, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
+import { createActionPlayback } from '../desktop/action-playback.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
 import { hitsInteractiveRegion } from '../desktop/hit-test.mjs';
 import { createLogger } from '../desktop/logger.mjs';
@@ -109,6 +110,12 @@ test('quotes.json provides eight short lines per state and twelve ambient lines'
   const all = [...Object.values(quotes.states).flat(), ...quotes.ambient];
   assert.equal(new Set(all).size, 156);
   assert.ok(all.every(line => typeof line === 'string' && line === line.trim() && line.length <= 80));
+  const wordCount = line => (line.match(/[a-z]+(?:['’-][a-z]+)*/gi) ?? []).length;
+  for (const [name, lines] of [...Object.entries(quotes.states), ['ambient', quotes.ambient]]) {
+    const counts = lines.map(wordCount);
+    assert.ok(counts.every(count => count >= 1 && count <= 9), name);
+    assert.equal(counts.filter(count => count <= 4).length, name === 'ambient' ? 9 : 6, name);
+  }
   assert.deepEqual(mergeQuotes(ids, quotes, null), quotes);
 });
 
@@ -268,6 +275,84 @@ test('desktop log truncates at 512 KiB and retains the new entry', t => {
   writeFileSync(path, Buffer.alloc(512 * 1024, 65));
   log('Renderer error');
   assert.match(readFileSync(path, 'utf8'), /^\S+ Renderer error\n$/);
+});
+
+test('desktop menu selections preview for twelve seconds and return to Auto', () => {
+  let now = 10_000;
+  const settings = { lockAction: false, pinned: null };
+  const playback = createActionPlayback(settings, () => now);
+  const existingWork = { state: 'coding', activityHookAt: now };
+  assert.equal(playback.selected, null);
+
+  playback.select('music');
+  assert.equal(settings.pinned, null);
+  assert.equal(playback.selected, 'music');
+  now += 11_999;
+  assert.equal(playback.resolve(existingWork, 'petting'), 'music');
+  now++;
+  assert.equal(playback.resolve(existingWork, 'petting'), 'coding');
+  assert.equal(playback.selected, null);
+});
+
+test('a headpat clears a preview at the end of the reaction', () => {
+  let now = 10_000;
+  const playback = createActionPlayback({ lockAction: false, pinned: null }, () => now);
+  const idle = { state: 'idle' };
+  playback.select('music');
+  playback.headpat();
+  now += 2_399;
+  assert.equal(playback.resolve(idle, 'petting'), 'petting');
+  assert.equal(playback.selected, 'music');
+  now++;
+  assert.equal(playback.resolve(idle, 'petting'), 'idle');
+  assert.equal(playback.selected, null);
+});
+
+test('locked actions survive new hooks, elapsed time and headpats until Auto or unlock', () => {
+  let now = 10_000;
+  const settings = { lockAction: false, pinned: null };
+  const playback = createActionPlayback(settings, () => now);
+  playback.setLocked(true);
+  playback.select('music');
+  assert.deepEqual(settings, { lockAction: true, pinned: 'music' });
+  now += 15_000;
+  const work = { state: 'coding', activityHookAt: now };
+  assert.equal(playback.resolve(work, 'petting'), 'music');
+  playback.headpat();
+  assert.equal(playback.resolve(work, 'petting'), 'petting');
+  now += 2_400;
+  assert.equal(playback.resolve(work, 'petting'), 'music');
+  assert.equal(playback.selected, 'music');
+
+  playback.select(null);
+  assert.deepEqual(settings, { lockAction: true, pinned: null });
+  assert.equal(playback.resolve(work, 'petting'), 'coding');
+  playback.select('coffee');
+  playback.setLocked(false);
+  assert.deepEqual(settings, { lockAction: false, pinned: null });
+  assert.equal(playback.selected, null);
+  assert.equal(playback.resolve(work, 'petting'), 'coding');
+});
+
+test('only new work, done and error hooks interrupt a preview', t => {
+  const hook = bridge(t);
+  let now = 10_000;
+  const desktop = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(hook.runtime, 'state.json'), quotaFile: join(hook.runtime, 'quota-snapshot.json'),
+    clock: () => now
+  });
+  const playback = createActionPlayback({ lockAction: false, pinned: null }, () => now);
+  const selected = () => playback.resolve(desktop.snapshot(false), desktop.petAction);
+  for (const state of ['thinking', 'coding', 'reading', 'running', 'searching', 'sweat', 'done', 'error']) {
+    playback.select('music');
+    hook.seed({ state: 'idle', event: 'SessionStart', updatedAt: ++now });
+    assert.equal(selected(), 'music');
+    hook.seed({ state, updatedAt: now - 2, until: now + 6_000, errorUntil: state === 'error' ? now + 3_200 : null });
+    assert.equal(selected(), 'music');
+    hook.seed({ state, updatedAt: ++now, until: now + 6_000, errorUntil: state === 'error' ? now + 3_200 : null });
+    assert.equal(selected(), state);
+    assert.equal(playback.selected, null);
+  }
 });
 
 test('desktop adapter follows atomic hook writes and formats fresh quota summaries', t => {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeJson } from '../scripts/runtime-paths.mjs';
+import { createActionPlayback } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
 import { hitsInteractiveRegion, scaleHitRect } from './hit-test.mjs';
 import { createLogger } from './logger.mjs';
@@ -12,7 +13,7 @@ const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
-const baseSize = { width: 300, height: 360 };
+const baseSize = { width: 430, height: 460 };
 const sizes = [
   ['Compact (80%)', 0.8], ['Normal (100%)', 1], ['Large (120%)', 1.2]
 ];
@@ -41,16 +42,17 @@ async function start() {
     if (error.code !== 'ENOENT') log('Could not read desktop settings', error);
   }
   const settings = {
-    pinned: actions.has(saved?.pinned) ? saved.pinned : null,
+    lockAction: saved?.lockAction === true,
+    pinned: saved?.lockAction === true && actions.has(saved.pinned) ? saved.pinned : null,
     scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1
   };
+  const playback = createActionPlayback(settings);
   for (const [key, fallback] of Object.entries({
     alwaysOnTop: true, ambientChatter: true, showBubble: true, sfxEnabled: false
   })) settings[key] = typeof saved?.[key] === 'boolean' ? saved[key] : fallback;
   let position = Number.isInteger(saved?.position?.x) && Number.isInteger(saved.position.y)
     ? saved.position : null;
   let drag;
-  let petUntil = 0;
   let patCount = 0;
   let current;
   let currentQuote;
@@ -151,8 +153,8 @@ async function start() {
 
   function update() {
     if (page.isCrashed()) return;
-    const { state, quota } = source.snapshot(settings.ambientChatter);
-    const id = Date.now() < petUntil ? source.petAction : settings.pinned ?? state;
+    const snapshot = source.snapshot(settings.ambientChatter);
+    const id = playback.resolve(snapshot, source.petAction);
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
     const next = { action, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
       sfxEnabled: settings.sfxEnabled, patCount };
@@ -166,7 +168,8 @@ async function start() {
       current = next;
     }
     if (tray && x11) {
-      const key = JSON.stringify([settings, quota, window.isVisible()]);
+      const { quota } = snapshot;
+      const key = JSON.stringify([settings, playback.selected, quota, window.isVisible()]);
       if (key !== trayMenuKey) {
         tray.setContextMenu(buildMenu(quota));
         trayMenuKey = key;
@@ -187,15 +190,15 @@ async function start() {
   }
 
   function selectAction(id) {
-    settings.pinned = id;
-    petUntil = 0;
+    playback.select(id);
     source.interact();
     save();
     update();
   }
 
   function toggle(key, value) {
-    settings[key] = value;
+    if (key === 'lockAction') playback.setLocked(value);
+    else settings[key] = value;
     if (key === 'alwaysOnTop') setAlwaysOnTop();
     save();
     update();
@@ -219,16 +222,18 @@ async function start() {
   }
 
   function buildMenu(quota = source.snapshot(settings.ambientChatter).quota) {
+    const selected = playback.selected;
     const checkbox = (label, key) => ({
       label, type: 'checkbox', checked: settings[key], click: item => toggle(key, item.checked)
     });
     return Menu.buildFromTemplate([
-      { label: source.followLabel, type: 'checkbox', checked: settings.pinned === null,
+      { label: source.followLabel, type: 'checkbox', checked: selected === null,
         click: () => selectAction(null) },
+      checkbox('Lock Selected Action', 'lockAction'),
       ...groups.map(([label, group]) => ({
         label,
         submenu: character.actions.filter(action => action.group === group).map(action => ({
-          label: action.label, type: 'checkbox', checked: settings.pinned === action.id,
+          label: action.label, type: 'checkbox', checked: selected === action.id,
           click: () => selectAction(action.id)
         }))
       })),
@@ -293,7 +298,7 @@ async function start() {
   });
   listen('pet:headpat', () => {
     source.interact();
-    petUntil = Date.now() + 2400;
+    playback.headpat();
     patCount++;
     update();
     if (settings.sfxEnabled) page.send('pet:chime');

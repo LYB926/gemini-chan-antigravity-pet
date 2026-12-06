@@ -59,6 +59,8 @@ export function createAntigravityAdapter(character, {
       }
       return {
         state,
+        activityHookAt: work.has(hook?.state) || hook?.state === 'done' || hook?.state === 'error'
+          ? hook.updatedAt : undefined,
         quota: {
           ...quota,
           pools: quota.pools.map(pool => ({

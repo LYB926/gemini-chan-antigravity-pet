@@ -1,9 +1,9 @@
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
   background: transparent;
   font-family: system-ui, sans-serif;
-  --pink: #ed4f91;
-  --focus: #7956bc;
+  --pink: light-dark(#E9427B, #FF8EB5);
+  --focus: light-dark(#1A73E8, #669DF6);
 }
 
 body {
@@ -11,7 +11,7 @@ body {
   overflow: hidden;
   user-select: none;
   display: grid;
-  grid-template-rows: 90px 1fr;
+  grid-template-rows: 176px 1fr;
   justify-items: center;
 }
 
@@ -24,11 +24,31 @@ body {
   pointer-events: none;
 }
 .bubble {
-  max-width: 254px;
-  max-height: 74px;
-  margin: 0 0 6px;
+  max-width: 396px;
+  max-height: 152px;
+  min-height: 64px;
+  margin: 0 0 8px;
+  padding: 14px 22px;
+  border-width: 3px;
+  font-size: 22px;
+  font-weight: 780;
+  line-height: 1.26;
+  box-shadow: 4px 4px 0 var(--bubble-shadow);
   pointer-events: auto;
-  filter: drop-shadow(0 0 1px #f4eaff);
+}
+.bubble[data-bubble-style="thought"] {
+  padding-inline: 28px;
+}
+.bubble[data-bubble-style="burst"] {
+  box-shadow: 4px 4px 0 var(--bubble-shadow), 7px 7px 0 var(--bubble-shadow-outer);
+}
+.bubble[data-bubble-style="love"] {
+  padding-inline: 24px 40px;
+}
+.bubble[data-bubble-style="love"] .bubble-heart {
+  top: 8px;
+  right: 11px;
+  font-size: 18px;
 }
 .quote-line {
   display: -webkit-box;
@@ -61,7 +81,7 @@ body {
   display: block;
   background-repeat: no-repeat;
 }
-.heart { text-shadow: 1px 1px 0 #fff1f8, -1px -1px 0 #9b2358; }
+.heart { text-shadow: 1px 1px 0 #6E8BFF, -1px -1px 0 #FFF4F7; }
 @media (prefers-reduced-motion: reduce) {
   #frames { transform: none !important; will-change: auto; }
 }

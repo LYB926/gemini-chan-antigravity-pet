@@ -65,10 +65,10 @@ h1 span { color: var(--accent); }
 }
 
 .bubble {
-  --bubble-fill: light-dark(#fffdff, #292540);
-  --bubble-text: light-dark(#231b48, #fff5ff);
-  --bubble-edge: light-dark(#312457, #d3c3ff);
-  --bubble-shadow: light-dark(#3e2e73, #100b21);
+  --bubble-fill: light-dark(#F8FBFF, #152238);
+  --bubble-text: light-dark(#0F2557, #F0F6FF);
+  --bubble-edge: light-dark(#1A73E8, #669DF6);
+  --bubble-shadow: light-dark(#4285F4, #0B1528);
   position: relative;
   z-index: 1;
   max-width: min(93%, 268px);
@@ -111,7 +111,9 @@ h1 span { color: var(--accent); }
 }
 
 .bubble[data-bubble-style="thought"] {
-  --bubble-fill: light-dark(#f5f0ff, #322747);
+  --bubble-fill: light-dark(#F2F5FF, #1D2240);
+  --bubble-edge: light-dark(#5B6CFF, #9AAEFF);
+  --bubble-shadow: #4285F4;
   border-radius: 32px 26px 31px 24px / 22px 25px 21px 23px;
   padding-inline: 18px;
 }
@@ -157,19 +159,20 @@ h1 span { color: var(--accent); }
 }
 
 .bubble[data-bubble-style="burst"] {
-  --bubble-fill: light-dark(#fff0f8, #402343);
-  --bubble-edge: light-dark(#a1275f, #ff94c3);
-  --bubble-shadow: light-dark(#7544a9, #834491);
+  --bubble-fill: light-dark(#FFFBF2, #2C1F24);
+  --bubble-edge: light-dark(#EA4335, #FF7B72);
+  --bubble-shadow: #FBBC05;
+  --bubble-shadow-outer: #4285F4;
   border-radius: 3px 15px 4px 13px;
-  box-shadow: 3px 3px 0 var(--bubble-shadow), 5px 5px 0 light-dark(#3b2359, #100b21);
+  box-shadow: 3px 3px 0 var(--bubble-shadow), 5px 5px 0 var(--bubble-shadow-outer);
 }
 .bubble[data-bubble-style="burst"]::before,
 .bubble[data-bubble-style="burst"]::after { transform: skewX(-17deg); }
 
 .bubble[data-bubble-style="love"] {
-  --bubble-fill: light-dark(#ffeef5, #42263e);
-  --bubble-edge: light-dark(#a43b72, #ffafd1);
-  --bubble-shadow: light-dark(#d47da6, #934a75);
+  --bubble-fill: light-dark(#FFF4F7, #2F1D2B);
+  --bubble-edge: light-dark(#E9427B, #FF8EB5);
+  --bubble-shadow: #6E8BFF;
   border-radius: 19px;
   padding-inline: 24px 28px;
 }
@@ -180,6 +183,7 @@ h1 span { color: var(--accent); }
   top: 3px;
   right: 6px;
   color: var(--bubble-edge);
+  text-shadow: 1px 1px 0 var(--bubble-shadow);
   font-size: 16px;
   line-height: 1;
   pointer-events: none;
