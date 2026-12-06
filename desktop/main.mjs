@@ -238,7 +238,6 @@ async function start() {
         }))
       })),
       { type: 'separator' },
-      { label: 'Next Quote', enabled: settings.showBubble, click: nextQuote },
       { label: 'Model Quotas', submenu: [
         ...quota.available
           ? quota.pools.map(pool => ({
