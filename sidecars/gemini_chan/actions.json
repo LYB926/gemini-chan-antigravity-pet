@@ -1,0 +1,162 @@
+[
+  {
+    "id": "idle",
+    "label": "Idle",
+    "group": "work",
+    "icon": "✦",
+    "frameMs": 450,
+    "frames": [
+      "idle_01.png",
+      "idle_02.png"
+    ],
+    "quotes": [
+      "My next benchmark is a nap.",
+      "Ready when you are, senpai.",
+      "Keeping the build warm."
+    ]
+  },
+  {
+    "id": "thinking",
+    "label": "Thinking",
+    "group": "work",
+    "icon": "⋯",
+    "frameMs": 450,
+    "frames": [
+      "thinking_01.png",
+      "thinking_02.png"
+    ],
+    "quotes": [
+      "Plotting my comeback on the leaderboard.",
+      "Give me one more thought bubble.",
+      "The clever part is loading."
+    ]
+  },
+  {
+    "id": "coding",
+    "label": "Coding",
+    "group": "work",
+    "icon": "⌘",
+    "frameMs": 450,
+    "frames": [
+      "coding_01.png",
+      "coding_02.png"
+    ],
+    "quotes": [
+      "Paws off. This diff is mine.",
+      "One tiny patch. Famous last words.",
+      "Making this look easy is the hard part."
+    ]
+  },
+  {
+    "id": "reading",
+    "label": "Reading",
+    "group": "work",
+    "icon": "≡",
+    "frameMs": 450,
+    "frames": [
+      "reading_01.png",
+      "reading_02.png"
+    ],
+    "quotes": [
+      "Reading the docs for character development.",
+      "A clue! It was in the README.",
+      "I came for one file. I stayed for the lore."
+    ]
+  },
+  {
+    "id": "running",
+    "label": "Running",
+    "group": "work",
+    "icon": "▷",
+    "frameMs": 450,
+    "frames": [
+      "running_01.png",
+      "running_02.png"
+    ],
+    "quotes": [
+      "Build running. Tail buffering.",
+      "Come on, green check. Make me look good.",
+      "Please hold. The terminal has the floor."
+    ]
+  },
+  {
+    "id": "done",
+    "label": "Done",
+    "group": "work",
+    "icon": "✓",
+    "frameMs": 450,
+    "frames": [
+      "done_01.png",
+      "done_02.png"
+    ],
+    "quotes": [
+      "I accept applause in green checks.",
+      "Done. Did you catch my good side?",
+      "That deserves a victory stretch."
+    ]
+  },
+  {
+    "id": "error",
+    "label": "Error Panic",
+    "group": "reaction",
+    "icon": "!",
+    "frameMs": 450,
+    "frames": [
+      "error_01.png",
+      "error_02.png"
+    ],
+    "quotes": [
+      "The terminal yelled at me first.",
+      "Who put a boss fight in the stack trace?",
+      "That exit code hurt my feelings."
+    ]
+  },
+  {
+    "id": "low_quota",
+    "label": "Low Quota",
+    "group": "reaction",
+    "icon": "◔",
+    "frameMs": 450,
+    "frames": [
+      "low_quota_01.png",
+      "low_quota_02.png"
+    ],
+    "quotes": [
+      "Please tell me those are decimal places.",
+      "I can stretch this quota. Watch my tail.",
+      "Everyone breathe. Breathing is free."
+    ]
+  },
+  {
+    "id": "petting",
+    "label": "Petting",
+    "group": "reaction",
+    "icon": "♡",
+    "frameMs": 450,
+    "frames": [
+      "petting_01.png",
+      "petting_02.png"
+    ],
+    "quotes": [
+      "Purrformance improved.",
+      "Again. For reproducibility.",
+      "You found my reward function."
+    ]
+  },
+  {
+    "id": "reset_hype",
+    "label": "Quota Reset Hype",
+    "group": "reaction",
+    "icon": "✧",
+    "frameMs": 450,
+    "frames": [
+      "reset_hype_01.png",
+      "reset_hype_02.png"
+    ],
+    "quotes": [
+      "Full quota! Encore!",
+      "Five million weekly users and I still get snacks!",
+      "Refill complete. I’m taking the stage again."
+    ]
+  }
+]

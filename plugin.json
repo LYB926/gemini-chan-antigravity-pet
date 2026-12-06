@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "gemini-chan",
+  "displayName": "Gemini-chan",
+  "version": "1.0.0",
+  "description": "An interactive 2D anime Gemini-chan companion for the Antigravity side pane with live agent hook animations, right-click actions, personality quotes, and built-in model quota monitoring.",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "OrangeOrcaDraws",
+    "url": "https://x.com/OrangeOrcaDraws"
+  },
+  "repository": "https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet",
+  "suggestedPrompts": [
+    "How do I open the Gemini-chan panel?",
+    "How do I pin a Gemini-chan action?",
+    "Where can I see my model quotas?"
+  ]
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini-chan</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/preload.js"></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="panel">
+    <header class="panel-header">
+      <h1><span aria-hidden="true">✦</span> Gemini-chan</h1>
+      <button id="actions-button" class="small-button" type="button" popovertarget="actions" aria-controls="actions">
+        <span aria-hidden="true">☰</span> Actions
+      </button>
+    </header>
+
+    <section class="studio" aria-label="Companion">
+      <button id="quote" class="bubble" title="Next quote" type="button">Ready when you are, senpai.</button>
+      <button id="pet" class="pet" type="button" aria-label="Pet Gemini-chan" aria-controls="actions">
+        <span class="sprite" id="sprite" aria-hidden="true">
+          <svg class="placeholder" viewBox="0 0 160 160" fill="none" aria-hidden="true">
+            <path d="M80 7C85 51 109 75 153 80C109 85 85 109 80 153C75 109 51 85 7 80C51 75 75 51 80 7Z"
+              fill="currentColor" fill-opacity=".13" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M65 80h1m28 0h1m-19 9c2 3 6 3 8 0" stroke="currentColor" stroke-linecap="round" stroke-width="4"/>
+          </svg>
+        </span>
+        <span id="hearts" class="hearts" aria-hidden="true"></span>
+        <span id="pet-count" class="pet-count" hidden></span>
+      </button>
+      <div class="status" role="status">
+        <span id="mode" class="mode">Auto</span>
+        <span id="activity" class="activity">Idle</span>
+        <span id="active" class="active" hidden></span>
+      </div>
+    </section>
+
+    <section id="quota-card" class="quota-card" aria-labelledby="quota-heading">
+      <header class="quota-header">
+        <h2 id="quota-heading">Model Quotas</h2>
+        <span id="plan" class="plan" hidden></span>
+        <button id="refresh" class="icon-button" type="button" title="Refresh quota" aria-label="Refresh quota">↻</button>
+      </header>
+      <p id="quota-message" role="status">Checking quotas…</p>
+      <div id="pools"></div>
+    </section>
+    <p id="notice" role="status" hidden></p>
+  </main>
+
+  <div id="actions" class="actions" popover="auto" role="group" aria-label="Companion actions">
+    <button id="auto" class="menu-button" type="button" aria-pressed="true">
+      <span id="auto-check" class="menu-icon" aria-hidden="true">✓</span> Auto · Follow Agent
+    </button>
+    <p id="pinned" class="pinned" hidden></p>
+    <div id="work" class="menu-group" role="group" aria-labelledby="work-title">
+      <h2 id="work-title">Work States</h2>
+    </div>
+    <div id="reaction" class="menu-group" role="group" aria-labelledby="reaction-title">
+      <h2 id="reaction-title">Reactions &amp; Specials</h2>
+    </div>
+    <div class="menu-group" role="group" aria-label="Quick actions">
+      <button id="next-quote" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">…”</span>Next Quote</button>
+      <button id="menu-refresh" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">↻</span>Refresh Quota</button>
+      <button id="sound" class="menu-button" type="button" aria-pressed="false"></button>
+      <button id="toggle-quota" class="menu-button" type="button" aria-pressed="true"></button>
+      <button id="toggle-bubble" class="menu-button" type="button" aria-pressed="true"></button>
+    </div>
+  </div>
+</body>
+</html>
