@@ -1,4 +1,5 @@
 import { measureVisibleHitRegions } from './hit-test.mjs';
+import { createQuoteThrottle } from './quote-throttle.mjs';
 import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 
 const api = window.pet;
@@ -12,6 +13,7 @@ const quotaProgress = quotaRing.querySelector('.quota-progress');
 const quotaValue = quotaRing.querySelector('.quota-value');
 const motion = matchMedia('(prefers-reduced-motion: reduce)');
 const images = new Map();
+const quotes = createQuoteThrottle(showQuote);
 let state;
 let audio;
 let press;
@@ -31,8 +33,6 @@ let stretchVelocity = 0;
 let tilt = 0;
 let tiltVelocity = 0;
 let lastRegions;
-let ringAnchor;
-let ringTranslation = '';
 
 const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
 
@@ -48,38 +48,12 @@ function measureHitRegions() {
 function renderQuotaRing(fraction) {
   quotaRing.hidden = !Number.isFinite(fraction);
   if (quotaRing.hidden) return;
-  locateQuotaRing();
-  if (motion.matches) moveQuotaRing(0, 1);
   const percent = formatPercent(fraction);
   quotaValue.textContent = percent;
   quotaProgress.toggleAttribute('hidden', fraction === 0);
   quotaProgress.setAttribute('stroke-dasharray', `${fraction * 100} 100`);
   quotaRing.toggleAttribute('data-low', fraction < 0.25);
   quotaRing.setAttribute('aria-label', `Show model quotas, ${percent} remaining`);
-}
-
-function locateQuotaRing() {
-  if (quotaRing.hidden) return;
-  ringAnchor = {
-    x: quotaRing.offsetLeft + quotaRing.offsetWidth / 2 - character.offsetLeft - character.offsetWidth / 2,
-    y: quotaRing.offsetTop + quotaRing.offsetHeight / 2 - character.offsetTop - character.offsetHeight
-  };
-}
-
-function moveQuotaRing(degrees, scaleY) {
-  if (!ringAnchor || quotaRing.hidden) return;
-  // Follow the sprite's anchor during drag and bounce while keeping the ring upright.
-  const { x, y } = ringAnchor;
-  const angle = degrees * Math.PI / 180;
-  const scaledX = x / scaleY;
-  const scaledY = y * scaleY;
-  const dx = Math.round(scaledX * Math.cos(angle) - scaledY * Math.sin(angle) - x);
-  const dy = Math.round(scaledX * Math.sin(angle) + scaledY * Math.cos(angle) - y);
-  const translation = `${dx}px ${dy}px`;
-  if (translation === ringTranslation) return;
-  ringTranslation = translation;
-  quotaRing.style.translate = translation;
-  measureHitRegions();
 }
 
 function loadFrames({ frames: urls, frameMs: duration, spriteSheet }) {
@@ -146,7 +120,6 @@ function tick(now) {
   const scaleY = 1 + 0.013 * Math.sin(breathPhase) + stretch;
   const degrees = clamp(tilt, 10);
   frames.style.transform = `rotate(${degrees}deg) scale(${1 / scaleY}, ${scaleY})`;
-  moveQuotaRing(degrees, scaleY);
 }
 
 function syncAnimation() {
@@ -157,7 +130,6 @@ function syncAnimation() {
   } else {
     stretch = stretchVelocity = tilt = tiltVelocity = breathPhase = 0;
     frames.style.removeProperty('transform');
-    moveQuotaRing(0, 1);
     if (motion.matches && drawFrame) {
       drawFrame(0);
       currentFrame = 0;
@@ -174,10 +146,13 @@ function scheduleChatter() {
   }, 18_000 + Math.random() * 8_000);
 }
 
-function showQuote(quote, requested = false) {
-  if ((!state?.showBubble && !requested) || !quote) return;
-  if (requested) {
-    const cells = quote.flatMap(row => row.map(value => {
+function offerQuote(quote) {
+  if (quote && (state.showBubble || quote.rows)) quotes.offer(quote);
+}
+
+function showQuote({ text, style, rows }) {
+  if (rows) {
+    const cells = rows.flatMap(row => row.map(value => {
       const cell = document.createElement('span');
       cell.textContent = value;
       return cell;
@@ -186,11 +161,11 @@ function showQuote(quote, requested = false) {
     else line.textContent = 'Quota unavailable';
     bubble.removeAttribute('title');
   } else {
-    line.textContent = quote;
-    bubble.title = quote + '\nClick for another quote';
+    line.textContent = text;
+    bubble.title = text + '\nClick for another quote';
   }
-  bubble.toggleAttribute('data-quota-report', requested);
-  bubble.dataset.bubbleStyle = requested ? 'speech' : state?.action.bubbleStyle || 'speech';
+  bubble.toggleAttribute('data-quota-report', Boolean(rows));
+  bubble.dataset.bubbleStyle = style || 'speech';
   bubble.hidden = false;
   bubble.classList.remove('popping');
   measureHitRegions();
@@ -223,6 +198,7 @@ function makeHearts() {
 function render(next) {
   const previous = state;
   state = next;
+  if (previous?.side !== next.side) document.body.dataset.side = next.side;
   const actionChanged = previous?.action.id !== next.action.id;
   const patted = previous && previous.patCount !== next.patCount;
   if (actionChanged) loadFrames(next.action);
@@ -232,11 +208,11 @@ function render(next) {
     kick(-2.7);
   } else if (previous && actionChanged) kick(-1.5);
   if (previous?.showBubble && !state.showBubble) {
+    quotes.reset();
     clearTimeout(hideTimer);
     bubble.hidden = true;
   }
   if (previous?.ambientChatter !== next.ambientChatter || previous?.showBubble !== next.showBubble) scheduleChatter();
-  if (!bubble.hasAttribute('data-quota-report')) bubble.dataset.bubbleStyle = state.action.bubbleStyle || 'speech';
   renderQuotaRing(next.quotaFraction);
   measureHitRegions();
 }
@@ -313,9 +289,7 @@ document.addEventListener('contextmenu', event => {
 });
 bubble.addEventListener('click', () => api.nextQuote());
 quotaRing.addEventListener('click', () => api.reportQuota());
-quotaRing.addEventListener('transitionend', measureHitRegions);
-bubble.addEventListener('animationend', measureHitRegions);
-window.addEventListener('resize', () => { locateQuotaRing(); measureHitRegions(); });
+window.addEventListener('resize', measureHitRegions);
 document.addEventListener('visibilitychange', () => { syncAnimation(); scheduleChatter(); measureHitRegions(); });
 motion.addEventListener('change', syncAnimation);
 const resizeObserver = new ResizeObserver(measureHitRegions);
@@ -337,11 +311,11 @@ async function init() {
     }
   }
   api.onUpdate(render);
-  api.onQuote(showQuote);
+  api.onQuote(offerQuote);
   api.onChime(chime);
   api.onMeasure(measureHitRegions);
   render(initial);
-  showQuote(initial.quote);
+  offerQuote(initial.quote);
 }
 
 void init();

@@ -12,35 +12,76 @@ body {
   overflow: hidden;
   user-select: none;
   display: grid;
-  grid-template-rows: 182px 1fr;
-  justify-items: center;
+  grid-template: "sidebar character" 1fr / 242px var(--character-size);
+  gap: 18px;
+  justify-content: center;
 }
 
+body[data-side="right"] {
+  grid-template: "character sidebar" 1fr / var(--character-size) 242px;
+}
 .bubble-space {
+  grid-area: sidebar;
   display: grid;
-  width: 100%;
-  align-items: end;
-  justify-items: center;
+  align-items: start;
+  justify-items: end;
+  padding-top: 44px;
   z-index: 1;
   pointer-events: none;
 }
+body[data-side="right"] .bubble-space { justify-items: start; }
 .bubble {
-  max-width: 396px;
-  max-height: 152px;
+  --tail-top: 24px;
+  max-width: 100%;
   min-height: 64px;
-  margin: 0 0 8px;
-  padding: 14px 22px;
+  margin: 0;
+  padding: 14px 16px;
   font-size: 22px;
   font-weight: 620;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
   line-height: 1.26;
   pointer-events: auto;
 }
+.bubble::before {
+  clip-path: polygon(0 0, 100% 0, 100% calc(var(--tail-top) + .5px),
+    calc(100% - 1px) calc(var(--tail-top) + .5px),
+    calc(100% - 1px) calc(var(--tail-top) + 15.5px),
+    100% calc(var(--tail-top) + 15.5px), 100% 100%, 0 100%);
+}
+.bubble-tail {
+  top: var(--tail-top);
+  left: calc(100% - 1px);
+  width: 10px;
+  height: 16px;
+}
+body[data-side="right"] .bubble::before { scale: -1 1; }
+body[data-side="right"] .bubble-tail {
+  left: auto;
+  right: calc(100% - 1px);
+  scale: -1 1;
+}
 .bubble[data-bubble-style="thought"] {
-  padding-inline: 28px;
+  padding-inline: 20px;
+}
+.bubble[data-bubble-style="thought"]::after,
+.bubble[data-bubble-style="thought"] .quote-line::after {
+  top: 27px;
+  left: calc(100% + 3px);
+}
+.bubble[data-bubble-style="thought"] .quote-line::after {
+  top: 31px;
+  left: calc(100% + 13px);
+}
+body[data-side="right"] .bubble[data-bubble-style="thought"]::after,
+body[data-side="right"] .bubble[data-bubble-style="thought"] .quote-line::after {
+  left: auto;
+  right: calc(100% + 3px);
+}
+body[data-side="right"] .bubble[data-bubble-style="thought"] .quote-line::after {
+  right: calc(100% + 13px);
 }
 .bubble[data-bubble-style="love"] {
-  padding-inline: 24px 40px;
+  padding-inline: 16px 34px;
 }
 .bubble[data-bubble-style="love"] .bubble-heart {
   top: 8px;
@@ -50,11 +91,11 @@ body {
 .quote-line {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 5;
   overflow: hidden;
 }
 .bubble[data-quota-report] {
-  max-height: none;
+  width: 236px;
   min-height: 0;
   padding: 12px 17px;
   font-size: 15px;
@@ -64,7 +105,7 @@ body {
 }
 .bubble[data-quota-report] .quote-line {
   display: grid;
-  grid-template-columns: auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
   gap: 5px 22px;
 }
@@ -72,8 +113,12 @@ body {
   justify-self: end;
 }
 #character {
+  grid-area: character;
   position: relative;
   align-self: end;
+  margin-bottom: 10px;
+  overflow: clip;
+  overflow-clip-margin: 7px;
   width: var(--character-size);
   height: var(--character-size);
   padding: 0;
@@ -86,9 +131,10 @@ body {
 #character:active { cursor: grabbing; }
 #character img { -webkit-user-drag: none; }
 #quota-ring {
-  position: absolute;
-  left: calc(50% + var(--character-size) / 2 - 27px);
-  bottom: calc(var(--character-size) - 64px);
+  grid-area: sidebar;
+  align-self: end;
+  justify-self: end;
+  margin: 0 5px 37px;
   display: grid;
   place-items: center;
   width: 44px;
@@ -103,11 +149,11 @@ body {
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  transition: background-color .16s ease-out, scale .16s ease-out;
+  transition: background-color .16s ease-out;
 }
+body[data-side="right"] #quota-ring { justify-self: start; }
 #quota-ring:hover {
   background-color: rgba(30, 36, 47, 0.92);
-  scale: 1.05;
 }
 #quota-ring svg, .quota-value {
   grid-area: 1 / 1;
@@ -139,8 +185,10 @@ body {
   background-repeat: no-repeat;
 }
 .heart { text-shadow: 1px 1px 0 #6E8BFF, -1px -1px 0 #FFF4F7; }
+.bubble.popping { animation-name: desktop-bubble-enter; }
+@keyframes desktop-bubble-enter { from { opacity: .84; } }
 @media (prefers-reduced-motion: reduce) {
   #quota-ring { transition: none; }
-  #quota-ring:hover { scale: 1; }
+  .bubble.popping { animation: none; }
   #frames { transform: none !important; will-change: auto; }
 }

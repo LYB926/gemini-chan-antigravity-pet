@@ -14,7 +14,8 @@ const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
-const baseSize = { width: 430, height: 460 };
+const baseSize = { width: 560, height: 300 };
+const sides = [['Left (Default)', 'left'], ['Right', 'right']];
 const sizes = [
   ['Compact (80%)', 0.8], ['Normal (100%)', 1], ['Large (120%)', 1.2]
 ];
@@ -45,7 +46,8 @@ async function start() {
   const settings = {
     lockAction: saved?.lockAction === true,
     pinned: saved?.lockAction === true && actions.has(saved.pinned) ? saved.pinned : null,
-    scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1
+    scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1,
+    side: saved?.side === 'right' ? 'right' : 'left'
   };
   const playback = createActionPlayback(settings);
   for (const [key, fallback] of Object.entries({
@@ -152,28 +154,25 @@ async function start() {
     catch (error) { log('Could not save desktop settings', error); }
   }
 
-  function update() {
+  function update({ interactive = false } = {}) {
     if (page.isCrashed()) return;
     const snapshot = source.snapshot(settings.ambientChatter);
     const id = playback.resolve(snapshot, source.petAction);
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
-    const next = { action, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
+    const next = { action, side: settings.side, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
       sfxEnabled: settings.sfxEnabled, patCount,
       quotaFraction: settings.showQuotaRing ? snapshot.primaryPool?.fraction : undefined };
     const actionChanged = current?.action !== action;
-    if (actionChanged || current.showBubble !== next.showBubble ||
+    const needsQuote = actionChanged || !current.showBubble;
+    if (actionChanged || current.side !== next.side || current.showBubble !== next.showBubble ||
         current.ambientChatter !== next.ambientChatter || current.sfxEnabled !== next.sfxEnabled ||
         current.patCount !== next.patCount || current.quotaFraction !== next.quotaFraction) {
       page.send('pet:update', next);
-      if (next.showBubble && !snapshot.quotaAlert &&
-          (actionChanged || !current.showBubble || current.patCount !== patCount)) {
-        showQuote(action);
-      }
       current = next;
     }
-    if (next.showBubble && snapshot.quotaAlert) {
-      currentQuote = snapshot.quotaAlert;
-      page.send('pet:quote', currentQuote);
+    if (next.showBubble && !interactive) {
+      if (snapshot.quotaAlert) sendQuote({ text: snapshot.quotaAlert, style: action.bubbleStyle });
+      else if (needsQuote) showQuote();
     }
     if (tray && x11) {
       const key = JSON.stringify([settings, playback.selected, window.isVisible()]);
@@ -185,16 +184,19 @@ async function start() {
     return snapshot;
   }
 
-  function showQuote(action = current.action) {
-    currentQuote = source.pickQuote(action.id, settings.ambientChatter);
-    page.send('pet:quote', currentQuote);
+  function sendQuote(quote) {
+    currentQuote = quote;
+    page.send('pet:quote', quote);
+  }
+
+  function showQuote(interactive = false) {
+    const { id, bubbleStyle } = current.action;
+    sendQuote({ text: source.pickQuote(id, settings.ambientChatter), style: bubbleStyle, interactive });
   }
 
   function nextQuote() {
-    const before = current?.action;
     source.interact();
-    update();
-    if (settings.showBubble && current.action === before) showQuote();
+    if (update({ interactive: true }) && settings.showBubble) showQuote(true);
   }
 
   function selectAction(id) {
@@ -251,6 +253,9 @@ async function start() {
       checkbox('Ambient Chatter', 'ambientChatter'),
       checkbox('Show Comic Bubble', 'showBubble'),
       checkbox('Sound Effects', 'sfxEnabled'),
+      { label: 'Layout Side', submenu: sides.map(([label, side]) => ({
+        label, type: 'radio', checked: settings.side === side, click: () => toggle('side', side)
+      })) },
       { label: 'Size', submenu: sizes.map(([label, scale]) => ({
         label, type: 'radio', checked: settings.scale === scale, click: () => changeSize(scale)
       })) },
@@ -295,7 +300,7 @@ async function start() {
     source.interact();
     playback.headpat();
     patCount++;
-    update();
+    if (update({ interactive: true }) && settings.showBubble) showQuote(true);
     if (settings.sfxEnabled) page.send('pet:chime');
   });
   listen('pet:next-quote', nextQuote);
@@ -304,16 +309,16 @@ async function start() {
   });
   listen('pet:report-quota', () => {
     if (!settings.showQuotaRing) return;
-    const snapshot = update();
+    const snapshot = update({ interactive: true });
     if (!snapshot) return;
-    page.send('pet:quote', formatQuotaReport(snapshot.quota), true);
+    sendQuote({ rows: formatQuotaReport(snapshot.quota), style: 'speech', interactive: true });
     try { source.refreshQuotas(); }
     catch (error) { log('Could not request quota refresh', error); }
   });
   listen('pet:menu', () => buildMenu().popup({ window }));
   listen('pet:hit-regions', regions => {
     if (!Array.isArray(regions) || regions.length > 3 || !regions.every(rect =>
-      rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isSafeInteger) &&
+      rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) &&
       rect.width > 0 && rect.height > 0)) return;
     rects = regions;
     syncInput();

@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('pet', {
   init: () => ipcRenderer.invoke('pet:init'),
   onUpdate: callback => { ipcRenderer.on('pet:update', (_event, data) => callback(data)); },
-  onQuote: callback => { ipcRenderer.on('pet:quote', (_event, quote, requested) => callback(quote, requested)); },
+  onQuote: callback => { ipcRenderer.on('pet:quote', (_event, quote) => callback(quote)); },
   onChime: callback => ipcRenderer.on('pet:chime', () => callback()),
   onMeasure: callback => { ipcRenderer.on('pet:measure', () => callback()); },
   setHitRegions: rects => ipcRenderer.send('pet:hit-regions', rects),

@@ -15,6 +15,7 @@ import { loadCharacter } from '../desktop/character-loader.mjs';
 import { hitsInteractiveRegion, measureVisibleHitRegions } from '../desktop/hit-test.mjs';
 import { createLogger } from '../desktop/logger.mjs';
 import { formatQuotaReport, primaryQuotaPool, trackQuotaStep } from '../desktop/quota.mjs';
+import { createQuoteThrottle, minDisplayMs } from '../desktop/quote-throttle.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
@@ -111,13 +112,97 @@ test('quotes.json provides eight short lines per state and twelve ambient lines'
   const all = [...Object.values(quotes.states).flat(), ...quotes.ambient];
   assert.equal(new Set(all).size, 156);
   assert.ok(all.every(line => typeof line === 'string' && line === line.trim() && line.length <= 80));
+  assert.ok(all.every(line => !/\bsenpai\b/i.test(line)));
   const wordCount = line => (line.match(/[a-z]+(?:['’-][a-z]+)*/gi) ?? []).length;
   for (const [name, lines] of [...Object.entries(quotes.states), ['ambient', quotes.ambient]]) {
     const counts = lines.map(wordCount);
-    assert.ok(counts.every(count => count >= 1 && count <= 9), name);
+    assert.ok(counts.every(count => count >= 1 && count <= 8), name);
     assert.equal(counts.filter(count => count <= 4).length, name === 'ambient' ? 9 : 6, name);
   }
   assert.deepEqual(mergeQuotes(ids, quotes, null), quotes);
+});
+
+function quoteTimeline() {
+  let time = 0;
+  const timers = new Map();
+  const shown = [];
+  const throttle = createQuoteThrottle(quote => shown.push([time, quote.text]), {
+    now: () => time,
+    schedule(callback, delay) {
+      const timer = Symbol();
+      timers.set(timer, { callback, at: time + delay });
+      return timer;
+    },
+    cancel(timer) { timers.delete(timer); }
+  });
+
+  return {
+    shown,
+    offer: (text, interactive) => throttle.offer({ text, interactive }),
+    reset: throttle.reset,
+    advance(to) {
+      for (const [timer, { callback, at }] of timers) {
+        if (at > to) continue;
+        time = at;
+        timers.delete(timer);
+        callback();
+      }
+      time = to;
+    }
+  };
+}
+
+test('desktop quotes hold for 1.2 seconds and flush only the newest automatic message', () => {
+  assert.equal(minDisplayMs, 1200);
+  const { advance, offer, shown } = quoteTimeline();
+  offer('idle');
+  advance(200);
+  offer('thinking');
+  advance(800);
+  offer('quota alert');
+  advance(1199);
+  assert.deepEqual(shown, [[0, 'idle']]);
+  advance(1200);
+  assert.deepEqual(shown, [[0, 'idle'], [1200, 'quota alert']]);
+  offer('ambient');
+  advance(2399);
+  assert.equal(shown.length, 2);
+  advance(2400);
+  assert.deepEqual(shown.at(-1), [2400, 'ambient']);
+});
+
+test('desktop quote clicks respond immediately, discard old pending quotes and restart the lock', () => {
+  const { advance, offer, shown } = quoteTimeline();
+  offer('idle');
+  advance(200);
+  offer('stale ambient');
+  advance(300);
+  offer('quota report', true);
+  advance(1200);
+  assert.deepEqual(shown, [[0, 'idle'], [300, 'quota report']]);
+  offer('state change');
+  advance(1499);
+  assert.equal(shown.length, 2);
+  advance(1500);
+  assert.deepEqual(shown.at(-1), [1500, 'state change']);
+  offer('queued alert');
+  advance(1600);
+  offer('headpat', true);
+  advance(1700);
+  offer('next quote', true);
+  advance(3000);
+  assert.deepEqual(shown.slice(3), [[1600, 'headpat'], [1700, 'next quote']]);
+});
+
+test('hiding desktop quotes clears the pending message and releases the lock', () => {
+  const { advance, offer, reset, shown } = quoteTimeline();
+  offer('visible');
+  offer('queued');
+  advance(100);
+  reset();
+  offer('reopened');
+  advance(1200);
+  assert.deepEqual(shown, [[0, 'visible'], [100, 'reopened']]);
 });
 
 test('custom quotes extend known pools and ignore malformed or repeated entries', () => {
@@ -262,6 +347,17 @@ test('desktop quota ring is hidden by default and only contributes a hit region 
     ring.hidden = true;
     assert.equal(hit(x, y), false);
   }
+});
+
+test('desktop preserves fractional bounds until converting to screen coordinates', () => {
+  const rect = { left: 101.5, top: 20, right: 140.5, bottom: 40 };
+  const regions = measureVisibleHitRegions([{ getBoundingClientRect: () => rect }]);
+  assert.deepEqual(regions, [{ x: 101.5, y: 20, width: 39, height: 20 }]);
+  const hit = x => hitsInteractiveRegion({ x, y: 30 }, { x: 0, y: 0 }, 1.2, regions);
+  assert.equal(hit(120), false);
+  assert.equal(hit(121), true);
+  assert.equal(hit(168), true);
+  assert.equal(hit(169), false);
 });
 
 test('desktop character loader accepts legacy PNG frames and WebP or PNG sprite sheets', t => {

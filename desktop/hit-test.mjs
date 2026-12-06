@@ -21,9 +21,7 @@ export function hitsInteractiveRegion(cursor, position, scale, rects) {
 
 export function measureVisibleHitRegions(elements) {
   return elements.filter(element => !element.hidden).map(element => {
-    const bounds = element.getBoundingClientRect();
-    const x = Math.floor(bounds.left);
-    const y = Math.floor(bounds.top);
-    return { x, y, width: Math.ceil(bounds.right) - x, height: Math.ceil(bounds.bottom) - y };
+    const { left, top, right, bottom } = element.getBoundingClientRect();
+    return { x: left, y: top, width: right - left, height: bottom - top };
   }).filter(rect => rect.width > 0 && rect.height > 0);
 }
