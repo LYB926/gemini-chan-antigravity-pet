@@ -246,18 +246,22 @@ test('desktop quota ring is hidden by default and only contributes a hit region 
   const character = element(80, 190, 270, 270);
   const bubble = element(90, 50, 250, 100);
   // Keep the same bounds while hidden to verify explicit exclusion.
-  const ring = element(360, 330, 48, 48, true);
+  const ring = element(321, 208, 48, 48, true);
   const measure = () => measureVisibleHitRegions([character, bubble, ring]);
-  const hit = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 0.8, measure());
   assert.equal(measure().length, 2);
-  assert.equal(hit(304, 283), false);
-  ring.hidden = false;
-  assert.equal(measure().length, 3);
-  assert.equal(hit(304, 283), true);
-  assert.equal(hit(329, 283), false);
-  assert.equal(hit(208, 283), true);
-  ring.hidden = true;
-  assert.equal(hit(304, 283), false);
+  for (const scale of [0.8, 1, 1.2]) {
+    const hit = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, scale, measure());
+    const x = Math.floor(359 * scale);
+    const y = Math.floor(232 * scale);
+    assert.equal(hit(x, y), false);
+    ring.hidden = false;
+    assert.equal(measure().length, 3);
+    assert.equal(hit(x, y), true);
+    assert.equal(hit(Math.ceil(369 * scale), y), false);
+    assert.equal(hit(Math.floor(215 * scale), y), true);
+    ring.hidden = true;
+    assert.equal(hit(x, y), false);
+  }
 });
 
 test('desktop character loader accepts legacy PNG frames and WebP or PNG sprite sheets', t => {
@@ -409,7 +413,7 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   const low = desktop.snapshot(false);
   assert.equal(low.state, 'low_quota');
   assert.deepEqual(low.primaryPool, { name: 'Gemini', fraction: 0.125, resetTime });
-  assert.equal(low.quotaAlert, 'Gemini 12.5% left · 1h 31m');
+  assert.equal(low.quotaAlert, 'Gemini 13% left · 1h 31m');
   assert.equal(desktop.snapshot(false).quotaAlert, undefined);
   writeQuota(0.95, { resetUntil: now + 2000 });
   assert.equal(desktop.snapshot(false).state, 'reset_hype');
@@ -422,18 +426,23 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   assert.equal(desktop.snapshot(false).primaryPool, undefined);
 });
 
-test('desktop quota report prioritizes Gemini and Claude with compact countdowns', () => {
+test('desktop quota report shows Weekly, Gemini and Claude first, one rounded pool per line', () => {
   const now = Date.parse('2026-12-06T12:00:00Z');
-  const gemini = { name: 'Gemini', fraction: 0.82, resetTime: '2026-12-06T14:00:00Z' };
-  const claude = { name: 'Claude', fraction: 0.65, resetTime: '2026-12-06T16:00:00Z' };
+  const gemini = { name: 'Gemini', fraction: 0.959, resetTime: '2026-12-06T14:56:00Z' };
+  const claude = { name: 'Claude', fraction: 1, resetTime: '2026-12-06T16:58:00Z' };
+  const weekly = { name: 'Weekly', fraction: 0.749, resetTime: '2026-12-08T12:00:00Z' };
   const openAI = { name: 'OpenAI', fraction: 0.12 };
+  const other = { name: 'Other', fraction: 0.98 };
   const quota = pools => ({ available: true, pools });
-  assert.equal(formatQuotaReport(quota([claude, gemini]), now), 'Gemini 82% (2h) · Claude 65% (4h)');
-  assert.equal(formatQuotaReport(quota([gemini]), now), 'Gemini 82% · resets in 2h');
-  assert.equal(formatQuotaReport(quota([openAI, claude, gemini]), now),
-    'Gemini 82% (2h) · Claude 65% (4h) · OpenAI 12%');
+  assert.equal(formatQuotaReport(quota([claude, other, gemini]), now),
+    'Gemini (5h) 96% · 2h 56m\nClaude (5h) 100% · 4h 58m');
+  assert.equal(formatQuotaReport(quota([gemini]), now), 'Gemini (5h) 96% · 2h 56m');
+  assert.equal(formatQuotaReport(quota([other, openAI, claude, weekly, gemini]), now),
+    'Weekly 75% · 48h\nGemini (5h) 96% · 2h 56m\nClaude (5h) 100% · 4h 58m\nOpenAI 12%');
+  assert.equal(formatQuotaReport(quota([other]), now), 'Other 98%');
+  assert.equal(formatQuotaReport(quota([{ ...gemini, fraction: NaN }, other]), now), 'Other 98%');
   assert.equal(formatQuotaReport(quota([{ ...gemini, fraction: 0, resetTime: new Date(now).toISOString() }]), now),
-    'Gemini 0% · reset due');
+    'Gemini (5h) 0% · reset due');
   assert.equal(formatQuotaReport(emptyQuota, now), 'Quota syncing...');
   assert.equal(primaryQuotaPool(quota([claude, gemini, openAI])), gemini);
   assert.equal(primaryQuotaPool(quota([claude, openAI])), openAI);
@@ -596,6 +605,17 @@ test('quota handles zero, unavailable data and malformed fields', () => {
   ]);
 });
 
+test('quota exposes a weekly pool only when the upstream model label identifies it', () => {
+  const quota = parseQuota(payload(
+    quotaRow('Gemini Pro', 0.959),
+    quotaRow('Gemini Weekly quota', 0.749, late)
+  ));
+  assert.deepEqual(quota.pools, [
+    { name: 'Weekly', fraction: 0.749, resetTime: late },
+    { name: 'Gemini', fraction: 0.959, resetTime: early }
+  ]);
+});
+
 test('quota alarms fire below 25% and only matching pools can trigger a refill', () => {
   const below = parseQuota(payload(quotaRow('Gemini', 0.249)));
   const edge = parseQuota(payload(quotaRow('Gemini', 0.25)));
@@ -616,7 +636,8 @@ test('countdown and percentage render readable thresholds', () => {
   assert.equal(formatCountdown('2026-12-06T10:00:01.000Z', now), 'Resets in <1m');
   assert.equal(formatCountdown('2026-12-06T10:00:00.000Z', now), 'Reset due');
   assert.equal(formatCountdown(null, now), 'Reset time unavailable');
-  assert.equal(formatPercent(0.988), '98.8%');
+  assert.equal(formatPercent(0.988), '99%');
+  assert.equal(formatPercent(0.145), '15%');
   assert.equal(formatPercent(1), '100%');
 });
 

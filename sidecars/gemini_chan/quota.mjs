@@ -1,6 +1,7 @@
 export const emptyQuota = { available: false, plan: null, pools: [] };
 
 function poolName(label, model) {
+  if (/\bweekly\b/i.test(label)) return 'Weekly';
   const names = [
     [/gemini/i, 'Gemini'],
     [/claude/i, 'Claude'],
@@ -32,7 +33,7 @@ export function parseQuota(payload) {
       pools.set(name, { name, fraction, resetTime });
     }
   }
-  const order = ['Gemini', 'Claude', 'OpenAI', 'DeepSeek', 'Qwen', 'Grok', 'Other'];
+  const order = ['Weekly', 'Gemini', 'Claude', 'OpenAI', 'DeepSeek', 'Qwen', 'Grok', 'Other'];
   const plan = user.planStatus?.planInfo?.planName;
   return {
     available: pools.size > 0,

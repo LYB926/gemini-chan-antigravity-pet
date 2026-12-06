@@ -4,6 +4,7 @@
   font-family: system-ui, sans-serif;
   --pink: light-dark(#E9427B, #FF8EB5);
   --focus: light-dark(#1A73E8, #669DF6);
+  --character-size: 270px;
 }
 
 body {
@@ -11,7 +12,7 @@ body {
   overflow: hidden;
   user-select: none;
   display: grid;
-  grid-template-rows: 176px 1fr;
+  grid-template-rows: 182px 1fr;
   justify-items: center;
 }
 
@@ -29,18 +30,13 @@ body {
   min-height: 64px;
   margin: 0 0 8px;
   padding: 14px 22px;
-  border-width: 3px;
   font-size: 22px;
   font-weight: 780;
   line-height: 1.26;
-  box-shadow: 4px 4px 0 var(--bubble-shadow);
   pointer-events: auto;
 }
 .bubble[data-bubble-style="thought"] {
   padding-inline: 28px;
-}
-.bubble[data-bubble-style="burst"] {
-  box-shadow: 4px 4px 0 var(--bubble-shadow), 7px 7px 0 var(--bubble-shadow-outer);
 }
 .bubble[data-bubble-style="love"] {
   padding-inline: 24px 40px;
@@ -58,7 +54,12 @@ body {
 }
 .bubble[data-quota-report] {
   max-height: none;
-  padding: 10px 16px;
+  padding: 6px 16px;
+  font-size: 18px;
+  font-weight: 690;
+  line-height: 1.18;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
 }
 .bubble[data-quota-report] .quote-line {
   display: block;
@@ -69,8 +70,8 @@ body {
 #character {
   position: relative;
   align-self: end;
-  width: 270px;
-  height: 270px;
+  width: var(--character-size);
+  height: var(--character-size);
   padding: 0;
   border: 0;
   border-radius: 32px;
@@ -81,28 +82,26 @@ body {
 #character:active { cursor: grabbing; }
 #character img { -webkit-user-drag: none; }
 #quota-ring {
-  --quota-arc: light-dark(#1A73E8, #4285F4);
   position: absolute;
-  right: 22px;
-  bottom: 82px;
+  left: calc(50% + var(--character-size) / 2 - 29px);
+  bottom: calc(var(--character-size) - 66px);
   display: grid;
   place-items: center;
   width: 48px;
   height: 48px;
   padding: 0;
-  border: 2px solid light-dark(#1A73E8, #669DF6);
+  border: 1px solid #8195C86B;
   border-radius: 50%;
-  background: #F8FBFF;
-  color: #0F2557;
-  box-shadow: 2px 3px 0 light-dark(#90B7F9, #0B1528);
-  font-size: 11px;
+  background: radial-gradient(circle at 40% 25%, #303E60, #141B2D 70%);
+  color: #FFFFFF;
+  box-shadow: inset 0 1px 4px #B1C5FF35, 0 3px 9px #141B2D66;
+  font-size: 12px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
-#quota-ring[data-low] { --quota-arc: #EA4335; }
 #quota-ring:hover {
-  background: #EAF3FF;
-  box-shadow: 3px 4px 0 light-dark(#90B7F9, #0B1528);
+  border-color: #A5B8F5;
+  box-shadow: inset 0 1px 4px #B1C5FF50, 0 3px 10px #4285F466;
 }
 #quota-ring svg, .quota-value {
   grid-area: 1 / 1;
@@ -114,12 +113,13 @@ body {
   fill: none;
   stroke-width: 4;
 }
-.quota-track { stroke: #DCE6F3; }
+.quota-track { stroke: #475474; }
 .quota-progress {
-  stroke: var(--quota-arc);
+  stroke: url(#quota-gemini);
   transform: rotate(-90deg);
   transform-origin: center;
 }
+#quota-ring[data-low] .quota-progress { stroke: url(#quota-warning); }
 #frames {
   display: grid;
   place-items: center;

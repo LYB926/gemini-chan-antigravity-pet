@@ -1,5 +1,5 @@
 export function formatPercent(fraction) {
-  return (fraction * 100).toFixed(1).replace(/\.0$/, '') + '%';
+  return Math.round((fraction + Number.EPSILON) * 100) + '%';
 }
 
 export function formatCountdown(resetTime, now = Date.now()) {

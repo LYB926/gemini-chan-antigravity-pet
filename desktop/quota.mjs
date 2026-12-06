@@ -20,14 +20,16 @@ function compactCountdown(resetTime, now) {
 export function formatQuotaReport(quota, now) {
   const pools = quota.available ? quota.pools.filter(isAvailablePool) : [];
   if (!pools.length) return 'Quota syncing...';
-  const priority = name => name === 'Gemini' ? 0 : name === 'Claude' ? 1 : 2;
-  return pools.sort((a, b) => priority(a.name) - priority(b.name)).map(pool => {
-    const remaining = `${pool.name} ${formatPercent(pool.fraction)}`;
+  const namedPools = pools.filter(pool => pool.name !== 'Other');
+  const priority = { Weekly: 0, Gemini: 1, Claude: 2 };
+  return (namedPools.length ? namedPools : pools).sort((a, b) =>
+    (priority[a.name] ?? 3) - (priority[b.name] ?? 3)
+  ).map(pool => {
+    const label = pool.name === 'Gemini' || pool.name === 'Claude' ? `${pool.name} (5h)` : pool.name;
+    const remaining = `${label} ${formatPercent(pool.fraction)}`;
     const countdown = compactCountdown(pool.resetTime, now);
-    if (!countdown) return remaining;
-    if (pools.length > 1) return `${remaining} (${countdown})`;
-    return `${remaining} · ${countdown === 'reset due' ? countdown : 'resets in ' + countdown}`;
-  }).join(' · ');
+    return countdown ? `${remaining} · ${countdown}` : remaining;
+  }).join('\n');
 }
 
 export function trackQuotaStep(previous, pool, now) {

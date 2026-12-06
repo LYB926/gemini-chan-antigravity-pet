@@ -67,23 +67,25 @@ h1 span { color: var(--accent); }
 .bubble {
   --bubble-fill: light-dark(#F8FBFF, #152238);
   --bubble-text: light-dark(#0F2557, #F0F6FF);
-  --bubble-edge: light-dark(#1A73E8, #669DF6);
-  --bubble-shadow: light-dark(#4285F4, #0B1528);
+  --bubble-edge: #4285F4;
+  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 8%, #34A853 36%, #FBBC05 68%, #EA4335);
+  --bubble-shadow: light-dark(#4285F433, #7B61FF30);
   position: relative;
   z-index: 1;
   max-width: min(93%, 268px);
   min-height: 44px;
   margin-bottom: 7px;
   padding: 8px 14px;
-  border: 2px solid var(--bubble-edge);
+  border: 3px solid transparent;
   border-radius: 15px 15px 13px 14px;
-  background: var(--bubble-fill);
+  background: linear-gradient(var(--bubble-fill), var(--bubble-fill)) padding-box,
+    var(--bubble-gradient) border-box;
   color: var(--bubble-text);
   font-size: 13px;
   font-weight: 720;
   line-height: 1.3;
   overflow-wrap: anywhere;
-  box-shadow: 3px 3px 0 var(--bubble-shadow);
+  box-shadow: 0 4px 12px var(--bubble-shadow);
   transform-origin: 54% 100%;
 }
 .bubble::before,
@@ -92,28 +94,29 @@ h1 span { color: var(--accent); }
   pointer-events: none;
 }
 .bubble::after {
-  top: 100%;
-  left: 54%;
+  top: calc(100% - 1px);
+  left: calc(54% + 1px);
   width: 17px;
   height: 14px;
   background: var(--bubble-fill);
-  clip-path: polygon(0 0, 100% 0, 24% 74%);
+  clip-path: polygon(0 0, 100% 0, 20% 87%);
   content: '';
 }
 .bubble::before {
-  top: calc(100% + 1px);
+  top: 100%;
   left: calc(54% - 2px);
-  width: 21px;
-  height: 15px;
+  width: 23px;
+  height: 16px;
   background: var(--bubble-edge);
-  clip-path: polygon(0 0, 100% 0, 26% 100%);
+  clip-path: polygon(0 0, 100% 0, 23% 100%);
   content: '';
 }
+.quote-line { white-space: pre-line; }
 
 .bubble[data-bubble-style="thought"] {
   --bubble-fill: light-dark(#F2F5FF, #1D2240);
-  --bubble-edge: light-dark(#5B6CFF, #9AAEFF);
-  --bubble-shadow: #4285F4;
+  --bubble-edge: light-dark(#6268E8, #9AAEFF);
+  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 12%, #4285F4 58%, #7B61FF);
   border-radius: 32px 26px 31px 24px / 22px 25px 21px 23px;
   padding-inline: 18px;
 }
@@ -124,7 +127,7 @@ h1 span { color: var(--accent); }
   left: 24%;
   width: 20px;
   height: 9px;
-  border: 2px solid var(--bubble-edge);
+  border: 2px solid #7B61FF;
   border-bottom: 0;
   border-radius: 50% 50% 0 0 / 80% 80% 0 0;
   background: var(--bubble-fill);
@@ -161,10 +164,9 @@ h1 span { color: var(--accent); }
 .bubble[data-bubble-style="burst"] {
   --bubble-fill: light-dark(#FFFBF2, #2C1F24);
   --bubble-edge: light-dark(#EA4335, #FF7B72);
-  --bubble-shadow: #FBBC05;
-  --bubble-shadow-outer: #4285F4;
+  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 12%, #FBBC05 64%, #F8D66D);
+  --bubble-shadow: light-dark(#FBBC0552, #EA433559);
   border-radius: 3px 15px 4px 13px;
-  box-shadow: 3px 3px 0 var(--bubble-shadow), 5px 5px 0 var(--bubble-shadow-outer);
 }
 .bubble[data-bubble-style="burst"]::before,
 .bubble[data-bubble-style="burst"]::after { transform: skewX(-17deg); }
@@ -172,7 +174,8 @@ h1 span { color: var(--accent); }
 .bubble[data-bubble-style="love"] {
   --bubble-fill: light-dark(#FFF4F7, #2F1D2B);
   --bubble-edge: light-dark(#E9427B, #FF8EB5);
-  --bubble-shadow: #6E8BFF;
+  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 10%, #7B61FF 62%, #4285F4);
+  --bubble-shadow: light-dark(#7B61FF42, #E9427B55);
   border-radius: 19px;
   padding-inline: 24px 28px;
 }

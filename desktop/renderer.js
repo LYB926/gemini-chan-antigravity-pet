@@ -1,4 +1,5 @@
 import { measureVisibleHitRegions } from './hit-test.mjs';
+import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 
 const api = window.pet;
 const character = document.getElementById('character');
@@ -45,11 +46,11 @@ function measureHitRegions() {
 function renderQuotaRing(fraction) {
   quotaRing.hidden = !Number.isFinite(fraction);
   if (quotaRing.hidden) return;
-  const percent = Math.floor(fraction * 100 + Number.EPSILON * 100);
-  quotaValue.textContent = percent + '%';
+  const percent = formatPercent(fraction);
+  quotaValue.textContent = percent;
   quotaProgress.setAttribute('stroke-dasharray', `${fraction * 100} 100`);
   quotaRing.toggleAttribute('data-low', fraction < 0.25);
-  quotaRing.setAttribute('aria-label', `Show model quotas, ${percent}% remaining`);
+  quotaRing.setAttribute('aria-label', `Show model quotas, ${percent} remaining`);
 }
 
 function loadFrames({ frames: urls, frameMs: duration, spriteSheet }) {
@@ -143,7 +144,7 @@ function scheduleChatter() {
 
 function showQuote(quote, requested = false) {
   if ((!state?.showBubble && !requested) || !quote) return;
-  line.textContent = quote;
+  line.textContent = requested ? quote.replace(/(\d+h) (?=\d+m)/g, '$1\u00A0') : quote;
   bubble.title = state.showBubble ? quote + '\nClick for another quote' : quote;
   bubble.toggleAttribute('data-quota-report', requested);
   bubble.hidden = false;
@@ -275,6 +276,7 @@ motion.addEventListener('change', syncAnimation);
 const resizeObserver = new ResizeObserver(measureHitRegions);
 resizeObserver.observe(character);
 resizeObserver.observe(bubble);
+resizeObserver.observe(quotaRing);
 
 async function init() {
   const initial = await api.init();
