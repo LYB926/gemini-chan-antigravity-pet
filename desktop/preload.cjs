@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('pet', {
   onUpdate: callback => { ipcRenderer.on('pet:update', (_event, data) => callback(data)); },
   onQuote: callback => { ipcRenderer.on('pet:quote', (_event, quote) => callback(quote)); },
   onChime: callback => ipcRenderer.on('pet:chime', () => callback()),
+  onMeasure: callback => { ipcRenderer.on('pet:measure', () => callback()); },
+  setHitRegions: rects => ipcRenderer.send('pet:hit-regions', rects),
   nextQuote: () => ipcRenderer.send('pet:next-quote'),
   ambientQuote: () => ipcRenderer.send('pet:ambient-quote'),
   headpat: () => ipcRenderer.send('pet:headpat'),

@@ -50,4 +50,18 @@ body {
 }
 #character:active { cursor: grabbing; }
 #character img { -webkit-user-drag: none; }
+#frames {
+  display: grid;
+  place-items: center;
+  animation: none;
+  transform-origin: center bottom;
+  will-change: transform;
+}
+.atlas {
+  display: block;
+  background-repeat: no-repeat;
+}
 .heart { text-shadow: 1px 1px 0 #fff1f8, -1px -1px 0 #9b2358; }
+@media (prefers-reduced-motion: reduce) {
+  #frames { transform: none !important; will-change: auto; }
+}

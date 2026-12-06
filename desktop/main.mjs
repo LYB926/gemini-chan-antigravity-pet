@@ -1,10 +1,17 @@
 import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, screen } from 'electron';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readJson, writeJson } from '../scripts/runtime-paths.mjs';
+import { writeJson } from '../scripts/runtime-paths.mjs';
 import { loadCharacter } from './character-loader.mjs';
+import { hitsInteractiveRegion, scaleHitRect } from './hit-test.mjs';
+import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter, preferencesPath } from './adapters/antigravity.mjs';
 
 const localFile = path => fileURLToPath(new URL(path, import.meta.url));
+const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
+const mac = process.platform === 'darwin';
+const x11 = process.platform === 'linux';
 const baseSize = { width: 300, height: 360 };
 const sizes = [
   ['Compact (80%)', 0.8], ['Normal (100%)', 1], ['Large (120%)', 1.2]
@@ -13,18 +20,26 @@ const groups = [
   ['Work States', 'work'], ['Reactions & Specials', 'reaction'], ['Chill & Vibes', 'vibe']
 ];
 
-if (process.platform === 'linux') app.commandLine.appendSwitch('ozone-platform', 'x11');
+if (x11) app.commandLine.appendSwitch('ozone-platform', 'x11');
 if (!app.requestSingleInstanceLock()) app.quit();
-else app.whenReady().then(start).catch(error => {
-  console.error('Desktop pet failed to start:', error);
-  app.exit(1);
-});
+else {
+  process.on('uncaughtExceptionMonitor', (error, origin) => log(origin, error));
+  app.whenReady().then(start).catch(error => {
+    log('Desktop pet failed to start', error);
+    console.error('Desktop pet failed to start:', error);
+    app.exit(1);
+  });
+}
 
 async function start() {
-  const character = loadCharacter(characterPack);
+  const character = loadCharacter(characterPack, log);
   const source = createAntigravityAdapter(character);
   const actions = new Map(character.actions.map(action => [action.id, action]));
-  const saved = readJson(preferencesPath);
+  let saved;
+  try { saved = JSON.parse(readFileSync(preferencesPath, 'utf8')); }
+  catch (error) {
+    if (error.code !== 'ENOENT') log('Could not read desktop settings', error);
+  }
   const settings = {
     pinned: actions.has(saved?.pinned) ? saved.pinned : null,
     scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1
@@ -43,18 +58,70 @@ async function start() {
   let trayMenuKey;
   let updateTimer;
   let exiting = false;
+  let rects = [];
+  let windowScale;
+  let ignoringMouse;
+  let shapeKey;
 
   const window = new BrowserWindow({
     ...baseSize, title: character.name, icon: character.logoPath,
     transparent: true, backgroundColor: '#00000000', frame: false, hasShadow: false,
-    alwaysOnTop: settings.alwaysOnTop, resizable: false, maximizable: false,
-    fullscreenable: false, skipTaskbar: false, show: false,
+    resizable: false, maximizable: false, fullscreenable: false,
+    focusable: false, thickFrame: false, skipTaskbar: true, show: false,
+    ...(mac && { type: 'panel', enableLargerThanScreen: true }),
     webPreferences: { preload: localFile('./preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false }
   });
   const page = window.webContents;
   page.on('will-navigate', event => event.preventDefault());
   page.setWindowOpenHandler(() => ({ action: 'deny' }));
+  page.on('render-process-gone', (_event, details) => {
+    log('render-process-gone', details);
+    rects = [];
+    endDrag();
+  });
+  page.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+    log('did-fail-load', { code, description, url, isMainFrame });
+  });
+  page.on('console-message', ({ level, message, sourceId, lineNumber }) => {
+    if (level === 'error') log('Renderer error', { message, sourceId, lineNumber });
+  });
   window.setMenuBarVisibility(false);
+  if (mac) {
+    window.setWindowButtonVisibility(false);
+    window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  }
+  setAlwaysOnTop();
+  setMouseIgnored(true);
+
+  function setAlwaysOnTop() {
+    if (settings.alwaysOnTop) window.setAlwaysOnTop(true, 'screen-saver', 1);
+    else window.setAlwaysOnTop(false);
+  }
+
+  function setMouseIgnored(value) {
+    if (ignoringMouse === value) return;
+    if (value) window.setIgnoreMouseEvents(true, { forward: false });
+    else window.setIgnoreMouseEvents(false);
+    ignoringMouse = value;
+  }
+
+  function syncInput() {
+    if (x11) {
+      if (!drag && !rects.length) {
+        setMouseIgnored(true);
+        return;
+      }
+      const shape = drag ? [] : rects.map(rect => scaleHitRect(rect, windowScale ?? 1));
+      setMouseIgnored(false);
+      const key = JSON.stringify(shape);
+      if (key !== shapeKey) {
+        window.setShape(shape);
+        shapeKey = key;
+      }
+    } else if (!drag && window.isVisible() && position) {
+      setMouseIgnored(!hitsInteractiveRegion(screen.getCursorScreenPoint(), position, windowScale, rects));
+    }
+  }
 
   function place(target = position, display) {
     display ??= target
@@ -67,16 +134,23 @@ async function start() {
     const x = Math.min(Math.max(target?.x ?? area.x + area.width - width - 18, area.x), area.x + area.width - width);
     const y = Math.min(Math.max(target?.y ?? area.y + area.height - height - 18, area.y), area.y + area.height - height);
     window.setBounds({ x, y, width, height });
-    if (page.getZoomFactor() !== scale) page.setZoomFactor(scale);
-    position = { x, y };
+    if (windowScale !== scale) {
+      page.setZoomFactor(scale);
+      windowScale = scale;
+      page.send('pet:measure');
+    }
+    const [actualX, actualY] = window.getPosition();
+    position = { x: actualX, y: actualY };
+    if (x11 && !drag) syncInput();
   }
 
   function save() {
     try { writeJson(preferencesPath, { ...settings, position }); }
-    catch (error) { console.error('Could not save desktop pet settings:', error.message); }
+    catch (error) { log('Could not save desktop settings', error); }
   }
 
   function update() {
+    if (page.isCrashed()) return;
     const { state, quota } = source.snapshot(settings.ambientChatter);
     const id = Date.now() < petUntil ? source.petAction : settings.pinned ?? state;
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
@@ -91,7 +165,7 @@ async function start() {
       }
       current = next;
     }
-    if (tray && process.platform === 'linux') {
+    if (tray && x11) {
       const key = JSON.stringify([settings, quota, window.isVisible()]);
       if (key !== trayMenuKey) {
         tray.setContextMenu(buildMenu(quota));
@@ -122,7 +196,7 @@ async function start() {
 
   function toggle(key, value) {
     settings[key] = value;
-    if (key === 'alwaysOnTop') window.setAlwaysOnTop(value, 'floating');
+    if (key === 'alwaysOnTop') setAlwaysOnTop();
     save();
     update();
   }
@@ -139,6 +213,7 @@ async function start() {
     else {
       place();
       window.showInactive();
+      syncInput();
     }
     update();
   }
@@ -200,11 +275,12 @@ async function start() {
     const moved = drag?.moving;
     if (moved) save();
     drag = null;
+    syncInput();
     return Boolean(moved);
   }
 
   function listen(channel, callback) {
-    ipcMain.on(channel, event => { if (event.sender === page) callback(); });
+    ipcMain.on(channel, (event, ...args) => { if (event.sender === page) callback(...args); });
   }
   function handle(channel, callback) {
     ipcMain.handle(channel, event => event.sender === page ? callback() : undefined);
@@ -227,9 +303,18 @@ async function start() {
     if (settings.showBubble && settings.ambientChatter) showQuote();
   });
   listen('pet:menu', () => buildMenu().popup({ window }));
+  listen('pet:hit-regions', regions => {
+    if (!Array.isArray(regions) || regions.length > 2 || !regions.every(rect =>
+      rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isSafeInteger) &&
+      rect.width > 0 && rect.height > 0)) return;
+    rects = regions;
+    syncInput();
+  });
   listen('pet:drag-start', () => {
     const [x, y] = window.getPosition();
     drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false };
+    setMouseIgnored(false);
+    if (x11) syncInput();
   });
   listen('pet:drag-move', moveDrag);
   listen('pet:drag-cancel', endDrag);
@@ -244,9 +329,11 @@ async function start() {
   };
   app.on('activate', restore);
   app.on('second-instance', restore);
+  const inputTimer = x11 ? undefined : setInterval(syncInput, 15);
   app.on('before-quit', () => {
     exiting = true;
     clearInterval(updateTimer);
+    clearInterval(inputTimer);
     save();
   });
   window.on('close', event => {
@@ -254,24 +341,25 @@ async function start() {
     event.preventDefault();
     if (window.isVisible()) toggleVisibility();
   });
+  window.on('hide', () => {
+    endDrag();
+    if (!x11) setMouseIgnored(true);
+  });
 
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, () => { place(); save(); });
   }
-  if (process.platform === 'darwin') {
-    window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
-  }
   const image = nativeImage.createFromPath(character.logoPath);
-  const traySize = process.platform === 'darwin' ? 18 : 22;
+  const traySize = mac ? 18 : 22;
   const trayIcon = image.resize({ width: traySize, height: traySize });
-  if (process.platform === 'darwin') {
+  if (mac) {
     trayIcon.addRepresentation({
       scaleFactor: 2, buffer: image.resize({ width: traySize * 2, height: traySize * 2 }).toPNG()
     });
   }
   tray = new Tray(trayIcon);
   tray.setToolTip(character.name);
-  if (process.platform === 'linux') {
+  if (x11) {
     tray.on('click', () => buildMenu().popup({ window }));
   } else {
     const popup = () => {
@@ -285,7 +373,9 @@ async function start() {
 
   await window.loadFile(localFile('./index.html'));
   place();
+  log('Desktop pet started', { platform: process.platform, scale: windowScale, position });
   window.showInactive();
+  syncInput();
   update();
   updateTimer = setInterval(update, 350);
 }

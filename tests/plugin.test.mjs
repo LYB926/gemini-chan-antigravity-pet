@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,6 +11,8 @@ import { countRunning, emptyQuota, parseQuota, quotaSignals } from '../sidecars/
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
+import { hitsInteractiveRegion } from '../desktop/hit-test.mjs';
+import { createLogger } from '../desktop/logger.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
@@ -201,6 +203,71 @@ test('desktop character loader resolves the shared assets and merges custom quot
   assert.deepEqual(character.quotes.states.idle, [...quotes.states.idle, 'A custom desktop line.']);
   assert.equal(character.quotes.states.unknown, undefined);
   assert.deepEqual(character.quotes.ambient, [...quotes.ambient, 'A second custom line.']);
+});
+
+test('desktop hit testing aligns scoped clicks and bubble visibility with the zoomed window', () => {
+  const position = { x: -600, y: 200 };
+  const character = { x: 15, y: 90, width: 270, height: 270 };
+  const bubble = { x: 80, y: 12, width: 140, height: 65 };
+  const hit = (x, y, scale, rects = [character]) =>
+    hitsInteractiveRegion({ x, y }, position, scale, rects);
+  assert.equal(hit(-585, 290, 1), true);
+  assert.equal(hit(-585, 290, 1, []), false);
+  assert.equal(hit(-586, 290, 1), false);
+  assert.equal(hit(-585, 289, 1), false);
+  assert.equal(hit(-315, 290, 1), false);
+  assert.equal(hit(-316, 559, 1), true);
+  assert.equal(hit(-316, 560, 1), false);
+  assert.equal(hit(-582, 308, 1.2), true);
+  assert.equal(hit(-583, 308, 1.2), false);
+  assert.equal(hit(-588, 272, 0.8), true);
+  // The fractional quote edges round outward to the same DIPs used by X11.
+  assert.equal(hit(-536, 209, 0.8, [character, bubble]), true);
+  assert.equal(hit(-536, 209, 0.8), false);
+  assert.equal(hit(-536, 261, 0.8, [character, bubble]), true);
+  assert.equal(hit(-536, 262, 0.8, [character, bubble]), false);
+});
+
+test('desktop character loader accepts legacy PNG frames and WebP or PNG sprite sheets', t => {
+  const { runtime } = bridge(t);
+  const framesDir = join(runtime, 'frames');
+  mkdirSync(framesDir);
+  const actionsPath = join(runtime, 'actions.json');
+  copyFileSync(join(root, 'assets/states/idle_01.png'), join(framesDir, 'idle_01.png'));
+  writeFileSync(join(framesDir, 'idle_sheet.webp'),
+    Buffer.from('UklGRjAAAABXRUJQVlA4TCQAAAAvA8AAAB8gEEjaH3qN+RcQFPk/2vwHXyRAIECYNGnSRkT/Ywk=', 'base64'));
+  const pack = { ...characterPack, framesDir, actionsPath, customQuotesPath: undefined };
+  const idle = { id: 'idle', frames: ['idle_01.png'], frameMs: 450 };
+  const sheet = { file: 'idle_sheet.webp', frameWidth: 2, frameHeight: 2, frames: 4, columns: 2, fps: 12 };
+  const load = (spriteSheet, legacy = idle) => {
+    writeFileSync(actionsPath, JSON.stringify([legacy, { id: 'sprite', spriteSheet }]));
+    return loadCharacter(pack).actions;
+  };
+  const [legacy, sprite] = load(sheet);
+  assert.equal(fileURLToPath(legacy.frames[0]), join(framesDir, 'idle_01.png'));
+  assert.deepEqual(sprite.frames, []);
+  assert.deepEqual({ ...sprite.spriteSheet, file: fileURLToPath(sprite.spriteSheet.file) },
+    { ...sheet, file: join(framesDir, sheet.file) });
+  assert.equal(fileURLToPath(load({ ...sheet, file: 'idle_01.png' })[1].spriteSheet.file),
+    join(framesDir, 'idle_01.png'));
+  for (const file of ['../idle_sheet.webp', '..\\idle_sheet.webp', '/idle_sheet.webp', 'idle_sheet.svg']) {
+    assert.throws(() => load({ ...sheet, file }), /Invalid character sprite sheet/);
+  }
+  assert.throws(() => load({ ...sheet, file: 'missing.webp' }), /Missing character sprite sheet/);
+  assert.throws(() => load({ ...sheet, columns: 0 }), /Invalid character sprite sheet dimensions/);
+  assert.throws(() => load({ ...sheet, fps: '12' }), /Invalid character sprite sheet dimensions/);
+  assert.throws(() => load(sheet, { ...idle, frames: ['../idle_01.png'] }), /Invalid character frame/);
+});
+
+test('desktop log truncates at 512 KiB and retains the new entry', t => {
+  const { runtime } = bridge(t);
+  const path = join(runtime, 'desktop.log');
+  const log = createLogger(path);
+  log('Desktop pet started', { scale: 1 });
+  assert.match(readFileSync(path, 'utf8'), /Desktop pet started.*scale: 1/);
+  writeFileSync(path, Buffer.alloc(512 * 1024, 65));
+  log('Renderer error');
+  assert.match(readFileSync(path, 'utf8'), /^\S+ Renderer error\n$/);
 });
 
 test('desktop adapter follows atomic hook writes and formats fresh quota summaries', t => {

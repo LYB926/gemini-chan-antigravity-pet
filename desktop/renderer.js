@@ -9,24 +9,118 @@ const images = new Map();
 let state;
 let audio;
 let press;
-let frameTimer;
 let chatterTimer;
 let hideTimer;
 let quoteAnimation;
+let animation;
+let drawFrame;
+let frameCount;
+let frameMs;
+let frameStart;
+let currentFrame;
+let lastTick;
+let breathPhase = 0;
+let stretch = 0;
+let stretchVelocity = 0;
+let tilt = 0;
+let tiltVelocity = 0;
+let lastRegions;
 
-function animate() {
-  clearInterval(frameTimer);
-  if (!state || document.hidden) return;
-  const sequence = state.action.frames.map(url => images.get(url));
-  frames.replaceChildren(...sequence);
-  let index = 0;
-  for (const [frameIndex, image] of sequence.entries()) image.classList.toggle('current', frameIndex === 0);
-  if (motion.matches || sequence.length < 2) return;
-  frameTimer = setInterval(() => {
-    sequence[index].classList.remove('current');
-    index = (index + 1) % sequence.length;
-    sequence[index].classList.add('current');
-  }, state.action.frameMs);
+const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
+
+function measureHitRegions() {
+  const targets = bubble.hidden ? [character] : [character, bubble];
+  const regions = targets.map(element => {
+    const bounds = element.getBoundingClientRect();
+    const x = Math.floor(bounds.left);
+    const y = Math.floor(bounds.top);
+    return { x, y, width: Math.ceil(bounds.right) - x, height: Math.ceil(bounds.bottom) - y };
+  }).filter(rect => rect.width > 0 && rect.height > 0);
+  const key = JSON.stringify(regions);
+  if (key !== lastRegions) {
+    lastRegions = key;
+    api.setHitRegions(regions);
+  }
+}
+
+function loadFrames({ frames: urls, frameMs: duration, spriteSheet }) {
+  frameStart = undefined;
+  currentFrame = 0;
+  if (spriteSheet) {
+    const { file, frameWidth, frameHeight, frames: count, columns, fps } = spriteSheet;
+    const rows = Math.ceil(count / columns);
+    const atlas = document.createElement('span');
+    atlas.className = 'atlas';
+    atlas.style.width = Math.min(1, frameWidth / frameHeight) * 100 + '%';
+    atlas.style.height = Math.min(1, frameHeight / frameWidth) * 100 + '%';
+    atlas.style.backgroundImage = `url("${file}")`;
+    atlas.style.backgroundSize = `${columns * 100}% ${rows * 100}%`;
+    drawFrame = index => {
+      const x = columns > 1 ? (index % columns) / (columns - 1) * 100 : 0;
+      const y = rows > 1 ? Math.floor(index / columns) / (rows - 1) * 100 : 0;
+      atlas.style.backgroundPosition = `${x}% ${y}%`;
+    };
+    frameCount = count;
+    frameMs = 1000 / fps;
+    frames.replaceChildren(atlas);
+  } else {
+    const sequence = urls.map(url => images.get(url));
+    for (const image of sequence) image.classList.remove('current');
+    drawFrame = index => {
+      sequence[currentFrame].classList.remove('current');
+      sequence[index].classList.add('current');
+    };
+    frameCount = sequence.length;
+    frameMs = duration;
+    frames.replaceChildren(...sequence);
+  }
+  drawFrame(0);
+}
+
+function kick(impulse) {
+  if (!motion.matches && !document.hidden) stretchVelocity = clamp(stretchVelocity + impulse, 3);
+}
+
+function tick(now) {
+  animation = requestAnimationFrame(tick);
+  frameStart ??= now;
+  const nextFrame = Math.floor((now - frameStart) / frameMs) % frameCount;
+  if (nextFrame !== currentFrame) {
+    drawFrame(nextFrame);
+    currentFrame = nextFrame;
+  }
+
+  let dt = Math.min((now - (lastTick ?? now)) / 1000, 0.05);
+  lastTick = now;
+  breathPhase = (breathPhase + dt * 2 * Math.PI / (state.action.id === 'sleeping' ? 4.6 : 3)) % (2 * Math.PI);
+  const targetTilt = press ? press.tilt * Math.exp(-Math.max(0, now - press.lastMove - 45) / 80) : 0;
+
+  // Integrate in small steps so the springs stay stable even when a frame is late.
+  while (dt > 0) {
+    const step = Math.min(dt, 1 / 120);
+    stretchVelocity += (-290 * stretch - 18 * stretchVelocity) * step;
+    stretch += stretchVelocity * step;
+    tiltVelocity += (210 * (targetTilt - tilt) - 21 * tiltVelocity) * step;
+    tilt += tiltVelocity * step;
+    dt -= step;
+  }
+  const scaleY = 1 + 0.013 * Math.sin(breathPhase) + stretch;
+  frames.style.transform = `rotate(${clamp(tilt, 10)}deg) scale(${1 / scaleY}, ${scaleY})`;
+}
+
+function syncAnimation() {
+  cancelAnimationFrame(animation);
+  lastTick = frameStart = undefined;
+  if (state && !document.hidden && !motion.matches) {
+    animation = requestAnimationFrame(tick);
+  } else {
+    stretch = stretchVelocity = tilt = tiltVelocity = breathPhase = 0;
+    frames.style.removeProperty('transform');
+    if (motion.matches && drawFrame) {
+      drawFrame(0);
+      currentFrame = 0;
+    }
+  }
 }
 
 function scheduleChatter() {
@@ -44,6 +138,7 @@ function showQuote(quote) {
   bubble.title = quote + '\nClick for another quote';
   bubble.hidden = false;
   bubble.classList.remove('popping');
+  measureHitRegions();
   cancelAnimationFrame(quoteAnimation);
   quoteAnimation = requestAnimationFrame(() => {
     // Restart the shared comic animation even when a second click lands mid-pop.
@@ -51,7 +146,10 @@ function showQuote(quote) {
     bubble.classList.add('popping');
   });
   clearTimeout(hideTimer);
-  hideTimer = setTimeout(() => { bubble.hidden = true; }, 9000);
+  hideTimer = setTimeout(() => {
+    bubble.hidden = true;
+    measureHitRegions();
+  }, 9000);
   scheduleChatter();
 }
 
@@ -70,14 +168,21 @@ function makeHearts() {
 function render(next) {
   const previous = state;
   state = next;
-  if (previous?.action.id !== next.action.id) animate();
-  if (previous && previous.patCount !== next.patCount) makeHearts();
+  const actionChanged = previous?.action.id !== next.action.id;
+  const patted = previous && previous.patCount !== next.patCount;
+  if (actionChanged) loadFrames(next.action);
+  if (!previous) syncAnimation();
+  if (patted) {
+    makeHearts();
+    kick(-2.7);
+  } else if (previous && actionChanged) kick(-1.5);
   if (!state.showBubble) {
     clearTimeout(hideTimer);
     bubble.hidden = true;
   }
   if (previous?.ambientChatter !== next.ambientChatter || previous?.showBubble !== next.showBubble) scheduleChatter();
   bubble.dataset.bubbleStyle = state.action.bubbleStyle || 'speech';
+  measureHitRegions();
 }
 
 function prepareSound() {
@@ -109,12 +214,18 @@ function chime() {
 character.addEventListener('pointerdown', event => {
   if (event.button !== 0 || press) return;
   character.setPointerCapture(event.pointerId);
-  press = { id: event.pointerId, at: performance.now() };
+  press = { id: event.pointerId, at: performance.now(), x: event.screenX, lastMove: event.timeStamp, tilt: 0 };
   api.startDrag();
 });
 
 character.addEventListener('pointermove', event => {
-  if (press?.id === event.pointerId) api.moveDrag();
+  if (press?.id !== event.pointerId) return;
+  const dx = event.screenX - press.x;
+  const elapsed = Math.max(8, event.timeStamp - press.lastMove);
+  press.tilt = clamp(dx / elapsed * 8, 10);
+  press.x = event.screenX;
+  press.lastMove = event.timeStamp;
+  api.moveDrag();
 });
 
 character.addEventListener('pointerup', async event => {
@@ -123,7 +234,8 @@ character.addEventListener('pointerup', async event => {
   press = null;
   if (short) prepareSound();
   const moved = await api.finishDrag();
-  if (!moved && short) api.headpat();
+  if (moved) kick(-2.1);
+  else if (short) api.headpat();
 });
 
 for (const event of ['pointercancel', 'lostpointercapture']) {
@@ -144,8 +256,13 @@ document.addEventListener('contextmenu', event => {
   api.menu();
 });
 bubble.addEventListener('click', () => api.nextQuote());
-document.addEventListener('visibilitychange', () => { animate(); scheduleChatter(); });
-motion.addEventListener('change', animate);
+bubble.addEventListener('animationend', measureHitRegions);
+window.addEventListener('resize', measureHitRegions);
+document.addEventListener('visibilitychange', () => { syncAnimation(); scheduleChatter(); measureHitRegions(); });
+motion.addEventListener('change', syncAnimation);
+const resizeObserver = new ResizeObserver(measureHitRegions);
+resizeObserver.observe(character);
+resizeObserver.observe(bubble);
 
 async function init() {
   const initial = await api.init();
@@ -163,6 +280,7 @@ async function init() {
   api.onUpdate(render);
   api.onQuote(showQuote);
   api.onChime(chime);
+  api.onMeasure(measureHitRegions);
   render(initial);
   showQuote(initial.quote);
 }
