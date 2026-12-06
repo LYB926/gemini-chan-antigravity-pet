@@ -104,13 +104,14 @@ async function start() {
   }
 
   function setMouseIgnored(value) {
-    if (ignoringMouse === value) return;
+    if (window.isDestroyed() || ignoringMouse === value) return;
     if (value) window.setIgnoreMouseEvents(true, { forward: false });
     else window.setIgnoreMouseEvents(false);
     ignoringMouse = value;
   }
 
   function syncInput() {
+    if (window.isDestroyed()) return;
     if (x11) {
       if (!drag && !rects.length) {
         setMouseIgnored(true);
@@ -155,7 +156,7 @@ async function start() {
   }
 
   function update({ interactive = false } = {}) {
-    if (page.isCrashed()) return;
+    if (window.isDestroyed() || page.isCrashed()) return;
     const snapshot = source.snapshot(settings.ambientChatter);
     const id = playback.resolve(snapshot, source.petAction);
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
@@ -353,6 +354,10 @@ async function start() {
     if (exiting) return;
     event.preventDefault();
     if (window.isVisible()) toggleVisibility();
+  });
+  window.on('closed', () => {
+    clearInterval(updateTimer);
+    clearInterval(inputTimer);
   });
   window.on('hide', () => {
     endDrag();
