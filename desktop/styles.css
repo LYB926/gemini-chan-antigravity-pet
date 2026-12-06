@@ -1,0 +1,53 @@
+:root {
+  color-scheme: light;
+  background: transparent;
+  font-family: system-ui, sans-serif;
+  --pink: #ed4f91;
+  --focus: #7956bc;
+}
+
+body {
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+  display: grid;
+  grid-template-rows: 90px 1fr;
+  justify-items: center;
+}
+
+.bubble-space {
+  display: grid;
+  width: 100%;
+  align-items: end;
+  justify-items: center;
+  z-index: 1;
+  pointer-events: none;
+}
+.bubble {
+  max-width: 254px;
+  max-height: 74px;
+  margin: 0 0 6px;
+  pointer-events: auto;
+  filter: drop-shadow(0 0 1px #f4eaff);
+}
+.quote-line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+#character {
+  position: relative;
+  align-self: end;
+  width: 270px;
+  height: 270px;
+  padding: 0;
+  border: 0;
+  border-radius: 32px;
+  background: transparent;
+  touch-action: none;
+  cursor: grab;
+}
+#character:active { cursor: grabbing; }
+#character img { -webkit-user-drag: none; }
+.heart { text-shadow: 1px 1px 0 #fff1f8, -1px -1px 0 #9b2358; }

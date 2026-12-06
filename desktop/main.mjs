@@ -1,0 +1,291 @@
+import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, screen } from 'electron';
+import { fileURLToPath } from 'node:url';
+import { readJson, writeJson } from '../scripts/runtime-paths.mjs';
+import { loadCharacter } from './character-loader.mjs';
+import { characterPack, createAntigravityAdapter, preferencesPath } from './adapters/antigravity.mjs';
+
+const localFile = path => fileURLToPath(new URL(path, import.meta.url));
+const baseSize = { width: 300, height: 360 };
+const sizes = [
+  ['Compact (80%)', 0.8], ['Normal (100%)', 1], ['Large (120%)', 1.2]
+];
+const groups = [
+  ['Work States', 'work'], ['Reactions & Specials', 'reaction'], ['Chill & Vibes', 'vibe']
+];
+
+if (process.platform === 'linux') app.commandLine.appendSwitch('ozone-platform', 'x11');
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(start).catch(error => {
+  console.error('Desktop pet failed to start:', error);
+  app.exit(1);
+});
+
+async function start() {
+  const character = loadCharacter(characterPack);
+  const source = createAntigravityAdapter(character);
+  const actions = new Map(character.actions.map(action => [action.id, action]));
+  const saved = readJson(preferencesPath);
+  const settings = {
+    pinned: actions.has(saved?.pinned) ? saved.pinned : null,
+    scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1
+  };
+  for (const [key, fallback] of Object.entries({
+    alwaysOnTop: true, ambientChatter: true, showBubble: true, sfxEnabled: false
+  })) settings[key] = typeof saved?.[key] === 'boolean' ? saved[key] : fallback;
+  let position = Number.isInteger(saved?.position?.x) && Number.isInteger(saved.position.y)
+    ? saved.position : null;
+  let drag;
+  let petUntil = 0;
+  let patCount = 0;
+  let current;
+  let currentQuote;
+  let tray;
+  let trayMenuKey;
+  let updateTimer;
+  let exiting = false;
+
+  const window = new BrowserWindow({
+    ...baseSize, title: character.name, icon: character.logoPath,
+    transparent: true, backgroundColor: '#00000000', frame: false, hasShadow: false,
+    alwaysOnTop: settings.alwaysOnTop, resizable: false, maximizable: false,
+    fullscreenable: false, skipTaskbar: false, show: false,
+    webPreferences: { preload: localFile('./preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false }
+  });
+  const page = window.webContents;
+  page.on('will-navigate', event => event.preventDefault());
+  page.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.setMenuBarVisibility(false);
+
+  function place(target = position, display) {
+    display ??= target
+      ? screen.getDisplayMatching({ ...target, ...baseSize })
+      : screen.getPrimaryDisplay();
+    const area = display.workArea;
+    const scale = Math.min(settings.scale, area.width / baseSize.width, area.height / baseSize.height);
+    const width = Math.round(baseSize.width * scale);
+    const height = Math.round(baseSize.height * scale);
+    const x = Math.min(Math.max(target?.x ?? area.x + area.width - width - 18, area.x), area.x + area.width - width);
+    const y = Math.min(Math.max(target?.y ?? area.y + area.height - height - 18, area.y), area.y + area.height - height);
+    window.setBounds({ x, y, width, height });
+    if (page.getZoomFactor() !== scale) page.setZoomFactor(scale);
+    position = { x, y };
+  }
+
+  function save() {
+    try { writeJson(preferencesPath, { ...settings, position }); }
+    catch (error) { console.error('Could not save desktop pet settings:', error.message); }
+  }
+
+  function update() {
+    const { state, quota } = source.snapshot(settings.ambientChatter);
+    const id = Date.now() < petUntil ? source.petAction : settings.pinned ?? state;
+    const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
+    const next = { action, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
+      sfxEnabled: settings.sfxEnabled, patCount };
+    const actionChanged = current?.action !== action;
+    if (actionChanged || current.showBubble !== next.showBubble ||
+        current.ambientChatter !== next.ambientChatter || current.sfxEnabled !== next.sfxEnabled || current.patCount !== next.patCount) {
+      page.send('pet:update', next);
+      if (next.showBubble && (current?.action !== action || !current.showBubble || current.patCount !== patCount)) {
+        showQuote(action);
+      }
+      current = next;
+    }
+    if (tray && process.platform === 'linux') {
+      const key = JSON.stringify([settings, quota, window.isVisible()]);
+      if (key !== trayMenuKey) {
+        tray.setContextMenu(buildMenu(quota));
+        trayMenuKey = key;
+      }
+    }
+  }
+
+  function showQuote(action = current.action) {
+    currentQuote = source.pickQuote(action.id, settings.ambientChatter);
+    page.send('pet:quote', currentQuote);
+  }
+
+  function nextQuote() {
+    const before = current?.action;
+    source.interact();
+    update();
+    if (settings.showBubble && current.action === before) showQuote();
+  }
+
+  function selectAction(id) {
+    settings.pinned = id;
+    petUntil = 0;
+    source.interact();
+    save();
+    update();
+  }
+
+  function toggle(key, value) {
+    settings[key] = value;
+    if (key === 'alwaysOnTop') window.setAlwaysOnTop(value, 'floating');
+    save();
+    update();
+  }
+
+  function changeSize(scale) {
+    settings.scale = scale;
+    place();
+    save();
+    update();
+  }
+
+  function toggleVisibility() {
+    if (window.isVisible()) window.hide();
+    else {
+      place();
+      window.showInactive();
+    }
+    update();
+  }
+
+  function buildMenu(quota = source.snapshot(settings.ambientChatter).quota) {
+    const checkbox = (label, key) => ({
+      label, type: 'checkbox', checked: settings[key], click: item => toggle(key, item.checked)
+    });
+    return Menu.buildFromTemplate([
+      { label: source.followLabel, type: 'checkbox', checked: settings.pinned === null,
+        click: () => selectAction(null) },
+      ...groups.map(([label, group]) => ({
+        label,
+        submenu: character.actions.filter(action => action.group === group).map(action => ({
+          label: action.label, type: 'checkbox', checked: settings.pinned === action.id,
+          click: () => selectAction(action.id)
+        }))
+      })),
+      { type: 'separator' },
+      { label: 'Next Quote', enabled: settings.showBubble, click: nextQuote },
+      { label: 'Model Quotas', submenu: [
+        ...quota.available
+          ? quota.pools.map(pool => ({
+            label: `${pool.name} · ${pool.percentage} · ${pool.countdown}`, enabled: false
+          }))
+          : [{ label: 'Quota unavailable', enabled: false }],
+        { type: 'separator' },
+        { label: 'Refresh Quotas', click() {
+          try { source.refreshQuotas(); }
+          catch (error) { console.error('Could not request quota refresh:', error.message); }
+        } }
+      ] },
+      { type: 'separator' },
+      checkbox('Always on Top', 'alwaysOnTop'),
+      checkbox('Ambient Chatter', 'ambientChatter'),
+      checkbox('Show Comic Bubble', 'showBubble'),
+      checkbox('Sound Effects', 'sfxEnabled'),
+      { label: 'Size', submenu: sizes.map(([label, scale]) => ({
+        label, type: 'radio', checked: settings.scale === scale, click: () => changeSize(scale)
+      })) },
+      { label: window.isVisible() ? 'Hide Pet' : 'Show Pet', click: toggleVisibility },
+      { type: 'separator' },
+      { label: 'Quit', click: () => app.quit() }
+    ]);
+  }
+
+  function moveDrag() {
+    if (!drag) return;
+    const cursor = screen.getCursorScreenPoint();
+    const dx = cursor.x - drag.cursor.x;
+    const dy = cursor.y - drag.cursor.y;
+    drag.moving ||= Math.hypot(dx, dy) >= 5;
+    if (drag.moving) place({
+      x: drag.position.x + dx, y: drag.position.y + dy
+    }, screen.getDisplayNearestPoint(cursor));
+  }
+
+  function endDrag() {
+    const moved = drag?.moving;
+    if (moved) save();
+    drag = null;
+    return Boolean(moved);
+  }
+
+  function listen(channel, callback) {
+    ipcMain.on(channel, event => { if (event.sender === page) callback(); });
+  }
+  function handle(channel, callback) {
+    ipcMain.handle(channel, event => event.sender === page ? callback() : undefined);
+  }
+
+  handle('pet:init', () => {
+    update();
+    return { ...current, name: character.name, actions: character.actions,
+      quote: settings.showBubble ? currentQuote : undefined, sfxEnabled: settings.sfxEnabled };
+  });
+  listen('pet:headpat', () => {
+    source.interact();
+    petUntil = Date.now() + 2400;
+    patCount++;
+    update();
+    if (settings.sfxEnabled) page.send('pet:chime');
+  });
+  listen('pet:next-quote', nextQuote);
+  listen('pet:ambient-quote', () => {
+    if (settings.showBubble && settings.ambientChatter) showQuote();
+  });
+  listen('pet:menu', () => buildMenu().popup({ window }));
+  listen('pet:drag-start', () => {
+    const [x, y] = window.getPosition();
+    drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false };
+  });
+  listen('pet:drag-move', moveDrag);
+  listen('pet:drag-cancel', endDrag);
+  handle('pet:drag-end', () => {
+    moveDrag();
+    return endDrag();
+  });
+
+  const restore = () => {
+    if (!window.isVisible()) toggleVisibility();
+    else window.showInactive();
+  };
+  app.on('activate', restore);
+  app.on('second-instance', restore);
+  app.on('before-quit', () => {
+    exiting = true;
+    clearInterval(updateTimer);
+    save();
+  });
+  window.on('close', event => {
+    if (exiting) return;
+    event.preventDefault();
+    if (window.isVisible()) toggleVisibility();
+  });
+
+  for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
+    screen.on(event, () => { place(); save(); });
+  }
+  if (process.platform === 'darwin') {
+    window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  }
+  const image = nativeImage.createFromPath(character.logoPath);
+  const traySize = process.platform === 'darwin' ? 18 : 22;
+  const trayIcon = image.resize({ width: traySize, height: traySize });
+  if (process.platform === 'darwin') {
+    trayIcon.addRepresentation({
+      scaleFactor: 2, buffer: image.resize({ width: traySize * 2, height: traySize * 2 }).toPNG()
+    });
+  }
+  tray = new Tray(trayIcon);
+  tray.setToolTip(character.name);
+  if (process.platform === 'linux') {
+    tray.on('click', () => buildMenu().popup({ window }));
+  } else {
+    const popup = () => {
+      const menu = buildMenu();
+      if (process.platform === 'win32') tray.popUpContextMenu(menu, screen.getCursorScreenPoint());
+      else tray.popUpContextMenu(menu);
+    };
+    tray.on('click', popup);
+    tray.on('right-click', popup);
+  }
+
+  await window.loadFile(localFile('./index.html'));
+  place();
+  window.showInactive();
+  update();
+  updateTimer = setInterval(update, 350);
+}

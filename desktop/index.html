@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';">
+  <title>Desktop Pet</title>
+  <link rel="stylesheet" href="../sidecars/gemini_chan/styles.css">
+  <link rel="stylesheet" href="styles.css">
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <div class="bubble-space">
+    <button id="quote" class="bubble" data-bubble-style="speech" title="Next quote" aria-live="polite" hidden>
+      <span class="quote-line"></span><span class="bubble-heart" aria-hidden="true">♥</span>
+    </button>
+  </div>
+  <button id="character" aria-label="Pet" title="Click to pet · Drag to move · Right-click for actions">
+    <span id="frames" class="sprite" aria-hidden="true"></span>
+    <span id="hearts" class="hearts" aria-hidden="true"></span>
+  </button>
+</body>
+</html>

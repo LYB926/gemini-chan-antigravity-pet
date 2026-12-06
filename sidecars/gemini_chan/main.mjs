@@ -1,7 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, watchFile } from 'node:fs';
 import { extname } from 'node:path';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { customQuotesPath, hookStatePath, readJson, settingsPath, writeJson } from '../../scripts/runtime-paths.mjs';
+import {
+  customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, readJson, settingsPath, writeJson
+} from '../../scripts/runtime-paths.mjs';
 import { createIdleCycle } from './idle.mjs';
 import { mergeQuotes } from './quotes.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
@@ -41,6 +43,7 @@ let activeCount = null;
 let quotaRequest;
 let lastActivity = Date.now();
 let lastBusy = 0;
+let quotaUpdatedAt = 0;
 const resetMs = 8000;
 
 const address = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -68,10 +71,12 @@ async function rpc(path, headers, payload) {
 function refreshQuota() {
   quotaRequest ??= (async () => {
     quota = parseQuota(await rpc(quotaService, { 'x-codeium-csrf-token': csrf }, {}));
+    quotaUpdatedAt = Date.now();
     if (quota.available) {
       if (quotaSignals(lastAvailableQuota, quota).reset) resetUntil = Date.now() + resetMs;
       lastAvailableQuota = quota;
     }
+    publishQuotaSnapshot();
   })().finally(() => { quotaRequest = null; });
   return quotaRequest;
 }
@@ -83,6 +88,16 @@ async function refreshConversations() {
   const count = countRunning(data);
   if (count > 0 || activeCount > 0) lastBusy = Date.now();
   activeCount = count;
+  publishQuotaSnapshot();
+}
+
+function publishQuotaSnapshot() {
+  if (!quotaUpdatedAt) return;
+  try {
+    writeJson(quotaSnapshotPath, { quota, quotaUpdatedAt, activeCount, lastBusy, resetUntil, updatedAt: Date.now() });
+  } catch {
+    // A storage failure should not interrupt the native pane.
+  }
 }
 
 function snapshot(now = Date.now()) {
@@ -202,6 +217,9 @@ app.api('/api/quota/refresh', async () => {
 });
 
 await app.run();
+watchFile(quotaRefreshPath, { interval: 1000, persistent: false }, current => {
+  if (current.mtimeMs) void refreshQuota();
+});
 void refreshQuota();
 void refreshConversations();
 setInterval(refreshQuota, 30_000).unref();

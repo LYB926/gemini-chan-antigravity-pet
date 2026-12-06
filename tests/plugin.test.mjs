@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,8 @@ import { createIdleCycle } from '../sidecars/gemini_chan/idle.mjs';
 import { createQuotePicker, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
 import { countRunning, emptyQuota, parseQuota, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
+import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
+import { loadCharacter } from '../desktop/character-loader.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
@@ -180,8 +182,76 @@ function bridge(t) {
     return JSON.parse(readFileSync(path, 'utf8'));
   };
   hook.seed = state => writeFileSync(path, JSON.stringify(state));
+  hook.runtime = runtime;
   return hook;
 }
+
+test('desktop character loader resolves the shared assets and merges custom quotes', t => {
+  const { runtime } = bridge(t);
+  const customQuotesPath = join(runtime, 'custom-quotes.json');
+  writeFileSync(customQuotesPath, JSON.stringify({
+    states: { idle: ['A custom desktop line.', quotes.states.idle[0]], unknown: ['Ignored.'] },
+    ambient: ['A second custom line.']
+  }));
+  const character = loadCharacter({ ...characterPack, customQuotesPath });
+  assert.equal(character.logoPath, join(root, 'assets/logo.png'));
+  assert.equal(character.actions.length, 18);
+  assert.deepEqual(character.actions.flatMap(action => action.frames).map(fileURLToPath),
+    actions.flatMap(action => action.frames.map(frame => join(root, 'assets/states', frame))));
+  assert.deepEqual(character.quotes.states.idle, [...quotes.states.idle, 'A custom desktop line.']);
+  assert.equal(character.quotes.states.unknown, undefined);
+  assert.deepEqual(character.quotes.ambient, [...quotes.ambient, 'A second custom line.']);
+});
+
+test('desktop adapter follows atomic hook writes and formats fresh quota summaries', t => {
+  const hook = bridge(t);
+  const stateFile = join(hook.runtime, 'state.json');
+  const quotaFile = join(hook.runtime, 'quota-snapshot.json');
+  const refreshFile = join(hook.runtime, 'quota-refresh.json');
+  let now = Date.now();
+  const desktop = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile, quotaFile, refreshFile, clock: () => now, random: () => 0
+  });
+  assert.equal(desktop.snapshot(false).state, 'idle');
+  assert.equal(desktop.snapshot(false).quota.available, false);
+  const working = hook('PreToolUse', { toolCall: { name: 'edit_file' } });
+  now = working.updatedAt;
+  assert.equal(desktop.snapshot(false).state, 'coding');
+  const done = hook('Stop');
+  now = done.updatedAt;
+  assert.equal(desktop.snapshot(false).state, 'done');
+  now += 7000;
+  writeFileSync(quotaFile, JSON.stringify({
+    quota: { available: true, plan: 'Ultra', pools: [{
+      name: 'Gemini', fraction: 0.125, resetTime: new Date(now + 91 * 60_000).toISOString()
+    }] },
+    updatedAt: now, quotaUpdatedAt: now
+  }));
+  assert.equal(desktop.snapshot(false).state, 'low_quota');
+  assert.deepEqual(desktop.snapshot(false).quota.pools, [
+    { name: 'Gemini', percentage: '12.5%', countdown: 'Resets in 1h 31m' }
+  ]);
+  const line = desktop.pickQuote('idle', false);
+  assert.notEqual(desktop.pickQuote('idle', false), line);
+  desktop.refreshQuotas();
+  assert.equal(JSON.parse(readFileSync(refreshFile, 'utf8')).requestedAt, now);
+  now += 76_000;
+  assert.equal(desktop.snapshot(false).quota.available, false);
+});
+
+test('installer copies native plugin files and excludes the desktop app', t => {
+  const { runtime } = bridge(t);
+  const result = spawnSync(process.execPath, [join(root, 'scripts/install.mjs')], {
+    env: { ...process.env, HOME: runtime, USERPROFILE: runtime },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const installed = join(runtime, '.gemini/config/plugins/gemini-chan');
+  assert.ok(existsSync(join(installed, 'plugin.json')));
+  assert.ok(existsSync(join(installed, 'assets/logo.png')));
+  assert.equal(existsSync(join(installed, 'desktop')), false);
+});
 
 test('hook lifecycle preserves work through the invocation and ends with six seconds of Done', t => {
   const hook = bridge(t);

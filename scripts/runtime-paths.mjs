@@ -8,6 +8,8 @@ const runtime = process.env.GEMINI_CHAN_DATA_DIR || join(homedir(), '.antigravit
 export const hookStatePath = join(runtime, 'state.json');
 export const settingsPath = join(runtime, 'settings.json');
 export const customQuotesPath = join(runtime, 'custom-quotes.json');
+export const quotaSnapshotPath = join(runtime, 'quota-snapshot.json');
+export const quotaRefreshPath = join(runtime, 'quota-refresh.json');
 
 export function readJson(path) {
   try {

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const source = fileURLToPath(new URL('..', import.meta.url));
 const destination = join(homedir(), '.gemini', 'config', 'plugins', 'gemini-chan');
+// Install only the native plugin. The Electron app runs from the source checkout.
 const packageFiles = ['plugin.json', 'hooks.json', 'LICENSE', 'scripts', 'sidecars', 'assets'];
 const excluded = new Set(['.git', '.DS_Store', '.runtime', 'node_modules', 'tests']);
 

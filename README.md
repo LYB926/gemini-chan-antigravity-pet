@@ -74,7 +74,23 @@ If Windows blocks the script under your execution policy, you can run it with a 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-The scripts copy the plugin to `~/.gemini/config/plugins/gemini-chan/` on macOS and Linux, or `%USERPROFILE%\.gemini\config\plugins\gemini-chan\` on Windows. To update, pull the latest changes and rerun the installer. Restart Antigravity after installing or updating.
+The scripts copy the native plugin to `~/.gemini/config/plugins/gemini-chan/` on macOS and Linux, or `%USERPROFILE%\.gemini\config\plugins\gemini-chan\` on Windows. To update, pull the latest changes and rerun the installer. Restart Antigravity after installing or updating.
+
+## Desktop Floating Pet (Electron)
+
+From the source checkout, with Node.js 22.12 or later and npm:
+
+```sh
+cd desktop
+npm ci
+npm start
+```
+
+Click Gemini-chan for a headpat, drag her to move the window, or click a comic bubble for another line. Right-click the pet or open the tray menu to choose from all 18 actions, see model quotas, turn sound on, change the size, hide the pet, or quit. The desktop app saves its position and preferences in `desktop-settings.json` under the shared runtime directory.
+
+For **Auto · Follow Antigravity** and **Model Quotas**, install this version of the native plugin, enable it, and restart Antigravity. Hooks update the pose even with the side pane closed. Antigravity's background sidecar publishes an account quota summary every 30 seconds. Open the menu again to see manual refresh results. Without Antigravity, the desktop app still supports manual poses, headpats, and chatter. Both apps use the same `GEMINI_CHAN_DATA_DIR` when you set it.
+
+On Linux, use a composited X11 session or XWayland with a system tray. The desktop app uses X11 window positioning for dragging and restoring its location.
 
 ## All 18 States
 
@@ -113,7 +129,7 @@ Create `custom-quotes.json` in `~/.antigravity-gemini-chan/` on macOS or Linux, 
 }
 ```
 
-The sidecar merges these lines with the built-in pools and skips duplicates and blank entries. Reopen the pane to load your edits.
+Both versions merge these lines with the built-in pools and skip duplicates and blank entries. Reopen the pane or restart the desktop app to load your edits.
 
 ## Adding Your Own States
 
