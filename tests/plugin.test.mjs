@@ -246,7 +246,7 @@ test('desktop quota ring is hidden by default and only contributes a hit region 
   const character = element(80, 190, 270, 270);
   const bubble = element(90, 50, 250, 100);
   // Keep the same bounds while hidden to verify explicit exclusion.
-  const ring = element(321, 208, 48, 48, true);
+  const ring = element(323, 210, 44, 44, true);
   const measure = () => measureVisibleHitRegions([character, bubble, ring]);
   assert.equal(measure().length, 2);
   for (const scale of [0.8, 1, 1.2]) {
@@ -404,7 +404,10 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   now += 7000;
   const resetTime = new Date(now + 91 * 60_000).toISOString();
   const writeQuota = (fraction, extra = {}) => writeFileSync(quotaFile, JSON.stringify({
-    quota: { available: true, plan: 'Ultra', pools: [{ name: 'Gemini', fraction, resetTime }] },
+    quota: {
+      available: true, plan: 'Ultra', pools: [{ name: 'Gemini', fraction, resetTime }],
+      windows: { gemini5h: { fraction, resetTime } }
+    },
     updatedAt: now, quotaUpdatedAt: now, ...extra
   }));
   writeQuota(0.32);
@@ -412,8 +415,8 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   writeQuota(0.125);
   const low = desktop.snapshot(false);
   assert.equal(low.state, 'low_quota');
-  assert.deepEqual(low.primaryPool, { name: 'Gemini', fraction: 0.125, resetTime });
-  assert.equal(low.quotaAlert, 'Gemini 13% left · 1h 31m');
+  assert.deepEqual(low.primaryPool, { name: 'Gemini 5h', fraction: 0.125, resetTime });
+  assert.equal(low.quotaAlert, 'Gemini 5h · 13%');
   assert.equal(desktop.snapshot(false).quotaAlert, undefined);
   writeQuota(0.95, { resetUntil: now + 2000 });
   assert.equal(desktop.snapshot(false).state, 'reset_hype');
@@ -426,60 +429,60 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   assert.equal(desktop.snapshot(false).primaryPool, undefined);
 });
 
-test('desktop quota report shows Weekly, Gemini and Claude first, one rounded pool per line', () => {
-  const now = Date.parse('2026-12-06T12:00:00Z');
-  const gemini = { name: 'Gemini', fraction: 0.959, resetTime: '2026-12-06T14:56:00Z' };
-  const claude = { name: 'Claude', fraction: 1, resetTime: '2026-12-06T16:58:00Z' };
-  const weekly = { name: 'Weekly', fraction: 0.749, resetTime: '2026-12-08T12:00:00Z' };
+test('desktop quota report lists only measured shared windows, with rounded percentages', () => {
+  const resetTime = '2026-12-06T14:56:00Z';
+  const legacyGemini = { name: 'Gemini', fraction: 0.89, resetTime };
   const openAI = { name: 'OpenAI', fraction: 0.12 };
-  const other = { name: 'Other', fraction: 0.98 };
-  const quota = pools => ({ available: true, pools });
-  assert.equal(formatQuotaReport(quota([claude, other, gemini]), now),
-    'Gemini (5h) 96% · 2h 56m\nClaude (5h) 100% · 4h 58m');
-  assert.equal(formatQuotaReport(quota([gemini]), now), 'Gemini (5h) 96% · 2h 56m');
-  assert.equal(formatQuotaReport(quota([other, openAI, claude, weekly, gemini]), now),
-    'Weekly 75% · 48h\nGemini (5h) 96% · 2h 56m\nClaude (5h) 100% · 4h 58m\nOpenAI 12%');
-  assert.equal(formatQuotaReport(quota([other]), now), 'Other 98%');
-  assert.equal(formatQuotaReport(quota([{ ...gemini, fraction: NaN }, other]), now), 'Other 98%');
-  assert.equal(formatQuotaReport(quota([{ ...gemini, fraction: 0, resetTime: new Date(now).toISOString() }]), now),
-    'Gemini (5h) 0% · reset due');
-  assert.equal(formatQuotaReport(emptyQuota, now), 'Quota syncing...');
-  assert.equal(primaryQuotaPool(quota([claude, gemini, openAI])), gemini);
-  assert.equal(primaryQuotaPool(quota([claude, openAI])), openAI);
+  const quota = windows => ({ available: true, pools: [legacyGemini, openAI], windows });
+  const complete = quota({
+    geminiWeekly: { fraction: 0.929, resetTime },
+    gemini5h: { fraction: 0.959, resetTime },
+    claudeWeekly: { fraction: 0.639, resetTime },
+    claude5h: { fraction: 1, resetTime }
+  });
+  assert.deepEqual(formatQuotaReport(complete), [
+    ['Gemini 7d', '93%'], ['Gemini 5h', '96%'], ['Claude 7d', '64%']
+  ]);
+  assert.deepEqual(formatQuotaReport(quota({
+    geminiWeekly: { fraction: NaN, resetTime }, claudeWeekly: { fraction: 0, resetTime }
+  })), [['Claude 7d', '0%']]);
+  assert.deepEqual(formatQuotaReport(quota()), []);
+  assert.deepEqual(formatQuotaReport(emptyQuota), []);
+  assert.deepEqual(primaryQuotaPool(complete), { name: 'Gemini 5h', fraction: 0.959, resetTime });
+  assert.equal(primaryQuotaPool(quota()), legacyGemini);
   assert.equal(primaryQuotaPool(emptyQuota), undefined);
 });
 
 test('desktop quota steps alert once per crossed bucket and rearm after a refill', () => {
-  const now = Date.parse('2026-12-06T12:00:00Z');
   let resetTime = '2026-12-06T14:00:00Z';
   let baseline;
-  const sample = (fraction, name = 'Gemini') => {
-    const step = trackQuotaStep(baseline, fraction === undefined ? undefined : { fraction, name, resetTime }, now);
+  const sample = (fraction, name = 'Gemini 5h') => {
+    const step = trackQuotaStep(baseline, fraction === undefined ? undefined : { fraction, name, resetTime });
     baseline = step.baseline;
     return step.alert;
   };
   assert.equal(sample(0.82), undefined);
   assert.equal(sample(0.8), undefined);
-  assert.equal(sample(0.79), 'Gemini 79% left · 2h');
+  assert.equal(sample(0.79), 'Gemini 5h · 79%');
   assert.equal(sample(0.7), undefined);
   assert.equal(sample(0.81), undefined);
   assert.equal(sample(0.79), undefined, 'an uptick within the same cycle cannot repeat a step');
   assert.equal(sample(undefined), undefined);
-  assert.equal(sample(0.49), 'Gemini 49% left · 2h');
+  assert.equal(sample(0.49), 'Gemini 5h · 49%');
   assert.equal(sample(0.48), undefined);
   resetTime = '2026-12-06T16:00:00Z';
   assert.equal(sample(0.92), undefined);
-  assert.equal(sample(0.7), 'Gemini 70% left · 4h');
+  assert.equal(sample(0.7), 'Gemini 5h · 70%');
   assert.equal(sample(0.2, 'Claude'), undefined, 'switching pools starts a baseline');
-  assert.equal(sample(0.19, 'Claude'), 'Claude 19% left · 4h');
+  assert.equal(sample(0.19, 'Claude'), 'Claude · 19%');
 
   resetTime = null;
   assert.equal(sample(0.82), undefined);
-  assert.equal(sample(0.79), 'Gemini 79% left');
+  assert.equal(sample(0.79), 'Gemini 5h · 79%');
   assert.equal(sample(0.81), undefined);
   assert.equal(sample(0.79), undefined);
   assert.equal(sample(0.95), undefined);
-  assert.equal(sample(0.79), 'Gemini 79% left');
+  assert.equal(sample(0.79), 'Gemini 5h · 79%');
 });
 
 test('installer copies native plugin files and excludes the desktop app', t => {
@@ -614,6 +617,31 @@ test('quota exposes a weekly pool only when the upstream model label identifies 
     { name: 'Weekly', fraction: 0.749, resetTime: late },
     { name: 'Gemini', fraction: 0.959, resetTime: early }
   ]);
+});
+
+test('quota stores only the target shared buckets from the live quota summary shape', () => {
+  const bucket = (bucketId, remainingFraction, resetTime = early) => ({ bucketId, remainingFraction, resetTime });
+  const summary = { response: { groups: [
+    { displayName: 'Gemini Models', buckets: [bucket('gemini-weekly', 0.929, late), bucket('gemini-5h', 0.959)] },
+    { displayName: 'Claude and GPT models', buckets: [bucket('3p-weekly', 0.639, late), bucket('3p-5h', 1)] },
+    { displayName: 'Gemini Argon', buckets: [bucket('gemini-argon-wtu-weekly', 0.12)] }
+  ] } };
+  const status = payload(quotaRow('Gemini Pro', 0.31));
+  const quota = parseQuota(status, summary);
+  assert.equal(quota.available, true);
+  assert.equal(quota.plan, 'Ultra');
+  assert.deepEqual(quota.pools, parseQuota(status).pools);
+  assert.deepEqual(quota.windows, {
+    geminiWeekly: { fraction: 0.929, resetTime: late },
+    gemini5h: { fraction: 0.959, resetTime: early },
+    claudeWeekly: { fraction: 0.639, resetTime: late }
+  });
+  assert.deepEqual(parseQuota(status, null), parseQuota(status));
+  assert.deepEqual(parseQuota(null, { response: { groups: [{ buckets: [
+    bucket('gemini-weekly', undefined), bucket('gemini-5h', 0, 'invalid'), bucket('3p-weekly', -1)
+  ] }] } }), {
+    available: true, plan: null, pools: [], windows: { gemini5h: { fraction: 0, resetTime: null } }
+  });
 });
 
 test('quota alarms fire below 25% and only matching pools can trigger a refill', () => {

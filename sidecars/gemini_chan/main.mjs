@@ -49,6 +49,7 @@ const resetMs = 8000;
 const address = process.env.ANTIGRAVITY_LS_ADDRESS;
 const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
 const quotaService = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
+const quotaSummaryService = '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary';
 const conversationsService = '/product.v1.ConversationService/ListConversations';
 
 async function rpc(path, headers, payload) {
@@ -70,7 +71,12 @@ async function rpc(path, headers, payload) {
 
 function refreshQuota() {
   quotaRequest ??= (async () => {
-    quota = parseQuota(await rpc(quotaService, { 'x-codeium-csrf-token': csrf }, {}));
+    const headers = { 'x-codeium-csrf-token': csrf };
+    const [status, summary] = await Promise.all([
+      rpc(quotaService, headers, {}),
+      rpc(quotaSummaryService, { ...headers, 'Connect-Protocol-Version': '1' }, {})
+    ]);
+    quota = parseQuota(status, summary);
     quotaUpdatedAt = Date.now();
     if (quota.available) {
       if (quotaSignals(lastAvailableQuota, quota).reset) resetUntil = Date.now() + resetMs;

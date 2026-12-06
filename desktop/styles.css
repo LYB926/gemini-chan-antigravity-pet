@@ -1,9 +1,9 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
   background: transparent;
   font-family: system-ui, sans-serif;
-  --pink: light-dark(#E9427B, #FF8EB5);
-  --focus: light-dark(#1A73E8, #669DF6);
+  --pink: #D69BB8;
+  --focus: #8AB4F8;
   --character-size: 270px;
 }
 
@@ -31,7 +31,8 @@ body {
   margin: 0 0 8px;
   padding: 14px 22px;
   font-size: 22px;
-  font-weight: 780;
+  font-weight: 620;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
   line-height: 1.26;
   pointer-events: auto;
 }
@@ -44,7 +45,7 @@ body {
 .bubble[data-bubble-style="love"] .bubble-heart {
   top: 8px;
   right: 11px;
-  font-size: 18px;
+  font-size: 15px;
 }
 .quote-line {
   display: -webkit-box;
@@ -54,18 +55,21 @@ body {
 }
 .bubble[data-quota-report] {
   max-height: none;
-  padding: 6px 16px;
-  font-size: 18px;
-  font-weight: 690;
-  line-height: 1.18;
+  min-height: 0;
+  padding: 12px 17px;
+  font-size: 15px;
+  font-weight: 620;
   text-align: left;
   font-variant-numeric: tabular-nums;
 }
 .bubble[data-quota-report] .quote-line {
-  display: block;
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: baseline;
+  gap: 5px 22px;
 }
-.bubble[data-quota-report] .bubble-heart {
-  display: none;
+.bubble[data-quota-report] .quote-line > :nth-child(even) {
+  justify-self: end;
 }
 #character {
   position: relative;
@@ -83,43 +87,46 @@ body {
 #character img { -webkit-user-drag: none; }
 #quota-ring {
   position: absolute;
-  left: calc(50% + var(--character-size) / 2 - 29px);
-  bottom: calc(var(--character-size) - 66px);
+  left: calc(50% + var(--character-size) / 2 - 27px);
+  bottom: calc(var(--character-size) - 64px);
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border: 1px solid #8195C86B;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 50%;
-  background: radial-gradient(circle at 40% 25%, #303E60, #141B2D 70%);
-  color: #FFFFFF;
-  box-shadow: inset 0 1px 4px #B1C5FF35, 0 3px 9px #141B2D66;
+  background: rgba(22, 26, 35, 0.88) padding-box;
+  color: #F8FAFC;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 600;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
+  transition: background-color .16s ease-out, scale .16s ease-out;
 }
 #quota-ring:hover {
-  border-color: #A5B8F5;
-  box-shadow: inset 0 1px 4px #B1C5FF50, 0 3px 10px #4285F466;
+  background-color: rgba(30, 36, 47, 0.92);
+  scale: 1.05;
 }
 #quota-ring svg, .quota-value {
   grid-area: 1 / 1;
   pointer-events: none;
 }
 #quota-ring svg {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   fill: none;
-  stroke-width: 4;
+  stroke-width: 2.5px;
 }
-.quota-track { stroke: #475474; }
+.quota-track { stroke: rgba(255, 255, 255, 0.14); }
 .quota-progress {
-  stroke: url(#quota-gemini);
+  stroke: #8AB4F8;
+  stroke-linecap: round;
   transform: rotate(-90deg);
   transform-origin: center;
 }
-#quota-ring[data-low] .quota-progress { stroke: url(#quota-warning); }
+#quota-ring[data-low] .quota-progress { stroke: #F28B82; }
 #frames {
   display: grid;
   place-items: center;
@@ -133,5 +140,7 @@ body {
 }
 .heart { text-shadow: 1px 1px 0 #6E8BFF, -1px -1px 0 #FFF4F7; }
 @media (prefers-reduced-motion: reduce) {
+  #quota-ring { transition: none; }
+  #quota-ring:hover { scale: 1; }
   #frames { transform: none !important; will-change: auto; }
 }

@@ -1,38 +1,38 @@
-import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
+import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 
 const isAvailablePool = pool => pool && Number.isFinite(pool.fraction) &&
   pool.fraction >= 0 && pool.fraction <= 1;
 
+const reportWindows = [
+  ['geminiWeekly', 'Gemini 7d'],
+  ['gemini5h', 'Gemini 5h'],
+  ['claudeWeekly', 'Claude 7d']
+];
+
+function windowPool(quota, key, name) {
+  const window = quota.windows?.[key];
+  return isAvailablePool(window) ? { name, ...window } : undefined;
+}
+
 export function primaryQuotaPool(quota) {
   if (!quota.available) return undefined;
   const pools = quota.pools.filter(isAvailablePool);
-  return pools.find(pool => pool.name === 'Gemini') ??
+  return windowPool(quota, 'gemini5h', 'Gemini 5h') ??
+    windowPool(quota, 'geminiWeekly', 'Gemini 7d') ??
+    windowPool(quota, 'claudeWeekly', 'Claude 7d') ??
+    pools.find(pool => pool.name === 'Gemini') ??
     pools.reduce((lowest, pool) => !lowest || pool.fraction < lowest.fraction ? pool : lowest, undefined);
 }
 
-function compactCountdown(resetTime, now) {
-  const countdown = formatCountdown(resetTime, now);
-  if (countdown === 'Reset time unavailable') return '';
-  if (countdown === 'Reset due') return 'reset due';
-  return countdown.replace(/^Resets in /, '').replace(/h 0m$/, 'h');
+export function formatQuotaReport(quota) {
+  if (!quota.available) return [];
+  return reportWindows.flatMap(([key, label]) => {
+    const pool = windowPool(quota, key, label);
+    return pool ? [[label, formatPercent(pool.fraction)]] : [];
+  });
 }
 
-export function formatQuotaReport(quota, now) {
-  const pools = quota.available ? quota.pools.filter(isAvailablePool) : [];
-  if (!pools.length) return 'Quota syncing...';
-  const namedPools = pools.filter(pool => pool.name !== 'Other');
-  const priority = { Weekly: 0, Gemini: 1, Claude: 2 };
-  return (namedPools.length ? namedPools : pools).sort((a, b) =>
-    (priority[a.name] ?? 3) - (priority[b.name] ?? 3)
-  ).map(pool => {
-    const label = pool.name === 'Gemini' || pool.name === 'Claude' ? `${pool.name} (5h)` : pool.name;
-    const remaining = `${label} ${formatPercent(pool.fraction)}`;
-    const countdown = compactCountdown(pool.resetTime, now);
-    return countdown ? `${remaining} · ${countdown}` : remaining;
-  }).join('\n');
-}
-
-export function trackQuotaStep(previous, pool, now) {
+export function trackQuotaStep(previous, pool) {
   if (!pool) return { baseline: previous };
   const { name, fraction, resetTime } = pool;
   const bucket = Math.floor(fraction * 10) * 10;
@@ -49,7 +49,5 @@ export function trackQuotaStep(previous, pool, now) {
   if (refilled) return { baseline };
   if (bucket >= previous.bucket) return { baseline: { ...baseline, bucket: previous.bucket } };
 
-  const remaining = `${name} ${formatPercent(fraction)} left`;
-  const countdown = compactCountdown(resetTime, now);
-  return { baseline, alert: countdown ? `${remaining} · ${countdown}` : remaining };
+  return { baseline, alert: `${name} · ${formatPercent(fraction)}` };
 }

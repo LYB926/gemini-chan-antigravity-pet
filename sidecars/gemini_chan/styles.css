@@ -65,146 +65,109 @@ h1 span { color: var(--accent); }
 }
 
 .bubble {
-  --bubble-fill: light-dark(#F8FBFF, #152238);
-  --bubble-text: light-dark(#0F2557, #F0F6FF);
-  --bubble-edge: #4285F4;
-  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 8%, #34A853 36%, #FBBC05 68%, #EA4335);
-  --bubble-shadow: light-dark(#4285F433, #7B61FF30);
+  --bubble-fill: light-dark(#FAFBFD, rgba(22, 26, 35, 0.94));
+  --bubble-text: light-dark(#182032, #F1F5F9);
+  --bubble-edge: light-dark(rgba(66, 133, 244, 0.22), rgba(138, 180, 248, 0.24));
+  --bubble-shadow-color: light-dark(rgba(15, 23, 42, 0.12), rgba(0, 0, 0, 0.34));
   position: relative;
   z-index: 1;
   max-width: min(93%, 268px);
   min-height: 44px;
   margin-bottom: 7px;
   padding: 8px 14px;
-  border: 3px solid transparent;
-  border-radius: 15px 15px 13px 14px;
-  background: linear-gradient(var(--bubble-fill), var(--bubble-fill)) padding-box,
-    var(--bubble-gradient) border-box;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
   color: var(--bubble-text);
   font-size: 13px;
-  font-weight: 720;
-  line-height: 1.3;
+  font-weight: 620;
+  line-height: 1.4;
   overflow-wrap: anywhere;
-  box-shadow: 0 4px 12px var(--bubble-shadow);
-  transform-origin: 54% 100%;
-}
-.bubble::before,
-.bubble::after {
-  position: absolute;
-  pointer-events: none;
-}
-.bubble::after {
-  top: calc(100% - 1px);
-  left: calc(54% + 1px);
-  width: 17px;
-  height: 14px;
-  background: var(--bubble-fill);
-  clip-path: polygon(0 0, 100% 0, 20% 87%);
-  content: '';
+  box-shadow: 0 8px 22px var(--bubble-shadow-color);
 }
 .bubble::before {
-  top: 100%;
-  left: calc(54% - 2px);
-  width: 23px;
-  height: 16px;
-  background: var(--bubble-edge);
-  clip-path: polygon(0 0, 100% 0, 23% 100%);
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border: 1px solid var(--bubble-edge);
+  border-radius: inherit;
+  background: var(--bubble-fill) padding-box;
+  pointer-events: none;
   content: '';
+  /* Open just the bottom border where the tail meets the surface. */
+  clip-path: polygon(0 0, 100% 0, 100% 100%, calc(54% + 15.5px) 100%,
+    calc(54% + 15.5px) calc(100% - 1px), calc(54% + 0.5px) calc(100% - 1px),
+    calc(54% + 0.5px) 100%, 0 100%);
+}
+.bubble-tail {
+  position: absolute;
+  top: calc(100% - 1px);
+  left: 54%;
+  width: 16px;
+  height: 10px;
+  overflow: visible;
+  fill: var(--bubble-fill);
+  stroke: var(--bubble-edge);
+  stroke-linejoin: round;
+  pointer-events: none;
 }
 .quote-line { white-space: pre-line; }
 
+.bubble[data-bubble-style="speech"] {
+  --bubble-edge: light-dark(rgba(66, 133, 244, 0.22), rgba(138, 180, 248, 0.28));
+}
 .bubble[data-bubble-style="thought"] {
-  --bubble-fill: light-dark(#F2F5FF, #1D2240);
-  --bubble-edge: light-dark(#6268E8, #9AAEFF);
-  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 12%, #4285F4 58%, #7B61FF);
-  border-radius: 32px 26px 31px 24px / 22px 25px 21px 23px;
+  border-radius: 22px;
   padding-inline: 18px;
 }
-.bubble[data-bubble-style="thought"] .quote-line::before,
+.bubble[data-bubble-style="thought"] .bubble-tail { display: none; }
+.bubble[data-bubble-style="thought"]::before { clip-path: none; }
+.bubble[data-bubble-style="thought"]::after,
 .bubble[data-bubble-style="thought"] .quote-line::after {
   position: absolute;
-  top: -6px;
-  left: 24%;
-  width: 20px;
-  height: 9px;
-  border: 2px solid #7B61FF;
-  border-bottom: 0;
-  border-radius: 50% 50% 0 0 / 80% 80% 0 0;
-  background: var(--bubble-fill);
-  pointer-events: none;
+  top: calc(100% + 3px);
+  left: 56%;
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--bubble-edge);
+  border-radius: 50%;
+  background: var(--bubble-fill) padding-box;
   content: '';
+  pointer-events: none;
 }
 .bubble[data-bubble-style="thought"] .quote-line::after {
-  top: -8px;
-  left: calc(24% + 19px);
-  width: 25px;
-  height: 11px;
-}
-.bubble[data-bubble-style="thought"]::before,
-.bubble[data-bubble-style="thought"]::after {
-  border: 2px solid var(--bubble-edge);
-  border-radius: 50%;
-  background: var(--bubble-fill);
-  clip-path: none;
-  box-shadow: 1px 1px 0 var(--bubble-shadow);
-}
-.bubble[data-bubble-style="thought"]::after {
-  top: calc(100% + 4px);
-  left: 56%;
-  width: 10px;
-  height: 9px;
-}
-.bubble[data-bubble-style="thought"]::before {
-  top: calc(100% + 13px);
-  left: calc(56% - 7px);
-  width: 7px;
-  height: 7px;
+  top: calc(100% + 12px);
+  left: calc(56% - 5px);
+  width: 5px;
+  height: 5px;
 }
 
 .bubble[data-bubble-style="burst"] {
-  --bubble-fill: light-dark(#FFFBF2, #2C1F24);
-  --bubble-edge: light-dark(#EA4335, #FF7B72);
-  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 12%, #FBBC05 64%, #F8D66D);
-  --bubble-shadow: light-dark(#FBBC0552, #EA433559);
-  border-radius: 3px 15px 4px 13px;
+  --bubble-fill: light-dark(#FDF7F6, rgba(37, 28, 33, 0.94));
+  --bubble-edge: rgba(242, 139, 130, 0.45);
 }
-.bubble[data-bubble-style="burst"]::before,
-.bubble[data-bubble-style="burst"]::after { transform: skewX(-17deg); }
 
 .bubble[data-bubble-style="love"] {
-  --bubble-fill: light-dark(#FFF4F7, #2F1D2B);
-  --bubble-edge: light-dark(#E9427B, #FF8EB5);
-  --bubble-gradient: linear-gradient(to top, var(--bubble-edge) 10%, #7B61FF 62%, #4285F4);
-  --bubble-shadow: light-dark(#7B61FF42, #E9427B55);
-  border-radius: 19px;
-  padding-inline: 24px 28px;
+  --bubble-fill: light-dark(#FDF7FA, rgba(34, 27, 38, 0.94));
+  --bubble-edge: rgba(244, 143, 177, 0.42);
+  padding-inline-end: 26px;
 }
 .bubble-heart { display: none; }
 .bubble[data-bubble-style="love"] .bubble-heart {
   display: block;
   position: absolute;
-  top: 3px;
-  right: 6px;
-  color: var(--bubble-edge);
-  text-shadow: 1px 1px 0 var(--bubble-shadow);
-  font-size: 16px;
+  top: 6px;
+  right: 8px;
+  color: light-dark(#9D4F71, #D69BB8);
+  font-size: 13px;
   line-height: 1;
   pointer-events: none;
 }
 
-.bubble.popping { animation: comic-pop .22s cubic-bezier(.2,.75,.35,1); }
-.bubble[data-bubble-style="burst"].popping {
-  animation: comic-pop .22s cubic-bezier(.2,.75,.35,1), comic-jolt .25s ease-out;
-}
-@keyframes comic-pop {
-  0% { scale: .9; opacity: .45; }
-  62% { scale: 1.035; }
-  100% { scale: 1; opacity: 1; }
-}
-@keyframes comic-jolt {
-  22% { translate: -2px 0; rotate: -1deg; }
-  46% { translate: 2px 0; rotate: .7deg; }
-  70% { translate: -1px 0; }
+.bubble.popping { animation: bubble-enter .18s ease-out; }
+@keyframes bubble-enter {
+  from { translate: 0 3px; opacity: .8; }
+  to { translate: 0 0; opacity: 1; }
 }
 
 .pet {
@@ -348,7 +311,7 @@ h1 span { color: var(--accent); }
 }
 @media (prefers-reduced-motion: reduce) {
   .sprite { animation: none; }
-  .bubble.popping, .bubble[data-bubble-style="burst"].popping { animation: none; }
+  .bubble.popping { animation: none; }
   .heart { animation: none; transform: translate(var(--drift), -16px); }
 }
 @media (max-width: 240px) {

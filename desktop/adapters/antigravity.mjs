@@ -49,7 +49,7 @@ export function createAntigravityAdapter(character, {
       const quota = now - status?.quotaUpdatedAt < 75_000 && Array.isArray(status.quota?.pools)
         ? status.quota : emptyQuota;
       const primaryPool = primaryQuotaPool(quota);
-      const step = trackQuotaStep(quotaBaseline, primaryPool, now);
+      const step = trackQuotaStep(quotaBaseline, primaryPool);
       quotaBaseline = step.baseline;
       let state;
       if (hook?.errorUntil > now) state = 'error';

@@ -306,7 +306,7 @@ async function start() {
     if (!settings.showQuotaRing) return;
     const snapshot = update();
     if (!snapshot) return;
-    page.send('pet:quote', formatQuotaReport(snapshot.quota, Date.now()), true);
+    page.send('pet:quote', formatQuotaReport(snapshot.quota), true);
     try { source.refreshQuotas(); }
     catch (error) { log('Could not request quota refresh', error); }
   });
