@@ -1,9 +1,14 @@
+import { measureVisibleHitRegions } from './hit-test.mjs';
+
 const api = window.pet;
 const character = document.getElementById('character');
 const frames = document.getElementById('frames');
 const hearts = document.getElementById('hearts');
 const bubble = document.getElementById('quote');
 const line = bubble.querySelector('.quote-line');
+const quotaRing = document.getElementById('quota-ring');
+const quotaProgress = quotaRing.querySelector('.quota-progress');
+const quotaValue = quotaRing.querySelector('.quota-value');
 const motion = matchMedia('(prefers-reduced-motion: reduce)');
 const images = new Map();
 let state;
@@ -29,18 +34,22 @@ let lastRegions;
 const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
 
 function measureHitRegions() {
-  const targets = bubble.hidden ? [character] : [character, bubble];
-  const regions = targets.map(element => {
-    const bounds = element.getBoundingClientRect();
-    const x = Math.floor(bounds.left);
-    const y = Math.floor(bounds.top);
-    return { x, y, width: Math.ceil(bounds.right) - x, height: Math.ceil(bounds.bottom) - y };
-  }).filter(rect => rect.width > 0 && rect.height > 0);
+  const regions = measureVisibleHitRegions([character, bubble, quotaRing]);
   const key = JSON.stringify(regions);
   if (key !== lastRegions) {
     lastRegions = key;
     api.setHitRegions(regions);
   }
+}
+
+function renderQuotaRing(fraction) {
+  quotaRing.hidden = !Number.isFinite(fraction);
+  if (quotaRing.hidden) return;
+  const percent = Math.floor(fraction * 100 + Number.EPSILON * 100);
+  quotaValue.textContent = percent + '%';
+  quotaProgress.setAttribute('stroke-dasharray', `${fraction * 100} 100`);
+  quotaRing.toggleAttribute('data-low', fraction < 0.25);
+  quotaRing.setAttribute('aria-label', `Show model quotas, ${percent}% remaining`);
 }
 
 function loadFrames({ frames: urls, frameMs: duration, spriteSheet }) {
@@ -132,10 +141,11 @@ function scheduleChatter() {
   }, 18_000 + Math.random() * 8_000);
 }
 
-function showQuote(quote) {
-  if (!state?.showBubble || !quote) return;
+function showQuote(quote, requested = false) {
+  if ((!state?.showBubble && !requested) || !quote) return;
   line.textContent = quote;
-  bubble.title = quote + '\nClick for another quote';
+  bubble.title = state.showBubble ? quote + '\nClick for another quote' : quote;
+  bubble.toggleAttribute('data-quota-report', requested);
   bubble.hidden = false;
   bubble.classList.remove('popping');
   measureHitRegions();
@@ -176,12 +186,13 @@ function render(next) {
     makeHearts();
     kick(-2.7);
   } else if (previous && actionChanged) kick(-1.5);
-  if (!state.showBubble) {
+  if (previous?.showBubble && !state.showBubble) {
     clearTimeout(hideTimer);
     bubble.hidden = true;
   }
   if (previous?.ambientChatter !== next.ambientChatter || previous?.showBubble !== next.showBubble) scheduleChatter();
   bubble.dataset.bubbleStyle = state.action.bubbleStyle || 'speech';
+  renderQuotaRing(next.quotaFraction);
   measureHitRegions();
 }
 
@@ -256,6 +267,7 @@ document.addEventListener('contextmenu', event => {
   api.menu();
 });
 bubble.addEventListener('click', () => api.nextQuote());
+quotaRing.addEventListener('click', () => api.reportQuota());
 bubble.addEventListener('animationend', measureHitRegions);
 window.addEventListener('resize', measureHitRegions);
 document.addEventListener('visibilitychange', () => { syncAnimation(); scheduleChatter(); measureHitRegions(); });

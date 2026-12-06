@@ -18,3 +18,12 @@ export function hitsInteractiveRegion(cursor, position, scale, rects) {
     return x >= hit.x && x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height;
   });
 }
+
+export function measureVisibleHitRegions(elements) {
+  return elements.filter(element => !element.hidden).map(element => {
+    const bounds = element.getBoundingClientRect();
+    const x = Math.floor(bounds.left);
+    const y = Math.floor(bounds.top);
+    return { x, y, width: Math.ceil(bounds.right) - x, height: Math.ceil(bounds.bottom) - y };
+  }).filter(rect => rect.width > 0 && rect.height > 0);
+}

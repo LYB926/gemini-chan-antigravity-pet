@@ -56,6 +56,16 @@ body {
   -webkit-line-clamp: 3;
   overflow: hidden;
 }
+.bubble[data-quota-report] {
+  max-height: none;
+  padding: 10px 16px;
+}
+.bubble[data-quota-report] .quote-line {
+  display: block;
+}
+.bubble[data-quota-report] .bubble-heart {
+  display: none;
+}
 #character {
   position: relative;
   align-self: end;
@@ -70,6 +80,46 @@ body {
 }
 #character:active { cursor: grabbing; }
 #character img { -webkit-user-drag: none; }
+#quota-ring {
+  --quota-arc: light-dark(#1A73E8, #4285F4);
+  position: absolute;
+  right: 22px;
+  bottom: 82px;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 2px solid light-dark(#1A73E8, #669DF6);
+  border-radius: 50%;
+  background: #F8FBFF;
+  color: #0F2557;
+  box-shadow: 2px 3px 0 light-dark(#90B7F9, #0B1528);
+  font-size: 11px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+#quota-ring[data-low] { --quota-arc: #EA4335; }
+#quota-ring:hover {
+  background: #EAF3FF;
+  box-shadow: 3px 4px 0 light-dark(#90B7F9, #0B1528);
+}
+#quota-ring svg, .quota-value {
+  grid-area: 1 / 1;
+  pointer-events: none;
+}
+#quota-ring svg {
+  width: 44px;
+  height: 44px;
+  fill: none;
+  stroke-width: 4;
+}
+.quota-track { stroke: #DCE6F3; }
+.quota-progress {
+  stroke: var(--quota-arc);
+  transform: rotate(-90deg);
+  transform-origin: center;
+}
 #frames {
   display: grid;
   place-items: center;

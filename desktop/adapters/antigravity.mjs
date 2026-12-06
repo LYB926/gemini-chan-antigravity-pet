@@ -6,8 +6,8 @@ import {
 } from '../../scripts/runtime-paths.mjs';
 import { createIdleCycle } from '../../sidecars/gemini_chan/idle.mjs';
 import { emptyQuota, quotaSignals } from '../../sidecars/gemini_chan/quota.mjs';
-import { formatCountdown, formatPercent } from '../../sidecars/gemini_chan/quota-format.mjs';
 import { createQuotePicker } from '../../sidecars/gemini_chan/quotes.mjs';
+import { primaryQuotaPool, trackQuotaStep } from '../quota.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 export const characterPack = {
@@ -28,6 +28,7 @@ export function createAntigravityAdapter(character, {
   const work = new Set(character.actions.filter(action => action.group === 'work'
     && !['idle', 'done'].includes(action.id)).map(action => action.id));
   let activityAt = clock();
+  let quotaBaseline;
 
   return {
     followLabel: 'Auto · Follow Antigravity',
@@ -47,6 +48,9 @@ export function createAntigravityAdapter(character, {
       const recent = now - status?.updatedAt < 15_000 ? status : null;
       const quota = now - status?.quotaUpdatedAt < 75_000 && Array.isArray(status.quota?.pools)
         ? status.quota : emptyQuota;
+      const primaryPool = primaryQuotaPool(quota);
+      const step = trackQuotaStep(quotaBaseline, primaryPool, now);
+      quotaBaseline = step.baseline;
       let state;
       if (hook?.errorUntil > now) state = 'error';
       else if (recent?.resetUntil > now) state = 'reset_hype';
@@ -61,14 +65,7 @@ export function createAntigravityAdapter(character, {
         state,
         activityHookAt: work.has(hook?.state) || hook?.state === 'done' || hook?.state === 'error'
           ? hook.updatedAt : undefined,
-        quota: {
-          ...quota,
-          pools: quota.pools.map(pool => ({
-            name: pool.name,
-            percentage: formatPercent(pool.fraction),
-            countdown: formatCountdown(pool.resetTime, now)
-          }))
-        }
+        quota, primaryPool, quotaAlert: step.alert
       };
     }
   };

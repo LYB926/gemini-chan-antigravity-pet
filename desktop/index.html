@@ -7,7 +7,7 @@
   <title>Desktop Pet</title>
   <link rel="stylesheet" href="../sidecars/gemini_chan/styles.css">
   <link rel="stylesheet" href="styles.css">
-  <script src="renderer.js" defer></script>
+  <script src="renderer.js" type="module"></script>
 </head>
 <body>
   <div class="bubble-space">
@@ -18,6 +18,13 @@
   <button id="character" aria-label="Pet" title="Click to pet · Drag to move · Right-click for actions">
     <span id="frames" class="sprite" aria-hidden="true"></span>
     <span id="hearts" class="hearts" aria-hidden="true"></span>
+  </button>
+  <button id="quota-ring" type="button" aria-label="Show model quotas" title="Show model quotas" hidden>
+    <svg viewBox="0 0 44 44" aria-hidden="true">
+      <circle class="quota-track" cx="22" cy="22" r="18"></circle>
+      <circle class="quota-progress" cx="22" cy="22" r="18" pathLength="100"></circle>
+    </svg>
+    <span class="quota-value" aria-hidden="true"></span>
   </button>
 </body>
 </html>

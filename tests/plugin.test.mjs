@@ -12,8 +12,9 @@ import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-fo
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
 import { createActionPlayback } from '../desktop/action-playback.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
-import { hitsInteractiveRegion } from '../desktop/hit-test.mjs';
+import { hitsInteractiveRegion, measureVisibleHitRegions } from '../desktop/hit-test.mjs';
 import { createLogger } from '../desktop/logger.mjs';
+import { formatQuotaReport, primaryQuotaPool, trackQuotaStep } from '../desktop/quota.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
@@ -235,6 +236,30 @@ test('desktop hit testing aligns scoped clicks and bubble visibility with the zo
   assert.equal(hit(-536, 262, 0.8, [character, bubble]), false);
 });
 
+test('desktop quota ring is hidden by default and only contributes a hit region when shown', () => {
+  const html = readFileSync(join(root, 'desktop/index.html'), 'utf8');
+  assert.match(html, /<button id="quota-ring"[^>]*\bhidden>/);
+  const element = (left, top, width, height, hidden = false) => ({
+    hidden,
+    getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height })
+  });
+  const character = element(80, 190, 270, 270);
+  const bubble = element(90, 50, 250, 100);
+  // Keep the same bounds while hidden to verify explicit exclusion.
+  const ring = element(360, 330, 48, 48, true);
+  const measure = () => measureVisibleHitRegions([character, bubble, ring]);
+  const hit = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 0.8, measure());
+  assert.equal(measure().length, 2);
+  assert.equal(hit(304, 283), false);
+  ring.hidden = false;
+  assert.equal(measure().length, 3);
+  assert.equal(hit(304, 283), true);
+  assert.equal(hit(329, 283), false);
+  assert.equal(hit(208, 283), true);
+  ring.hidden = true;
+  assert.equal(hit(304, 283), false);
+});
+
 test('desktop character loader accepts legacy PNG frames and WebP or PNG sprite sheets', t => {
   const { runtime } = bridge(t);
   const framesDir = join(runtime, 'frames');
@@ -355,7 +380,7 @@ test('only new work, done and error hooks interrupt a preview', t => {
   }
 });
 
-test('desktop adapter follows atomic hook writes and formats fresh quota summaries', t => {
+test('desktop adapter follows atomic hook writes and tracks fresh quota snapshots', t => {
   const hook = bridge(t);
   const stateFile = join(hook.runtime, 'state.json');
   const quotaFile = join(hook.runtime, 'quota-snapshot.json');
@@ -373,22 +398,79 @@ test('desktop adapter follows atomic hook writes and formats fresh quota summari
   now = done.updatedAt;
   assert.equal(desktop.snapshot(false).state, 'done');
   now += 7000;
-  writeFileSync(quotaFile, JSON.stringify({
-    quota: { available: true, plan: 'Ultra', pools: [{
-      name: 'Gemini', fraction: 0.125, resetTime: new Date(now + 91 * 60_000).toISOString()
-    }] },
-    updatedAt: now, quotaUpdatedAt: now
+  const resetTime = new Date(now + 91 * 60_000).toISOString();
+  const writeQuota = (fraction, extra = {}) => writeFileSync(quotaFile, JSON.stringify({
+    quota: { available: true, plan: 'Ultra', pools: [{ name: 'Gemini', fraction, resetTime }] },
+    updatedAt: now, quotaUpdatedAt: now, ...extra
   }));
-  assert.equal(desktop.snapshot(false).state, 'low_quota');
-  assert.deepEqual(desktop.snapshot(false).quota.pools, [
-    { name: 'Gemini', percentage: '12.5%', countdown: 'Resets in 1h 31m' }
-  ]);
+  writeQuota(0.32);
+  assert.equal(desktop.snapshot(false).quotaAlert, undefined);
+  writeQuota(0.125);
+  const low = desktop.snapshot(false);
+  assert.equal(low.state, 'low_quota');
+  assert.deepEqual(low.primaryPool, { name: 'Gemini', fraction: 0.125, resetTime });
+  assert.equal(low.quotaAlert, 'Gemini 12.5% left · 1h 31m');
+  assert.equal(desktop.snapshot(false).quotaAlert, undefined);
+  writeQuota(0.95, { resetUntil: now + 2000 });
+  assert.equal(desktop.snapshot(false).state, 'reset_hype');
   const line = desktop.pickQuote('idle', false);
   assert.notEqual(desktop.pickQuote('idle', false), line);
   desktop.refreshQuotas();
   assert.equal(JSON.parse(readFileSync(refreshFile, 'utf8')).requestedAt, now);
   now += 76_000;
   assert.equal(desktop.snapshot(false).quota.available, false);
+  assert.equal(desktop.snapshot(false).primaryPool, undefined);
+});
+
+test('desktop quota report prioritizes Gemini and Claude with compact countdowns', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z');
+  const gemini = { name: 'Gemini', fraction: 0.82, resetTime: '2026-12-06T14:00:00Z' };
+  const claude = { name: 'Claude', fraction: 0.65, resetTime: '2026-12-06T16:00:00Z' };
+  const openAI = { name: 'OpenAI', fraction: 0.12 };
+  const quota = pools => ({ available: true, pools });
+  assert.equal(formatQuotaReport(quota([claude, gemini]), now), 'Gemini 82% (2h) · Claude 65% (4h)');
+  assert.equal(formatQuotaReport(quota([gemini]), now), 'Gemini 82% · resets in 2h');
+  assert.equal(formatQuotaReport(quota([openAI, claude, gemini]), now),
+    'Gemini 82% (2h) · Claude 65% (4h) · OpenAI 12%');
+  assert.equal(formatQuotaReport(quota([{ ...gemini, fraction: 0, resetTime: new Date(now).toISOString() }]), now),
+    'Gemini 0% · reset due');
+  assert.equal(formatQuotaReport(emptyQuota, now), 'Quota syncing...');
+  assert.equal(primaryQuotaPool(quota([claude, gemini, openAI])), gemini);
+  assert.equal(primaryQuotaPool(quota([claude, openAI])), openAI);
+  assert.equal(primaryQuotaPool(emptyQuota), undefined);
+});
+
+test('desktop quota steps alert once per crossed bucket and rearm after a refill', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z');
+  let resetTime = '2026-12-06T14:00:00Z';
+  let baseline;
+  const sample = (fraction, name = 'Gemini') => {
+    const step = trackQuotaStep(baseline, fraction === undefined ? undefined : { fraction, name, resetTime }, now);
+    baseline = step.baseline;
+    return step.alert;
+  };
+  assert.equal(sample(0.82), undefined);
+  assert.equal(sample(0.8), undefined);
+  assert.equal(sample(0.79), 'Gemini 79% left · 2h');
+  assert.equal(sample(0.7), undefined);
+  assert.equal(sample(0.81), undefined);
+  assert.equal(sample(0.79), undefined, 'an uptick within the same cycle cannot repeat a step');
+  assert.equal(sample(undefined), undefined);
+  assert.equal(sample(0.49), 'Gemini 49% left · 2h');
+  assert.equal(sample(0.48), undefined);
+  resetTime = '2026-12-06T16:00:00Z';
+  assert.equal(sample(0.92), undefined);
+  assert.equal(sample(0.7), 'Gemini 70% left · 4h');
+  assert.equal(sample(0.2, 'Claude'), undefined, 'switching pools starts a baseline');
+  assert.equal(sample(0.19, 'Claude'), 'Claude 19% left · 4h');
+
+  resetTime = null;
+  assert.equal(sample(0.82), undefined);
+  assert.equal(sample(0.79), 'Gemini 79% left');
+  assert.equal(sample(0.81), undefined);
+  assert.equal(sample(0.79), undefined);
+  assert.equal(sample(0.95), undefined);
+  assert.equal(sample(0.79), 'Gemini 79% left');
 });
 
 test('installer copies native plugin files and excludes the desktop app', t => {

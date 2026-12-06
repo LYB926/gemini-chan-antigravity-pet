@@ -8,6 +8,7 @@ import { loadCharacter } from './character-loader.mjs';
 import { hitsInteractiveRegion, scaleHitRect } from './hit-test.mjs';
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter, preferencesPath } from './adapters/antigravity.mjs';
+import { formatQuotaReport } from './quota.mjs';
 
 const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
@@ -48,7 +49,7 @@ async function start() {
   };
   const playback = createActionPlayback(settings);
   for (const [key, fallback] of Object.entries({
-    alwaysOnTop: true, ambientChatter: true, showBubble: true, sfxEnabled: false
+    alwaysOnTop: true, ambientChatter: true, showBubble: true, showQuotaRing: true, sfxEnabled: false
   })) settings[key] = typeof saved?.[key] === 'boolean' ? saved[key] : fallback;
   let position = Number.isInteger(saved?.position?.x) && Number.isInteger(saved.position.y)
     ? saved.position : null;
@@ -157,24 +158,31 @@ async function start() {
     const id = playback.resolve(snapshot, source.petAction);
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
     const next = { action, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
-      sfxEnabled: settings.sfxEnabled, patCount };
+      sfxEnabled: settings.sfxEnabled, patCount,
+      quotaFraction: settings.showQuotaRing ? snapshot.primaryPool?.fraction : undefined };
     const actionChanged = current?.action !== action;
     if (actionChanged || current.showBubble !== next.showBubble ||
-        current.ambientChatter !== next.ambientChatter || current.sfxEnabled !== next.sfxEnabled || current.patCount !== next.patCount) {
+        current.ambientChatter !== next.ambientChatter || current.sfxEnabled !== next.sfxEnabled ||
+        current.patCount !== next.patCount || current.quotaFraction !== next.quotaFraction) {
       page.send('pet:update', next);
-      if (next.showBubble && (current?.action !== action || !current.showBubble || current.patCount !== patCount)) {
+      if (next.showBubble && !snapshot.quotaAlert &&
+          (actionChanged || !current.showBubble || current.patCount !== patCount)) {
         showQuote(action);
       }
       current = next;
     }
+    if (next.showBubble && snapshot.quotaAlert) {
+      currentQuote = snapshot.quotaAlert;
+      page.send('pet:quote', currentQuote);
+    }
     if (tray && x11) {
-      const { quota } = snapshot;
-      const key = JSON.stringify([settings, playback.selected, quota, window.isVisible()]);
+      const key = JSON.stringify([settings, playback.selected, window.isVisible()]);
       if (key !== trayMenuKey) {
-        tray.setContextMenu(buildMenu(quota));
+        tray.setContextMenu(buildMenu());
         trayMenuKey = key;
       }
     }
+    return snapshot;
   }
 
   function showQuote(action = current.action) {
@@ -221,7 +229,7 @@ async function start() {
     update();
   }
 
-  function buildMenu(quota = source.snapshot(settings.ambientChatter).quota) {
+  function buildMenu() {
     const selected = playback.selected;
     const checkbox = (label, key) => ({
       label, type: 'checkbox', checked: settings[key], click: item => toggle(key, item.checked)
@@ -238,19 +246,7 @@ async function start() {
         }))
       })),
       { type: 'separator' },
-      { label: 'Model Quotas', submenu: [
-        ...quota.available
-          ? quota.pools.map(pool => ({
-            label: `${pool.name} · ${pool.percentage} · ${pool.countdown}`, enabled: false
-          }))
-          : [{ label: 'Quota unavailable', enabled: false }],
-        { type: 'separator' },
-        { label: 'Refresh Quotas', click() {
-          try { source.refreshQuotas(); }
-          catch (error) { console.error('Could not request quota refresh:', error.message); }
-        } }
-      ] },
-      { type: 'separator' },
+      checkbox('Show Quota Ring', 'showQuotaRing'),
       checkbox('Always on Top', 'alwaysOnTop'),
       checkbox('Ambient Chatter', 'ambientChatter'),
       checkbox('Show Comic Bubble', 'showBubble'),
@@ -306,9 +302,17 @@ async function start() {
   listen('pet:ambient-quote', () => {
     if (settings.showBubble && settings.ambientChatter) showQuote();
   });
+  listen('pet:report-quota', () => {
+    if (!settings.showQuotaRing) return;
+    const snapshot = update();
+    if (!snapshot) return;
+    page.send('pet:quote', formatQuotaReport(snapshot.quota, Date.now()), true);
+    try { source.refreshQuotas(); }
+    catch (error) { log('Could not request quota refresh', error); }
+  });
   listen('pet:menu', () => buildMenu().popup({ window }));
   listen('pet:hit-regions', regions => {
-    if (!Array.isArray(regions) || regions.length > 2 || !regions.every(rect =>
+    if (!Array.isArray(regions) || regions.length > 3 || !regions.every(rect =>
       rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isSafeInteger) &&
       rect.width > 0 && rect.height > 0)) return;
     rects = regions;
