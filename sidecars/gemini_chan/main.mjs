@@ -41,11 +41,11 @@ const actions = readConfig('./actions.json');
 const builtInQuotes = readConfig('./quotes.json');
 const localizedQuotes = { zh: readConfig('./quotes-zh.json'), ja: readConfig('./quotes-ja.json') };
 const actionIds = actions.map(action => action.id);
-const idleState = createIdleCycle(actions);
+const videoDirectory = fileURLToPath(new URL('../../assets/videos/', import.meta.url));
+const idleState = createIdleCycle(actions.map(action => withVideo(videoDirectory, action)));
 let schedulePose = createPoseScheduler();
 const hookOneShots = createHookOneShots();
 const oneShotIds = new Set(actions.filter(action => action.oneShot).map(action => action.id));
-const videoDirectory = fileURLToPath(new URL('../../assets/videos/', import.meta.url));
 const desktopPet = createDesktopController(fileURLToPath(new URL('../../desktop/', import.meta.url)), { hostPid: process.ppid });
 let desktopTransition = 0;
 let desktopHint = '';
@@ -296,9 +296,12 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   } else if (state === 'reset_hype' && settings.autoMode) {
     const reset = resetUntil;
     candidate = { id: state, key: 'reset:' + reset, complete: () => { finishedReset = reset; } };
-  } else if (oneShotIds.has(autoPose)) {
-    const key = idleState.clipKey();
-    candidate = { id: autoPose, key: 'ambient:' + key, complete: at => idleState.finish(autoPose, at, key) };
+  } else if (settings.autoMode && !taskState && state === autoPose) {
+    const key = idleState.clipKey(autoPose);
+    if (key !== undefined) {
+      candidate = { id: autoPose, key: 'ambient:' + key, ambientVideo: idleState.isVideo(autoPose),
+        complete: at => idleState.finish(autoPose, at, key) };
+    }
   }
   const clip = clips.resolve(candidate, now, {
     interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
@@ -315,6 +318,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     language, display: presentation, completion, showContext: presentation.showSidecarContextCard,
     context: context ?? contextFor(data, hook, now),
     oneShotToken: clip?.token,
+    ambientVideo: clip?.ambientVideo === true,
     desktopPet: desktopStatus(),
     desktopSide: presentation.side,
     quotaSelection: presentation.quotaSelection,

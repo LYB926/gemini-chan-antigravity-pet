@@ -1,5 +1,6 @@
 export const sidebarWidth = 250;
-export const baseSize = { width: 560, height: 320 };
+export const baseSize = { width: 640, height: 320 };
+const stageWidth = 380;
 
 export function desktopWindowSize(preferredScale, workArea) {
   const scale = Math.min(preferredScale, workArea.width / baseSize.width, workArea.height / baseSize.height);
@@ -18,11 +19,11 @@ export function characterHitRegion({ x, y, width, height }) {
     cornerRadius: 48 };
 }
 
-// Matches the centered 304px stage, 250px bubble column and the 52px meters.
+// Matches the centered stage, bubble column and meters.
 function desktopFootprint(side, { showPet, showQuotaRing, showContextRing }) {
-  const stageLeft = (baseSize.width - 304 + sidebarWidth) / 2;
-  const petLeft = stageLeft + 24;
-  const petRight = petLeft + 256;
+  const stageLeft = (baseSize.width - stageWidth + sidebarWidth) / 2;
+  const petLeft = stageLeft;
+  const petRight = petLeft + stageWidth;
   const ringCount = Number(showQuotaRing) + Number(showContextRing);
   const ringRight = stageLeft - 4 + (showPet ? 0 : 52);
   const ringLeft = ringRight - ringCount * 52 - (ringCount === 2 ? 8 : 0);
@@ -44,8 +45,8 @@ export function desktopAnchorPoint(position, side, scale, config) {
 export function petNearHorizontalEdge(position, side, scale, config, workArea) {
   if (!config.showPet) return false;
   const { x } = desktopAnchorPoint(position, side, scale, config);
-  const halfWidth = 128 * scale;
-  return x - halfWidth - workArea.x <= 48 || workArea.x + workArea.width - (x + halfWidth) <= 48;
+  const halfWidth = stageWidth * scale / 2;
+  return x - halfWidth - workArea.x <= 48;
 }
 
 export function placeDesktopWindow(target, workArea, config, fromSide = config.side, fromScale) {
@@ -56,7 +57,7 @@ export function placeDesktopWindow(target, workArea, config, fromSide = config.s
   const original = desktopFootprint(fromSide, config);
   const anchor = target ? target.x + original.anchor * (fromScale ?? scale)
     : rightEdge - width - 18 + original.anchor * scale;
-  const petHalfWidth = (config.showPet ? 128 : (original.right - original.left) / 2) * scale;
+  const petHalfWidth = (config.showPet ? stageWidth : original.right - original.left) * scale / 2;
   const nearLeft = anchor - petHalfWidth - workArea.x < distanceToEdge;
   const nearRight = rightEdge - anchor - petHalfWidth < distanceToEdge;
   const side = nearLeft && nearRight ? (anchor < workArea.x + workArea.width / 2 ? 'right' : 'left')

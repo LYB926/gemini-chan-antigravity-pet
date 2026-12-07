@@ -36,6 +36,7 @@ export function createClipPlayback() {
 }
 export const quietPeriod = random => 6_000 + random() * 5_000;
 const napAfterMs = 5 * 60_000;
+const playsOnce = action => Boolean(action?.video || action?.oneShot);
 
 export function createIdleCycle(actions, random = Math.random) {
   const vibes = actions.filter(action => action.idleAmbient);
@@ -62,15 +63,16 @@ export function createIdleCycle(actions, random = Math.random) {
       vibe = pool[Math.floor(random() * pool.length)];
       previousVibe = vibe.id;
       sequence++;
-      vibeUntil = now + (vibe.oneShot ? oneShotMs : 8_000 + random() * 4_000);
+      vibeUntil = now + (vibe.video ? clipTimeoutMs : vibe.oneShot ? oneShotMs : 8_000 + random() * 4_000);
       nextVibe = vibeUntil + quietPeriod(random);
     }
     return now < vibeUntil ? vibe.id : 'idle';
   }
 
-  idleState.clipKey = () => vibe?.oneShot ? sequence : undefined;
+  idleState.clipKey = id => vibe?.id === id && playsOnce(vibe) ? sequence : undefined;
+  idleState.isVideo = id => Boolean(vibe?.video && vibe.id === id);
   idleState.finish = (id, now, key = sequence) => {
-    if (key === sequence && vibe?.id === id && vibe.oneShot) {
+    if (key !== undefined && key === idleState.clipKey(id)) {
       vibeUntil = now;
       nextVibe = now + quietPeriod(random);
     }

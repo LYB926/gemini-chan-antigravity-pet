@@ -376,7 +376,7 @@ function render(snapshot) {
   if (action && changed) {
     shown = action.id;
     shownOneShot = snapshot.oneShotToken;
-    animate(action, shownOneShot);
+    animate(snapshot.ambientVideo ? { ...action, playbackRate: 1 } : action, shownOneShot);
   }
   if (snapshot.notice && (newLanguage || snapshot.notice.id !== noticeSeen)) {
     noticeSeen = snapshot.notice.id;

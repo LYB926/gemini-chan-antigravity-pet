@@ -23,7 +23,7 @@ import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecar
 import { countRunning, emptyQuota, parseQuota, quotaPool, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
-import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction } from '../desktop/action-playback.mjs';
+import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
 import { hitsInteractiveRegion, measureVisibleHitRegions, windowHitShape } from '../desktop/hit-test.mjs';
@@ -81,11 +81,11 @@ test('all five desktop sizes appear in the drawer and size the window and its zo
     assert.ok(main.includes("'" + label + "'"));
     for (const language of ['zh', 'ja']) assert.notEqual(translate(language, label), label);
     assert.deepEqual(desktopWindowSize(Number(scale), { width: 1024, height: 768 }), {
-      scale: Number(scale), width: 336 + index * 112, height: 192 + index * 64
+      scale: Number(scale), width: 384 + index * 128, height: 192 + index * 64
     });
   }
   assert.deepEqual(desktopWindowSize(1.4, { width: 756, height: 400 }), {
-    scale: 1.25, width: 700, height: 400
+    scale: 756 / 640, width: 756, height: 378
   });
 });
 
@@ -803,19 +803,24 @@ test('Auto idle rotates briefly, naps at five minutes and wakes with activity', 
   assert.equal(idle(activity + 300_001, activity + 300_001, true, false), 'idle');
 });
 
-test('sidecar idle one-shots end immediately on completion or after 5.5 seconds', () => {
-  for (const id of ['spin', 'wave']) {
-    const cycle = () => createIdleCycle(actions.filter(action => action.id === id), () => 0);
+test('sidecar ambient video ends on its receipt or the fallback deadline', () => {
+  for (const id of ['spin', 'wave', 'music', 'notes']) {
+    const cycle = () => createIdleCycle(actions.filter(action => action.id === id)
+      .map(action => ({ ...action, video: id + '.webm' })), () => 0);
     const idle = cycle();
     assert.equal(idle(6_000, 0, true, false), id);
-    assert.equal(idle(6_000 + oneShotMs - 1, 0, true, false), id);
-    assert.equal(idle(6_000 + oneShotMs, 0, true, false), 'idle');
+    assert.equal(idle(6_000 + clipTimeoutMs - 1, 0, true, false), id);
+    assert.equal(idle(6_000 + clipTimeoutMs, 0, true, false), 'idle');
     const ended = cycle();
     assert.equal(ended(6_000, 0, true, false), id);
-    ended.finish(id, 7_000);
-    assert.equal(ended(7_000, 0, true, false), 'idle');
-    assert.equal(ended(12_999, 0, true, false), 'idle');
-    assert.equal(ended(13_000, 0, true, false), id);
+    const token = ended.clipKey(id);
+    assert.ok(token);
+    ended.finish(id, 10_999, token - 1);
+    assert.equal(ended(10_999, 0, true, false), id);
+    ended.finish(id, 11_000, token);
+    assert.equal(ended(11_000, 0, true, false), 'idle');
+    assert.equal(ended(16_999, 0, true, false), 'idle');
+    assert.equal(ended(17_000, 0, true, false), id);
   }
 });
 
@@ -1053,7 +1058,7 @@ test('idle mini-actions wait for uninterrupted idle, prefer video and expire or 
   const settings = { lockAction: false, pinned: null };
   const playback = createActionPlayback(settings, () => now, { random: () => 0, actions: [
     { id: 'coffee', idleAmbient: true },
-    { id: 'wave', idleAmbient: true, oneShot: true, video: 'wave.webm' }
+    { id: 'music', idleAmbient: true, video: 'music.webm' }
   ] });
   const resolve = (state = 'idle', canIdle = true, activityHookAt) =>
     playback.resolve({ state, activityHookAt }, { canIdle });
@@ -1062,38 +1067,43 @@ test('idle mini-actions wait for uninterrupted idle, prefer video and expire or 
   now = 5_999;
   assert.equal(resolve(), 'idle');
   now++;
-  assert.equal(resolve(), 'wave');
+  assert.equal(resolve(), 'music');
   const first = playback.oneShotToken;
+  assert.equal(playback.ambientVideoToken, first);
   assert.equal(playback.selected, null);
-  now += 5_499;
-  assert.equal(resolve(), 'wave');
+  now += clipTimeoutMs - 1;
+  assert.equal(resolve(), 'music');
   now++;
   assert.equal(resolve(), 'idle');
 
   now += 6_000;
-  assert.equal(resolve(), 'wave');
+  assert.equal(resolve(), 'music');
   assert.equal(playback.finishOneShot(first), false);
   assert.equal(playback.finishOneShot(playback.oneShotToken), true);
   assert.equal(resolve(), 'idle');
 
   now += 6_000;
-  assert.equal(resolve(), 'wave');
+  assert.equal(resolve(), 'music');
   now++;
   assert.equal(resolve('idle', true, now), 'idle');
   now += 6_000;
-  assert.equal(resolve(), 'wave');
+  assert.equal(resolve(), 'music');
   playback.interrupt();
   assert.equal(resolve('idle', false), 'idle');
   now += 22_000;
   assert.equal(resolve('coding'), 'coding');
   assert.equal(resolve(), 'idle');
   now += 6_000;
-  assert.equal(resolve(), 'wave');
+  assert.equal(resolve(), 'music');
   playback.headpat();
   assert.equal(resolve(), 'idle');
   playback.setLocked(true);
   now += 30_000;
   assert.equal(resolve(), 'idle');
+  playback.select('music');
+  now += clipTimeoutMs * 2;
+  assert.equal(resolve(), 'music');
+  assert.equal(playback.oneShotToken, undefined);
 });
 
 test('idle mini-actions use PNG poses when no videos exist and menu one-shots can replay', () => {
@@ -2440,7 +2450,7 @@ test('work phases rotate within their pools at both ends of the beat and exclude
   for (const [phase, choices] of Object.entries(phases)) {
     for (const [index, expected] of choices.entries()) {
       const random = index === 0 ? 0 : index === choices.length - 1 ? 1 - Number.EPSILON : index / choices.length;
-      const beat = 4500 + random * 2000;
+      const beat = random < 0.65 ? 5000 : 10000;
       const schedule = createPoseScheduler(() => random);
       assert.equal(schedule(phase, 0), phase);
       assert.equal(schedule(phase, beat - 1), phase);
@@ -2493,7 +2503,7 @@ test('desktop shares the 90s work lease and keeps logical work separate from sil
   now = start.updatedAt;
   assert.equal(playback.resolve(get()), 'thinking');
   assert.equal(announce(get(), now).id, 'thinking');
-  now += 5500;
+  now += 5000;
   const rotated = get();
   assert.equal(playback.resolve(rotated), 'notes');
   assert.equal(rotated.work, 'thinking');
@@ -2521,7 +2531,7 @@ test('character drag temporarily shows dangling and release restores the current
   assert.equal(dragAction(null, 'coding'), 'coding');
 });
 
-test('idle rotation favors edge peek only near the two horizontal edges', () => {
+test('idle rotation offers right-facing edge peek only near the screen’s left edge', () => {
   const area = { x: -1280, y: 0, width: 1280, height: 800 };
   const config = { showPet: true, side: 'left', scale: 1 };
   const near = x => {
@@ -2530,7 +2540,7 @@ test('idle rotation favors edge peek only near the two horizontal edges', () => 
   };
   assert.equal(near(-2000), true);
   assert.equal(near(-960), false);
-  assert.equal(near(-100), true);
+  assert.equal(near(-100), false);
   for (const [nearEdge, expected] of [[false, 'reading'], [true, 'edge_peek']]) {
     let now = 0;
     const playback = createActionPlayback({}, () => now, { actions, random: () => 0 });
@@ -2538,6 +2548,11 @@ test('idle rotation favors edge peek only near the two horizontal edges', () => 
     now = 6_000;
     assert.equal(playback.resolve({ state: 'idle' }, { nearEdge }), expected);
   }
+  let now = 0;
+  const playback = createActionPlayback({}, () => now, { actions, random: () => 0.999 });
+  assert.equal(playback.resolve({ state: 'idle' }, { nearEdge: false }), 'idle');
+  now = 11_000;
+  assert.notEqual(playback.resolve({ state: 'idle' }, { nearEdge: false }), 'edge_peek');
 });
 
 test('feeding is a localized one-shot and errors take priority', () => {
@@ -2597,7 +2612,7 @@ test('sidebar rotates silently, gates rapid hooks and acknowledges welcome and m
     tool('coding', 'edit');
     const coding = state();
     assert.equal(coding.state, 'coding');
-    globalThis.advanceClock = 6500;
+    globalThis.advanceClock = 10_000;
     const rotated = state();
     assert.ok(['holo_desk', 'holo_panels'].includes(rotated.state));
     assert.equal(rotated.work, 'coding');
@@ -2719,7 +2734,8 @@ test('desktop acknowledges only the current hook one-shot token', t => {
   assert.equal(resolve(), 'idle');
 });
 
-test('A/B video slots keep the old frame until the latest source decodes and apply action rates', () => {
+test('A/B video slots keep the old frame through the fade and apply action rates', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const character = loadCharacter({ ...characterPack, customQuotesPath: undefined });
   const byId = id => character.actions.find(action => action.id === id);
   for (const id of ['spin', 'reset_hype', 'running', 'done']) {
@@ -2760,6 +2776,12 @@ test('A/B video slots keep the old frame until the latest source decodes and app
   assert.equal(b.playbackRate, 1.25);
   assert.equal(b.loop, false);
   assert.ok(b.classList.has('current') && !a.classList.has('current'));
+  t.mock.timers.tick(139);
+  assert.equal(a.src, 'idle.webm');
+  assert.equal(a.paused, false);
+  t.mock.timers.tick(1);
+  assert.equal(a.src, '');
+  assert.equal(a.paused, true);
   assert.equal(fallback, undefined);
   b.currentTime = 2;
   video.load(action('spin'), 42);
@@ -2778,6 +2800,20 @@ test('A/B video slots keep the old frame until the latest source decodes and app
   a.onerror();
   assert.equal(fallback, 'done');
   assert.equal(video.hasVideo, false);
+
+  video.load(action('sleeping'));
+  a.decode();
+  video.load(action('dangling'));
+  b.decode();
+  t.mock.timers.tick(70);
+  video.load(action('music'));
+  a.decode();
+  t.mock.timers.tick(70);
+  assert.equal(a.src, 'music.webm');
+  assert.equal(a.loop, true);
+  assert.equal(b.src, 'dangling.webm');
+  t.mock.timers.tick(70);
+  assert.equal(b.src, '');
 });
 
 test('feather wand separates grip and tail inertia and classifies distance, flicks and cooldown', () => {
@@ -2974,11 +3010,11 @@ test('desktop stays flush against both edges and limits clicks to the rounded ch
   const config = { side: 'left', scale: 1, showPet: true, showQuotaRing: true, showContextRing: true };
   const left = placeDesktopWindow({ x: -3000, y: 500 }, area, config);
   assert.equal(left.side, 'right');
-  assert.equal(left.x + 27, area.x);
+  assert.equal(left.x + 5, area.x);
   assert.ok(left.x < area.x);
   const right = placeDesktopWindow({ x: 2000, y: 500 }, area, config);
   assert.equal(right.side, 'left');
-  assert.equal(right.x + 533, area.x + area.width);
+  assert.equal(right.x + 635, area.x + area.width);
   assert.ok(right.x + right.width > area.x + area.width);
   assert.deepEqual(placeDesktopWindow(right, area, config, right.side, right.scale), right);
   const middle = placeDesktopWindow({ x: -960, y: 140 }, area, config, 'right');
@@ -2990,6 +3026,49 @@ test('desktop stays flush against both edges and limits clicks to the rounded ch
   assert.equal(point(400, 40), false);
   assert.equal(point(311, 52), false);
   assert.equal(point(400, 100), true);
+});
+
+test('desktop drag wakes a sleeping pet only after character movement', t => {
+  const { runtime } = bridge(t);
+  let now = 0;
+  const desktop = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(runtime, 'state.json'), quotaFile: join(runtime, 'quota-snapshot.json'), clock: () => now
+  });
+  const release = drag => {
+    if (dragInteracts(drag)) desktop.interact();
+    return desktop.snapshot(false, 'gemini:5h', false).state;
+  };
+  now = 301_000;
+  assert.equal(release({ before: 'sleeping', moving: false, character: true }), 'sleeping');
+  assert.equal(release({ before: 'sleeping', moving: true, character: false }), 'sleeping');
+  assert.equal(release({ before: 'sleeping', moving: true, character: true }), 'idle');
+});
+
+test('sidecar returns to idle at video end and keeps music and notes pinned in a loop', t => {
+  runSidecarTest(t, `
+    const state = routes.get('GET /api/state');
+    const finish = routes.get('POST /api/action/finished');
+    const act = routes.get('POST /api/action');
+    assert.equal(state().state, 'idle');
+    globalThis.advanceClock = 11_000;
+    const ambient = state();
+    assert.notEqual(ambient.state, 'idle');
+    assert.ok(ambient.oneShotToken);
+    assert.equal(ambient.ambientVideo, true);
+    globalThis.advanceClock += 4999;
+    assert.equal(state().oneShotToken, ambient.oneShotToken);
+    globalThis.advanceClock++;
+    assert.equal(finish({ token: ambient.oneShotToken }).state, 'idle');
+    for (const action of ['music', 'notes']) {
+      const pinned = act({ action });
+      assert.equal(pinned.state, action);
+      assert.equal(pinned.oneShotToken, undefined);
+      assert.equal(pinned.ambientVideo, false);
+      globalThis.advanceClock += 20_000;
+      assert.equal(state().state, action);
+      assert.equal(state().oneShotToken, undefined);
+    }
+  `, { controlledClock: true });
 });
 
 test('compaction announces only increases within one conversation and uses localized CTX', () => {

@@ -1,6 +1,7 @@
-import { oneShotMs, quietPeriod } from '../sidecars/gemini_chan/idle.mjs';
+import { clipTimeoutMs, oneShotMs, quietPeriod } from '../sidecars/gemini_chan/idle.mjs';
 
 const previewMs = 12_000;
+const videoFadeMs = 140;
 
 export function createTokenReward() {
   let baseline;
@@ -19,6 +20,10 @@ export function createTokenReward() {
 
 export function dragAction(drag, currentAction) {
   return drag?.character && drag.moving ? 'dangling' : currentAction;
+}
+
+export function dragInteracts(drag) {
+  return Boolean(drag?.moving && (drag.before !== 'sleeping' || drag.character));
 }
 
 export function createActionPlayback(settings, clock = Date.now, { actions = [], random = Math.random } = {}) {
@@ -41,6 +46,7 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
   return {
     get selected() { return preview?.id ?? settings.pinned ?? null; },
     get oneShotToken() { return preview?.token ?? ambient?.token ?? hookToken; },
+    get ambientVideoToken() { return ambient?.video ? ambient.token : undefined; },
     select(id, { oneShot = false } = {}) {
       clearAmbient();
       const startedAt = clock();
@@ -87,14 +93,15 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
       }
       if (ambient && (now >= ambient.until || activityHookAt > ambient.startedAt)) clearAmbient();
       nextAmbientAt ??= now + quietPeriod(random);
-      if (!ambient && now >= nextAmbientAt) {
-        const alternatives = choices.filter(action => action.id !== lastAmbient);
-        const pool = alternatives.length ? alternatives : choices;
-        const { id, oneShot } = nearEdge && edgePeek && random() < 0.55
+      const available = nearEdge ? choices : choices.filter(action => action !== edgePeek);
+      if (!ambient && available.length && now >= nextAmbientAt) {
+        const alternatives = available.filter(action => action.id !== lastAmbient);
+        const pool = alternatives.length ? alternatives : available;
+        const { id, oneShot, video } = nearEdge && edgePeek && random() < 0.55
           ? edgePeek : pool[Math.floor(random() * pool.length)];
         lastAmbient = id;
-        ambient = { id, until: now + (oneShot === true ? oneShotMs : 8000), startedAt: now,
-          token: oneShot === true ? ++token : undefined };
+        ambient = { id, video, until: now + (video ? clipTimeoutMs : oneShot ? oneShotMs : 8000), startedAt: now,
+          token: video || oneShot ? ++token : undefined };
       }
       return ambient?.id ?? state;
     }
@@ -109,6 +116,8 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
   const firstFrameReady = 2; // HTMLMediaElement.HAVE_CURRENT_DATA
   let front;
   let pending;
+  let retiring;
+  let retirementTimer;
   let visible = false;
   let animate = false;
   let requested;
@@ -124,6 +133,12 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
     element.load();
   }
 
+  function releaseRetiring() {
+    clearTimeout(retirementTimer);
+    release(retiring);
+    retiring = undefined;
+  }
+
   function fallback(slot) {
     if (pending === slot) {
       showFallback(slot.action, slot.token);
@@ -133,6 +148,7 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
       if (pending) showFallback(pending.action);
       else showFallback(slot.action, slot.token);
     } else return;
+    releaseRetiring();
     release(front);
     front = undefined;
   }
@@ -154,10 +170,14 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
     front = slot;
     pending = undefined;
     clearTimeout(slot.timeout);
-    // Only the fully decoded back slot becomes visible, in the same paint as the old slot is retired.
+    // Keep the previous frame available while the fully decoded back slot fades in.
     element.classList.add('current');
     hideFallback();
-    release(previous);
+    if (previous) {
+      previous.element.classList.remove('current');
+      retiring = previous;
+      retirementTimer = setTimeout(releaseRetiring, videoFadeMs);
+    }
     if (animate) play(slot);
   }
 
@@ -188,6 +208,7 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
       requested = { id: action.id, video: action.video, token };
       if (token !== undefined && action.oneShot !== true) action = { ...action, oneShot: true };
       release(pending);
+      releaseRetiring();
       pending = undefined;
       if (!action.video) {
         showFallback(action, token);

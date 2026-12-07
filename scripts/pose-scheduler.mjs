@@ -15,7 +15,7 @@ const workPools = {
 };
 
 export const isWorkPhase = id => Object.hasOwn(workPools, id);
-const rotationPeriod = random => 4500 + random() * 2000;
+const rotationPeriod = random => (random() < 0.65 ? 5000 : 10000);
 
 export function leasedWork(hook, now) {
   const storedPhase = hook?.resumeState ?? hook?.state;

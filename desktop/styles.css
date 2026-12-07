@@ -3,7 +3,7 @@
   font-family: system-ui, sans-serif;
   --pink: #D69BB8;
   --focus: #8AB4F8;
-  --stage-width: 304px;
+  --stage-width: 380px;
   --stage-height: 296px;
   --sprite-size: 256px;
 }
@@ -310,12 +310,15 @@ body:not(:has(#ring-report:not([hidden]))) #context-ring:is(:hover, :focus-visib
 }
 
 #frames video {
-  height: 100%;
-  width: auto;
+  inset: auto auto 0 50%;
+  translate: -50% 0;
+  /* The WebMs have transparent margins. At 432px, even the widest visible panel fits the stage. */
+  width: 432px;
   max-width: none;
   object-fit: contain;
   transform: none;
   opacity: 0;
+  transition: opacity 140ms ease-out;
 }
 
 #frames video.current { opacity: 1; }

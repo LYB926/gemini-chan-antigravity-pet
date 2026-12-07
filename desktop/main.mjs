@@ -9,7 +9,7 @@ import {
 import { clearDesktopRecord, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { createCompactionTracker } from '../scripts/context-engine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
-import { createActionPlayback, createTokenReward, dragAction } from './action-playback.mjs';
+import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
 import { hitsInteractiveRegion } from './hit-test.mjs';
 import { baseSize, desktopAnchorPoint, petNearHorizontalEdge, placeDesktopWindow, sidebarWidth } from './layout.mjs';
@@ -304,7 +304,7 @@ async function start() {
         candidate = { id: toyAction, key: token, complete: at => toy.finish(token, at) };
       } else if (playback.oneShotToken !== undefined) {
         const token = playback.oneShotToken;
-        candidate = { id: normal, key: token, complete: () => {
+        candidate = { id: normal, key: token, ambientVideo: token === playback.ambientVideoToken, complete: () => {
           if (!playback.finishOneShot(token)) source.finishOneShot(token);
         } };
       } else if (normal === 'reset_hype' && snapshot.resetUntil > now && !playback.selected) {
@@ -324,7 +324,9 @@ async function start() {
     });
     const toyState = toyEligible && !clip ? 'idle' : 'busy';
     const id = dragAction(drag, clip?.id ?? (candidate?.id === normal ? 'idle' : normal));
-    const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
+    const normalAction = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
+    const action = clip?.ambientVideo && normalAction.playbackRate !== undefined
+      ? (clip.playbackAction ??= { ...normalAction, playbackRate: 1 }) : normalAction;
     const rows = formatQuotaReport(snapshot.quota);
     const rowsKey = JSON.stringify(rows);
     if (rowsKey !== quotaRowsKey) {
@@ -512,12 +514,16 @@ async function start() {
   }
 
   function endDrag() {
-    const moved = drag?.moving;
+    const finished = drag;
+    drag = null;
+    const moved = finished?.moving;
     if (moved) {
-      if (drag.before !== 'sleeping') source.interact();
+      if (dragInteracts(finished)) {
+        if (finished.before === 'sleeping' && playback.selected === 'sleeping') selectAction(null);
+        else source.interact();
+      }
       save();
     }
-    drag = null;
     syncInput();
     if (moved) update({ interactive: true });
     return Boolean(moved);
