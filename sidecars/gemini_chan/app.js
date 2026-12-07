@@ -1,22 +1,39 @@
+import { actionLabel, normalizeLanguage, t } from './i18n.mjs';
+import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../../scripts/context-display.mjs';
 import { createQuotePicker } from './quotes.mjs';
+import { createSoundPlayer } from './sfx.mjs';
 
 const $ = id => document.getElementById(id);
 const actions = new Map();
 const actionButtons = new Map();
 const imageCache = new Map();
+const videoCache = new Map();
 const placeholder = $('sprite').querySelector('.placeholder').cloneNode(true);
 const motion = matchMedia('(prefers-reduced-motion: reduce)');
+const quotaRows = new Map();
 let data;
 let shown;
-let requestedAction;
-let pickQuote;
+let language;
+let pickers;
+const label = (key, values) => t(language, key, values);
+const sound = createSoundPlayer(window.AudioContext, () => Boolean(data?.settings.sfxEnabled));
+const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
+const settingSwitches = [...displaySwitches, 'alwaysOnTop', 'showSidecarContextCard', 'showSidecarQuotaCard',
+  'showBubble', 'quietBubbles', 'sfxEnabled'];
+const settingChoices = ['side', 'scale', 'contextRingMode', 'quotaSelection', 'language'];
+let contextKey;
 let quoteTimer;
-let animation;
+let clearVisual;
+let cancelVideoLoad;
+let shownOneShot;
 let revision = 0;
 let pending = 0;
 let mutations = Promise.resolve();
-let audio;
-let hookSeen;
+
+let noticeSeen;
+let quoteFadeTimer;
+let visibleNotice;
+let copyReset;
 let lastQuota;
 
 async function request(path, body) {
@@ -28,8 +45,31 @@ async function request(path, body) {
   });
 }
 
+let hadConversation = false;
+
+function currentConversationId() {
+  const live = window.sidecar;
+  if (live?.conversationId === '' && (hadConversation || live.isNewConversation === true || live.explicitEmpty === true)) {
+    return null;
+  }
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const urlId = new URLSearchParams(location.search).get('conversationId');
+  const isUuid = id => typeof id === 'string' && id.length === 36 && uuid.test(id);
+  const id = isUuid(live?.conversationId) ? live.conversationId : urlId;
+  if (isUuid(id)) {
+    if (live?.conversationId !== '') hadConversation = true;
+    return id;
+  }
+}
+
+function conversationDetails(id) {
+  if (id === null) return { conversationId: null, explicitEmpty: true };
+  return id === undefined ? {} : { conversationId: id };
+}
+
 async function json(path, body) {
-  const response = await request(path, body);
+  const response = await request(path, body === undefined ? undefined
+    : { ...conversationDetails(currentConversationId()), ...body });
   if (!response.ok) throw new Error('Request failed');
   return response.json();
 }
@@ -58,144 +98,490 @@ async function loadFrame(file) {
   }
 }
 
-async function animate(action) {
-  if (requestedAction === action.id) return;
-  requestedAction = action.id;
-  const ownRevision = ++revision;
+function videoBlob(path) {
+  if (!videoCache.has(path)) {
+    videoCache.set(path, request(path).then(response => {
+      if (!response.ok) throw new Error('Video unavailable');
+      return response.blob();
+    }).catch(error => {
+      videoCache.delete(path);
+      throw error;
+    }));
+  }
+  return videoCache.get(path);
+}
+
+function swapVisual(layers, cleanup, video = false) {
+  clearVisual?.();
+  const sprite = $('sprite');
+  sprite.replaceChildren(...layers);
+  sprite.classList.toggle('video-sprite', video);
+  clearVisual = cleanup;
+}
+
+async function animateFrames(action, ownRevision, token) {
   const frames = await Promise.all(action.frames.map(async file => {
     const frame = await loadFrame(file);
     return frame || (file === 'idle_01.png' ? null : loadFrame('idle_01.png'));
   }));
   if (ownRevision !== revision) return;
 
-  clearInterval(animation);
-  const sprite = $('sprite');
   const layers = frames.map(frame => frame || placeholder.cloneNode(true));
-  sprite.replaceChildren(...layers);
+  if (!layers.length) layers.push(placeholder.cloneNode(true));
   let frameIndex = 0;
   function showFrame() {
     for (const [index, layer] of layers.entries()) layer.classList.toggle('current', index === frameIndex);
   }
-  showFrame();
-  animation = setInterval(() => {
-    frameIndex = motion.matches || document.hidden ? 0 : (frameIndex + 1) % layers.length;
-    showFrame();
-  }, action.frameMs || 450);
-}
-
-function scheduleQuote() {
-  clearTimeout(quoteTimer);
-  if (shown && data?.settings.showBubble && !document.hidden) {
-    quoteTimer = setTimeout(nextQuote, 18_000 + Math.random() * 8_000);
+  function resetFrame() {
+    if (motion.matches) {
+      if (token === undefined) frameIndex = 0;
+      showFrame();
+    }
   }
+  showFrame();
+  const animation = setInterval(() => {
+    if (motion.matches || document.hidden) return;
+    if (action.oneShot === true && frameIndex === layers.length - 1) {
+      clearInterval(animation);
+      if (token !== undefined && ownRevision === revision) void update('/api/action/finished', { token });
+      return;
+    }
+    frameIndex = (frameIndex + 1) % layers.length;
+    showFrame();
+  }, (action.frameMs || 450) / (action.playbackRate > 0 ? action.playbackRate : 1));
+  motion.addEventListener('change', resetFrame);
+  swapVisual(layers, () => {
+    clearInterval(animation);
+    motion.removeEventListener('change', resetFrame);
+  });
 }
 
-function nextQuote() {
-  const quote = pickQuote?.(shown, data?.settings.ambientChatter);
-  if (!quote) return;
+function animate(action, token) {
+  if (token !== undefined && action.oneShot !== true) action = { ...action, oneShot: true };
+  cancelVideoLoad?.();
+  const ownRevision = ++revision;
+  const fallback = () => void animateFrames(action, ownRevision, token);
+  if (!action.video) {
+    fallback();
+    return;
+  }
+
+  // The host serves plugin assets through its fetch bridge. A local blob URL
+  // lets Chromium decode and seek without special media requests to the host.
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.preload = 'auto';
+  video.muted = true;
+  video.playsInline = true;
+  video.loop = action.oneShot !== true;
+  video.playbackRate = Number.isFinite(action.playbackRate) && action.playbackRate > 0 ? action.playbackRate : 1;
+  video.defaultPlaybackRate = video.playbackRate;
+  let url;
+  let committed = false;
+  let cancelled = false;
+  let fallingBack = false;
+  const deadline = setTimeout(useFrames, 4500);
+
+  function dispose() {
+    cancelled = true;
+    clearTimeout(deadline);
+    motion.removeEventListener('change', syncPlayback);
+    document.removeEventListener('visibilitychange', syncPlayback);
+    video.removeEventListener('error', useFrames);
+    video.pause();
+    video.removeAttribute('src');
+    if (url) URL.revokeObjectURL(url);
+  }
+  cancelVideoLoad = dispose;
+
+  function useFrames() {
+    if (cancelled || fallingBack || ownRevision !== revision) return;
+    fallingBack = true;
+    if (!committed) dispose();
+    else video.removeEventListener('error', useFrames);
+    cancelVideoLoad = undefined;
+    fallback();
+  }
+
+  function syncPlayback() {
+    if (!url) return;
+    video.autoplay = !motion.matches && !document.hidden;
+    if (motion.matches || document.hidden) {
+      video.pause();
+      if (motion.matches && token === undefined && video.readyState > 0) video.currentTime = 0;
+    } else if (!video.ended) {
+      void video.play().catch(error => {
+        if (error.name !== 'AbortError' && !motion.matches && !document.hidden) useFrames();
+      });
+    }
+  }
+
+  function commit() {
+    if (cancelled || committed || ownRevision !== revision) return;
+    committed = true;
+    cancelVideoLoad = undefined;
+    clearTimeout(deadline);
+    syncPlayback();
+    swapVisual([video], dispose, true);
+  }
+
+  video.addEventListener('loadeddata', commit, { once: true });
+  video.addEventListener('playing', commit, { once: true });
+  video.addEventListener('error', useFrames);
+  video.addEventListener('ended', () => {
+    if (!cancelled && !fallingBack && token !== undefined && ownRevision === revision) void update('/api/action/finished', { token });
+  }, { once: true });
+  motion.addEventListener('change', syncPlayback);
+  document.addEventListener('visibilitychange', syncPlayback);
+
+  void videoBlob(action.video).then(blob => {
+    if (cancelled) return;
+    url = URL.createObjectURL(blob.type === 'video/webm' ? blob : new Blob([blob], { type: 'video/webm' }));
+    video.autoplay = !motion.matches && !document.hidden;
+    video.src = url;
+  }).catch(useFrames);
+}
+
+function hideQuote() {
+  clearTimeout(quoteTimer);
+  clearTimeout(quoteFadeTimer);
+  visibleNotice = undefined;
+  $('quote').hidden = true;
+}
+
+function showNoticeBubble(notice) {
+  const { action, text, expiresAt, ambient, language: noticeLanguage } = notice;
+  if (noticeLanguage && noticeLanguage !== language) return;
+  const quote = text || pickers?.[language]?.(action, ambient);
+  const remaining = expiresAt - Date.now();
+  if (!quote || remaining <= 0 || document.hidden) return;
+  visibleNotice = notice;
   const bubble = $('quote');
   $('quote-line').textContent = quote;
-  bubble.classList.remove('popping');
-  if (!bubble.hidden && !document.hidden && !motion.matches) {
-    // Commit the animation reset so rapid clicks and consecutive hooks replay it.
+  bubble.dataset.bubbleStyle = actions.get(action)?.bubbleStyle || 'speech';
+  bubble.hidden = false;
+  bubble.classList.remove('popping', 'fading', 'is-popping');
+  if (!motion.matches) {
     void bubble.offsetWidth;
     bubble.classList.add('popping');
   }
-  scheduleQuote();
+  clearTimeout(quoteTimer);
+  clearTimeout(quoteFadeTimer);
+  quoteFadeTimer = setTimeout(() => bubble.classList.add('fading'), Math.max(0, remaining - 220));
+  quoteTimer = setTimeout(hideQuote, remaining);
 }
 
-document.addEventListener('visibilitychange', scheduleQuote);
+function popQuote() {
+  const bubble = $('quote');
+  if (bubble.hidden || bubble.classList.contains('is-popping')) return;
+  clearTimeout(quoteTimer);
+  clearTimeout(quoteFadeTimer);
+  visibleNotice = undefined;
+  bubble.classList.remove('popping', 'fading');
+  bubble.classList.add('is-popping');
+  void sound.play('pop');
+  if (motion.matches) hideQuote();
+  else quoteTimer = setTimeout(hideQuote, 190);
+}
+
+$('quote').addEventListener('click', popQuote);
+$('quote').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  event.preventDefault();
+  popQuote();
+});
 
 function setText(id, value) {
   const element = $(id);
   if (element.textContent !== value) element.textContent = value;
 }
 
-function updateQuota(quota) {
-  const serialized = JSON.stringify(quota);
+function buildQuotaGroups(groups) {
+  for (const [index, group] of groups.entries()) {
+    const section = document.createElement('section');
+    section.className = 'quota-group';
+    const heading = document.createElement('h3');
+    heading.id = 'quota-group-' + index;
+    heading.textContent = group.name;
+    section.setAttribute('aria-labelledby', heading.id);
+    section.append(heading);
+    for (const { id, period } of group.rows) {
+      const row = $('quota-row').content.firstElementChild.cloneNode(true);
+      row.querySelector('.pool-period').textContent = label(period);
+      row.addEventListener('click', () => {
+        void update('/api/quota/selection', { id }, 'Could not change the desktop ring. Try again.');
+      });
+      quotaRows.set(id, row);
+      section.append(row);
+    }
+    $('pools').append(section);
+  }
+}
+
+function updateQuota(quota, selection) {
+  const serialized = JSON.stringify([quota, selection, language]);
   if (serialized === lastQuota) return;
   lastQuota = serialized;
   const plan = $('plan');
   plan.hidden = !quota.plan;
   plan.textContent = quota.plan || '';
   $('quota-message').hidden = quota.available;
-  setText('quota-message', 'Quota unavailable');
+  setText('quota-message', label('Quota unavailable'));
 
-  const rows = quota.pools.map(pool => {
-    const row = document.createElement('div');
-    row.className = 'pool';
-    row.innerHTML = '<div class="pool-top"><span></span><span class="pool-value"></span></div>' +
-      '<div class="track" aria-hidden="true"><span class="fill"></span></div><p class="reset"></p>';
-    row.querySelector('.pool-top span').textContent = pool.name;
-    row.querySelector('.pool-value').textContent = pool.percentage;
-    row.querySelector('.reset').textContent = pool.countdown;
-    const fill = row.querySelector('.fill');
-    fill.style.width = pool.fraction * 100 + '%';
-    if (pool.fraction < 0.2) fill.classList.add('low');
-    else if (pool.fraction <= 0.5) fill.classList.add('medium');
-    return row;
-  });
-  $('pools').replaceChildren(...rows);
+  if (!quotaRows.size) buildQuotaGroups(quota.groups);
+  for (const [index, { name, rows }] of quota.groups.entries()) {
+    setText('quota-group-' + index, label(name));
+    for (const pool of rows) {
+      const row = quotaRows.get(pool.id);
+      row.setAttribute('aria-pressed', pool.id === selection);
+      row.setAttribute('aria-label', [
+        label(name), label(pool.period), pool.fraction === null ? label('Quota unavailable')
+          : label('{percent} remaining', { percent: pool.percentage }),
+        pool.countdown
+      ].filter(Boolean).join(', '));
+      row.querySelector('.pool-period').textContent = label(pool.period);
+      row.querySelector('.pool-ring').textContent = label('Ring');
+      row.querySelector('.pool-value').textContent = pool.percentage;
+      const countdown = row.querySelector('.reset');
+      countdown.hidden = !pool.countdown;
+      countdown.textContent = pool.countdown || '';
+      const fill = row.querySelector('.fill');
+      fill.style.width = (pool.fraction ?? 0) * 100 + '%';
+      fill.classList.toggle('low', pool.fraction !== null && pool.fraction < 0.2);
+      fill.classList.toggle('medium', pool.fraction >= 0.2 && pool.fraction <= 0.5);
+    }
+  }
+}
+
+function setLanguage(value) {
+  language = normalizeLanguage(value);
+  document.documentElement.lang = language;
+  for (const node of document.querySelectorAll('[data-text]')) node.textContent = label(node.dataset.text);
+  for (const node of document.querySelectorAll('[data-label]')) node.setAttribute('aria-label', label(node.dataset.label));
+  for (const node of document.querySelectorAll('[data-title]')) node.title = label(node.dataset.title);
 }
 
 function render(snapshot) {
   const previous = data;
   data = snapshot;
+  const newLanguage = normalizeLanguage(snapshot.language) !== language;
+  if (newLanguage) {
+    setLanguage(snapshot.language);
+    hideQuote();
+  }
   const { state, settings, hook, activeCount, pinned, petCount, quota } = snapshot;
   const action = actions.get(state) || actions.get('idle');
-  const hookId = hook?.eventId ?? hook?.updatedAt;
-  const newHook = hookId != null && hookId !== hookSeen;
-  const changed = shown !== action?.id;
-  hookSeen = hookId;
-  $('quote').hidden = !settings.showBubble;
+  const changed = shown !== action?.id || shownOneShot !== snapshot.oneShotToken;
+  if ((!settings.showBubble && !snapshot.notice?.interactive) || (state !== 'sleeping' && visibleNotice?.dream)) hideQuote();
   if (action && changed) {
     shown = action.id;
-    $('quote').dataset.bubbleStyle = action.bubbleStyle || 'speech';
-    void animate(action);
+    shownOneShot = snapshot.oneShotToken;
+    animate(action, shownOneShot);
   }
-  if (changed || newHook || petCount !== previous?.petCount) nextQuote();
-  else if (settings.showBubble !== previous?.settings.showBubble) scheduleQuote();
+  if (snapshot.notice && (newLanguage || snapshot.notice.id !== noticeSeen)) {
+    noticeSeen = snapshot.notice.id;
+    if (settings.showBubble || snapshot.notice.interactive) showNoticeBubble(snapshot.notice);
+  }
+  if (previous && petCount > previous.petCount) makeHearts();
+  if (previous && snapshot.sleepyTapCount > previous.sleepyTapCount && !motion.matches) {
+    $('pet').animate?.([{ translate: '-2px 0' }, { translate: '2px 0' }, { translate: '0 0' }], { duration: 220 });
+  }
+  if (snapshot.sfxCue) void sound.play(snapshot.sfxCue);
+  else if (previous && snapshot.completion && snapshot.completion !== previous.completion &&
+    !snapshot.desktopPet?.running && !document.hidden) void sound.play('done');
 
+  const statusAction = actions.get(snapshot.work) ?? action;
   const showTool = settings.autoMode && hook?.tool &&
-    (state === 'error' || (hook.relevant && action?.group === 'work' && state !== 'done'));
-  setText('mode', settings.autoMode ? 'Auto' : 'Manual');
-  setText('activity', (action?.label || 'Idle') + (showTool ? ' · ' + hook.tool : ''));
+    (state === 'error' || (hook.relevant && statusAction?.group === 'work' && state !== 'done'));
+  const mode = $('mode');
+  mode.disabled = false;
+  $('mode-dot').hidden = !settings.autoMode;
+  $('mode-dot').toggleAttribute('data-busy', Boolean(activeCount || snapshot.work || showTool));
+  $('mode-pin').hidden = settings.autoMode;
+  $('resume-auto').hidden = settings.autoMode;
+  const currentLabel = actionLabel(language, statusAction);
+  const pinnedLabel = actionLabel(language, actions.get(pinned));
+  const activity = settings.autoMode
+    ? [label('Auto'), currentLabel, ...(showTool ? [hook.tool] : [])].join(' · ')
+    : pinnedLabel;
+  setText('activity', activity);
+  mode.title = (settings.autoMode ? '' : label('Manual') + ' · ') + activity + ' · ' + label('Choose an action');
+  mode.setAttribute('aria-label', mode.title);
   $('active').hidden = !activeCount;
-  setText('active', activeCount ? activeCount + ' active' : '');
+  setText('active', activeCount ? label('{count} active', { count: activeCount }) : '');
   $('pet-count').hidden = petCount === 0;
   setText('pet-count', '♡ ' + petCount);
-  $('pet').setAttribute('aria-label', 'Pet Gemini-chan' + (petCount ? ' (' + petCount + ' pets)' : ''));
+  $('pet').setAttribute('aria-label', label('Pet {name}', { name: 'Gemini-chan' }) +
+    (petCount ? ' (' + label('{count} pets', { count: petCount }) + ')' : ''));
 
-  $('quota-card').hidden = !settings.showQuota;
+  $('quota-card').hidden = snapshot.display?.showSidecarQuotaCard === false;
   $('auto').setAttribute('aria-pressed', settings.autoMode);
   setText('auto-check', settings.autoMode ? '✓' : '↺');
   $('pinned').hidden = settings.autoMode;
-  setText('pinned', 'Pinned: ' + (actions.get(pinned)?.label || 'Idle'));
-  for (const [id, button] of actionButtons) {
+  setText('pinned', label('Pinned: {action}', { action: pinnedLabel }));
+  for (const [id, { button, text }] of actionButtons) {
+    text.textContent = actionLabel(language, actions.get(id));
     button.setAttribute('aria-pressed', !settings.autoMode && id === pinned);
   }
-  setToggle('sound', settings.sfxEnabled, settings.sfxEnabled ? 'Sound On' : 'Sound Off');
-  setToggle('toggle-quota', settings.showQuota, settings.showQuota ? 'Hide Quota Card' : 'Show Quota Card');
-  setToggle('toggle-bubble', settings.showBubble, settings.showBubble ? 'Hide Bubble' : 'Show Bubble');
-  $('ambient-chatter').setAttribute('aria-pressed', settings.ambientChatter);
-  updateQuota(quota);
+  renderSettings(snapshot.display ?? {});
+  renderContext(snapshot.context);
+  const desktopHint = snapshot.desktopPet?.hint;
+  $('desktop-notice').hidden = !desktopHint;
+  setText('desktop-notice', desktopHint ? label(desktopHint) : '');
+  $('desktop-setup').hidden = !snapshot.desktopPet?.setupCommand;
+  if ($('desktop-setup').hidden) $('desktop-command').hidden = true;
+  updateQuota(quota, snapshot.quotaSelection);
 }
 
-function setToggle(id, value, text) {
-  $(id).setAttribute('aria-pressed', value);
-  setText(id, text);
+$('desktop-setup').addEventListener('click', async () => {
+  const command = data?.desktopPet?.setupCommand;
+  if (!command) return;
+  const button = $('desktop-setup');
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+    await navigator.clipboard.writeText(command);
+    clearTimeout(copyReset);
+    button.textContent = label('Copied. Run in a terminal.');
+    copyReset = setTimeout(() => { button.textContent = label('Copy desktop install command'); }, 2500);
+  } catch {
+    const field = $('desktop-command');
+    field.hidden = false;
+    field.value = command;
+    field.focus();
+    field.select();
+  }
+});
+
+function renderSettings(config) {
+  for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
+  for (const key of settingChoices) $('pref-' + key).value = String(config[key] ?? '');
+  const active = data?.desktopPet?.active === true;
+  const visible = active && displaySwitches.some(key => config[key]);
+  const desktop = $('desktop-pet');
+  desktop.setAttribute('aria-pressed', visible);
+  let desktopTooltip = 'Show the desktop overlay';
+  if (visible) desktopTooltip = config.showPet ? 'Hide the desktop overlay temporarily' : 'Show the desktop pet';
+  desktop.title = label(desktopTooltip);
+  setText('desktop-status', label('Desktop Pet'));
+  $('context-card').hidden = config.showSidecarContextCard === false;
+  $('context-link').setAttribute('aria-pressed', active && config.showContextRing === true);
+  for (const id of ['toy-feather', 'toy-yarn']) $(id).disabled = !config.showPet;
 }
+
+function renderContext(context) {
+  const key = JSON.stringify([context?.etag ?? context, language]);
+  if (key === contextKey) return;
+  contextKey = key;
+  const { percent, tokens, usedPct } = contextReadouts(context);
+  $('context-model').hidden = !context?.modelLabel;
+  setText('context-model', context?.modelLabel ? label(context.modelLabel) : '');
+  $('context-model').title = $('context-model').textContent;
+  setText('context-percent', percent);
+  setText('context-tokens', tokens);
+  setText('context-cache', usedPct === null ? '—' : label('Cache hit {percent}% ({tokens})', {
+    percent: Math.round(context.cacheHitRate ?? 0), tokens: contextTokenCount(context.cacheReadTokens)
+  }));
+  setText('context-capacity', usedPct === null ? '—' : context.compactionCount
+    ? label('Compacted {count} · Saved {tokens}', {
+      count: context.compactionCount, tokens: contextTokenCount(context.compactionSavedTokens)
+    })
+    : label('{tokens} free', { tokens: contextTokenCount(context.freeTokens) }));
+  renderContextBreakdown(document, $('context-bar'), $('context-buckets'), context, label);
+  setText('context-extensions', label('{skills} skills · {mcp} MCP', {
+    skills: context?.skillsCount ?? 0, mcp: context?.mcpCount ?? 0
+  }));
+  $('context-tools').replaceChildren(...(context?.topTools ?? []).slice(0, 5).map(({ name, tokens }) => {
+    const row = document.createElement('li');
+    const title = document.createElement('span');
+    title.textContent = name;
+    title.title = name;
+    const value = document.createElement('strong');
+    value.textContent = contextTokenCount(tokens, 1);
+    value.title = tokens.toLocaleString(language);
+    row.append(title, value);
+    return row;
+  }));
+}
+
+$('desktop-pet').addEventListener('click', () => {
+  if (!data) return;
+  const id = currentConversationId();
+  const report = activateConversation(id);
+  void update('/api/desktop-pet/toggle', report ?? { conversationId: id, activatedAt: lastActivatedAt });
+});
 
 function showNotice(text) {
-  setText('notice', text);
+  setText('notice', label(text));
   $('notice').hidden = !text;
 }
 
+let pollTimer;
+let polling = false;
+let pollAgain = false;
+let panelIntersects = false;
+let activation;
+let lastActivatedAt = 0;
+const panel = document.querySelector('main');
+
+function activateConversation(id) {
+  lastActivatedAt = Math.max(Date.now(), lastActivatedAt + 1);
+  activation = id === undefined ? undefined : { ...conversationDetails(id), activatedAt: lastActivatedAt };
+  return activation;
+}
+
+function panelIsVisible() {
+  if (!panelIntersects || document.hidden || document.visibilityState === 'hidden' ||
+      panel.offsetParent === null || panel.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return false;
+  const { width, height } = panel.getBoundingClientRect();
+  return width > 0 && height > 0;
+}
+
+function watchPanelVisibility() {
+  // The implicit root clips through the host's iframe even across origins.
+  // Chromium's visibility tracking also handles a host overlay or visibility:hidden.
+  const tracksVisibility = 'isVisible' in IntersectionObserverEntry.prototype;
+  const observer = new IntersectionObserver(([entry]) => {
+    const visible = entry.isIntersecting && entry.intersectionRatio > 0 &&
+      (!tracksVisibility || entry.isVisible);
+    if (visible === panelIntersects) return;
+    panelIntersects = visible;
+    if (!visible) activation = undefined;
+    void poll();
+  }, tracksVisibility ? { trackVisibility: true, delay: 100 } : {});
+  observer.observe(panel);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) activation = undefined;
+    else {
+      if (document.visibilityState === 'visible' && panelIsVisible()) activateConversation(currentConversationId());
+      void poll();
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (!document.hasFocus() || !panelIsVisible()) return;
+    activateConversation(currentConversationId());
+    void poll();
+  });
+}
+
 async function poll() {
+  clearTimeout(pollTimer);
+  if (polling) {
+    pollAgain = true;
+    return;
+  }
+  polling = true;
   const before = revisionOfData;
   try {
-    const snapshot = await json('/api/state');
-    if (!pending && before === revisionOfData) {
+    const conversationId = currentConversationId();
+    const visible = panelIsVisible();
+    if (!visible || conversationId === undefined) activation = undefined;
+    else if (!activation || activation.conversationId !== conversationId) activateConversation(conversationId);
+    const query = conversationId === null ? '?explicitEmpty=true'
+      : conversationId === undefined ? '' : '?conversationId=' + encodeURIComponent(conversationId);
+    const snapshot = activation
+      ? await json('/api/conversation/visible', activation)
+      : await json('/api/state' + query);
+    if (!pending && before === revisionOfData && conversationId === currentConversationId()) {
       render(snapshot);
       if (connectionFailed) showNotice('');
       connectionFailed = false;
@@ -206,7 +592,13 @@ async function poll() {
       showNotice('Reconnecting to Gemini-chan…');
     }
   } finally {
-    setTimeout(poll, document.hidden ? 4000 : 850);
+    polling = false;
+    if (pollAgain) {
+      pollAgain = false;
+      void poll();
+    } else {
+      pollTimer = setTimeout(poll, document.hidden ? 4000 : panelIntersects ? 250 : 1000);
+    }
   }
 }
 
@@ -223,36 +615,14 @@ function update(path, body, failure = 'Gemini-chan could not save the change.') 
     } catch {
       showNotice(failure);
     } finally {
+      revisionOfData++;
       pending--;
     }
   });
   return mutations;
 }
 
-function chime() {
-  if (!data?.settings.sfxEnabled || !window.AudioContext) return;
-  try {
-    audio ??= new AudioContext();
-    void audio.resume().catch(() => {});
-    const now = audio.currentTime;
-    for (const [index, pitch] of [659, 880].entries()) {
-      const oscillator = audio.createOscillator();
-      const gain = audio.createGain();
-      const start = now + index * 0.075;
-      oscillator.frequency.value = pitch;
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.exponentialRampToValueAtTime(0.045, start + 0.023);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
-      oscillator.connect(gain).connect(audio.destination);
-      oscillator.start(start);
-      oscillator.stop(start + 0.15);
-    }
-  } catch {
-    // Audio availability does not affect the pet interaction.
-  }
-}
-
-function pet() {
+function makeHearts() {
   for (const [index, drift] of [-42, -3, 31].entries()) {
     const heart = document.createElement('span');
     heart.className = 'heart';
@@ -262,7 +632,10 @@ function pet() {
     $('hearts').append(heart);
     setTimeout(() => heart.remove(), 1000);
   }
-  chime();
+}
+
+function pet() {
+  void sound.unlock();
   void update('/api/action', { action: 'pet' });
 }
 
@@ -281,17 +654,24 @@ $('actions').addEventListener('toggle', event => {
   if (event.newState !== 'open') return;
   if (data) void update('/api/activity', {});
   if (contextMenu) return;
-  const { right, bottom } = $('actions-button').getBoundingClientRect();
-  positionActions(right - $('actions').offsetWidth, bottom + 5, false);
+  const anchor = event.source || actionsAnchor;
+  const { left, right, bottom } = anchor.getBoundingClientRect();
+  positionActions(anchor === $('mode') ? left : right - $('actions').offsetWidth, bottom + 5, false);
 });
 
 let contextMenu = false;
+let actionsAnchor = $('actions-button');
 function openContextMenu(x, y) {
   contextMenu = true;
   if (!$('actions').matches(':popover-open')) $('actions').showPopover();
   positionActions(x, y, true);
 }
-$('actions-button').addEventListener('click', () => { contextMenu = false; });
+for (const button of [$('actions-button'), $('mode')]) {
+  button.addEventListener('click', () => {
+    contextMenu = false;
+    actionsAnchor = button;
+  });
+}
 $('pet').addEventListener('contextmenu', event => {
   event.preventDefault();
   const rect = $('pet').getBoundingClientRect();
@@ -323,40 +703,42 @@ async function refreshQuota() {
 }
 
 $('auto').addEventListener('click', () => selectAction('auto'));
-function advanceQuote() {
-  if (!data) return;
-  if (!data.settings.showBubble) {
-    void update('/api/settings', { showBubble: true }).then(nextQuote);
-  } else {
-    nextQuote();
-    void update('/api/activity', {});
-  }
-}
-
-$('quote').addEventListener('click', advanceQuote);
-$('next-quote').addEventListener('click', () => {
-  closeActions();
-  advanceQuote();
+$('resume-auto').addEventListener('click', () => {
+  selectAction('auto');
+  $('mode').focus();
 });
-$('refresh').addEventListener('click', refreshQuota);
-$('menu-refresh').addEventListener('click', refreshQuota);
-for (const [id, key] of [
-  ['sound', 'sfxEnabled'], ['toggle-quota', 'showQuota'], ['toggle-bubble', 'showBubble'],
-  ['ambient-chatter', 'ambientChatter']
-]) {
-  $(id).addEventListener('click', () => {
-    closeActions();
-    if (data) void update('/api/settings', () => ({ [key]: !data.settings[key] }));
+$('context-link').addEventListener('click', () => {
+  if (data?.display) void update('/api/presentation', () => ({
+    key: 'showContextRing', value: !(data.desktopPet?.active && data.display.showContextRing)
+  }));
+});
+$('settings-button').addEventListener('click', () => {
+  closeActions();
+  $('settings').showModal();
+});
+for (const key of [...settingSwitches, ...settingChoices]) {
+  const control = $('pref-' + key);
+  control.addEventListener('change', () => {
+    const value = settingSwitches.includes(key) ? control.checked : key === 'scale' ? Number(control.value) : control.value;
+    if (key === 'sfxEnabled' && value) void sound.unlock();
+    void update('/api/presentation', { key, value }).then(() => {
+      if (data?.display) renderSettings(data.display);
+      if (key === 'sfxEnabled' && value && data?.display?.sfxEnabled) void sound.play('pet');
+    });
   });
 }
+for (const [id, kind] of [['toy-feather', 'feather'], ['toy-yarn', 'yarn'], ['toy-away', null]]) {
+  $(id).addEventListener('click', () => {
+    closeActions();
+    void update('/api/desktop-pet/toy', { kind }, 'Could not change the desktop toy.');
+  });
+}
+$('refresh').addEventListener('click', refreshQuota);
 
 async function start() {
   try {
-    const { actions: catalog, ambient } = await json('/api/actions');
-    pickQuote = createQuotePicker({
-      states: Object.fromEntries(catalog.map(action => [action.id, action.quotes])),
-      ambient
-    });
+    const { actions: catalog, quoteBooks } = await json('/api/actions');
+    pickers = Object.fromEntries(Object.entries(quoteBooks ?? {}).map(([id, book]) => [id, createQuotePicker(book)]));
     for (const action of catalog) {
       actions.set(action.id, action);
       const button = document.createElement('button');
@@ -367,12 +749,14 @@ async function start() {
       icon.setAttribute('aria-hidden', 'true');
       icon.className = 'menu-icon';
       icon.textContent = action.icon;
-      button.append(icon, action.label);
+      const text = document.createElement('span');
+      text.textContent = actionLabel(language, action);
+      button.append(icon, text);
       button.addEventListener('click', () => selectAction(action.id));
       $(action.group).append(button);
-      actionButtons.set(action.id, button);
+      actionButtons.set(action.id, { button, text });
     }
-    if (actions.has('idle')) void animate(actions.get('idle'));
+    watchPanelVisibility();
     void poll();
     for (const action of actions.values()) {
       for (const frame of action.frames) void spriteUrl(frame);

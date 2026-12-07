@@ -1,0 +1,215 @@
+import { isWorkPhase } from '../../scripts/pose-scheduler.mjs';
+import { oneShotMs } from './idle.mjs';
+
+export const bubbleDurationMs = 6200;
+export const minBubbleDisplayMs = 5000;
+const workPokeWindowMs = 2400;
+const idlePokeWindowMs = 6000;
+export const toyCooldownMs = 3200;
+export const wakeTapMs = 400;
+
+export function createSleepTaps() {
+  let firstTap = -Infinity;
+  return {
+    reset() { firstTap = -Infinity; },
+    tap(now) {
+      if (now >= firstTap && now - firstTap <= wakeTapMs) {
+        this.reset();
+        return true;
+      }
+      firstTap = now;
+      return false;
+    }
+  };
+}
+const workLines = {
+  coding: "Busy coding, don't poke~",
+  thinking: "Shh, I'm thinking…",
+  searching: 'On the trail. One sec!',
+  reading: "Hang on, I'm reading…",
+  wrench: "Hold still, I'm tightening a bolt!",
+  sweat: 'One thing at a time~',
+  holo_desk: 'Easy, paws on the keyboard!',
+  holo_panels: 'Wait, I’m sorting my screens!'
+};
+
+const localizedWork = {
+  zh: {
+    coding: '正在写代码呢，别戳我啦～', thinking: '嘘，思路马上就接上啦。',
+    searching: '找到线索了，等我一下！', reading: '等一下嘛，我正看着呢。',
+    wrench: '等等，螺丝还差半圈！', sweat: '一件一件来嘛～',
+    holo_desk: '等等，爪子还在键盘上！', holo_panels: '等等，我在排面板呢！'
+  },
+  ja: {
+    coding: 'コーディング中だよ、つつかないで〜。', thinking: 'しーっ、考え中なの。',
+    searching: '手がかり見つけた！ ちょっと待ってね。', reading: '読んでるところだから、ちょっと待って〜。',
+    wrench: '待って、ネジはあと半回し！', sweat: 'ひとつずつね〜。',
+    holo_desk: '待って、肉球はキーボードの上！', holo_panels: 'パネルを並べてるから待ってね！'
+  }
+};
+
+const toyReplies = {
+  en: { feather: 'Ooh! Catch it!', yarn: 'Nya~!' },
+  zh: { feather: '哇，抓到了！', yarn: '喵！毛线球别跑～' },
+  ja: { feather: 'やった、キャッチ！', yarn: 'にゃっ、毛糸玉まて〜！' }
+};
+
+export function isWorking(state) {
+  return isWorkPhase(state);
+}
+
+export function createPetPokes() {
+  let taps = [];
+  let working;
+  let reaction;
+  let sequence = 0;
+
+  function resolve(work, now) {
+    const busy = isWorking(work);
+    if (busy !== working) {
+      taps = [];
+      working = busy;
+    }
+    if (reaction?.until <= now) reaction = undefined;
+    return reaction;
+  }
+
+  return {
+    resolve,
+    reset() {
+      taps = [];
+      reaction = undefined;
+    },
+    react(state, now, language = 'en') {
+      resolve(state, now);
+      if (reaction?.id === 'pout_turn') return null;
+      const windowMs = working ? workPokeWindowMs : idlePokeWindowMs;
+      taps = taps.filter(at => now - at <= windowMs);
+      taps.push(now);
+      if (taps.length >= (working ? 3 : 5)) {
+        taps = [];
+        reaction = { id: 'pout_turn', token: 'poke:' + ++sequence, until: now + oneShotMs };
+        return { id: reaction.id, reason: working ? 'work' : 'idle' };
+      }
+      const id = working ? 'sweat' : 'petting';
+      if (reaction?.id !== id) reaction = { id, token: 'poke:' + ++sequence, until: now + oneShotMs };
+      return working ? { id, text: localizedWork[language]?.[state] ?? workLines[state] } : { id };
+    },
+    finish(token) {
+      if (!reaction || token !== reaction.token) return false;
+      reaction = undefined;
+      return true;
+    }
+  };
+}
+
+const outcomes = new Set(['done', 'proud', 'spin', 'error', 'reset_hype']);
+const idlePoses = new Set(['idle', 'low_quota']);
+
+export function createEventBubbles(random = Math.random) {
+  let prior;
+  let priorTurn;
+  let lastOutcome;
+  const seenEvents = new Map();
+  let low = false;
+  let lastAlert;
+  let lastQuotaAt = -Infinity;
+  let idleAt;
+  let nextIdle;
+  let pending = [];
+  return ({
+    state, eventId, turnId, bubbleEvents = [], quotaAlert, quotaLow, activityAt, idleEligible = true
+  }, now, quiet = true, { enabled = true, ready = true } = {}) => {
+    const enqueue = quote => { if (enabled) pending.push({ quote, at: now }); };
+    for (const [key, until] of seenEvents) if (until <= now) seenEvents.delete(key);
+    for (const event of bubbleEvents) {
+      if (event.until <= now || seenEvents.has(event.eventId)) continue;
+      if (!event.turnId || event.turnId !== priorTurn) enqueue({ id: event.id });
+      if (event.turnId) priorTurn = event.turnId;
+      seenEvents.set(event.eventId, event.until);
+    }
+    if (outcomes.has(state) && !bubbleEvents.some(event => event.id === state && event.until > now)) {
+      const key = state === 'reset_hype' ? undefined : eventId;
+      if (key ? key !== lastOutcome : prior !== state) {
+        enqueue({ id: state });
+        if (key) lastOutcome = key;
+      }
+    }
+    if (isWorking(state) && (turnId ? turnId !== priorTurn : !isWorking(prior))) {
+      enqueue({ id: state });
+      if (turnId) priorTurn = turnId;
+    }
+    prior = state;
+
+    const lowWarning = quotaLow && !low;
+    low = quotaLow;
+    if (quotaAlert && (quotaAlert !== lastAlert || now - lastQuotaAt >= 30_000)) {
+      enqueue({ text: quotaAlert, id: 'low_quota' });
+      lastAlert = quotaAlert;
+      lastQuotaAt = now;
+    } else if (lowWarning) enqueue({ id: 'low_quota' });
+    if (quotaLow === false) lastAlert = undefined;
+
+    if (!enabled || !idleEligible || !idlePoses.has(state)) nextIdle = undefined;
+    else if (nextIdle === undefined || idleAt !== activityAt) {
+      idleAt = activityAt;
+      nextIdle = now + (quiet ? 90_000 : 45_000) * (1 + random() * 2 / 3);
+    } else if (now >= nextIdle && !pending.length) {
+      enqueue({ id: 'idle', ambient: true });
+      nextIdle = undefined;
+    }
+    if (!enabled) pending = [];
+    else pending = pending.filter(item => now - item.at < 12_000);
+    if (ready) return pending.shift()?.quote ?? null;
+    return null;
+  };
+}
+
+export const toyKinds = ['feather', 'yarn'];
+
+export function createToyPlay(random = Math.random) {
+  let kind = null;
+  let action = null;
+  let until = 0;
+  let nextPlay = 0;
+  let nextQuote = 0;
+  let burst = 0;
+  let lastAction;
+  return {
+    get kind() { return kind; },
+    get burst() { return burst; },
+    get playbackToken() { return action ? 'toy:' + burst : undefined; },
+    select(value) {
+      if (value === kind || (value !== null && !toyKinds.includes(value))) return;
+      kind = value;
+      action = null;
+      until = 0;
+      nextPlay = 0;
+    },
+    approach(state, now, manual = false, language = 'en') {
+      if (!kind || state !== 'idle') return null;
+      const reply = (toyReplies[language] ?? toyReplies.en)[kind];
+      if (now < nextPlay || action && now < until) return null;
+      const pool = kind === 'feather' ? ['spin', 'magic', 'running', 'proud'] : ['running', 'spin'];
+      const choices = pool.filter(id => id !== lastAction);
+      action = choices[Math.floor(random() * choices.length)];
+      lastAction = action;
+      until = now + oneShotMs;
+      nextPlay = now + (kind === 'feather' ? toyCooldownMs : 6800);
+      burst++;
+      const text = manual || now >= nextQuote ? reply : '';
+      if (text) nextQuote = now + 24_000;
+      return { action, text };
+    },
+    finish(token, now) {
+      if (token === undefined || token !== this.playbackToken) return false;
+      nextPlay = Math.max(nextPlay, now + toyCooldownMs);
+      action = null;
+      return true;
+    },
+    resolve(state, now) {
+      if (state !== 'idle' || now >= until) action = null;
+      return action;
+    }
+  };
+}

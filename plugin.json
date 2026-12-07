@@ -3,7 +3,7 @@
   "name": "gemini-chan",
   "displayName": "Gemini-chan",
   "version": "1.0.0",
-  "description": "An interactive 2D anime Gemini-chan companion for the Antigravity side pane with live agent hook animations, right-click actions, personality quotes, and built-in model quota monitoring.",
+  "description": "An interactive 2D anime Gemini-chan companion for Antigravity — native sidebar and floating desktop pet with 29 WebM animations, live Model Quota & Context (CTX) dual rings (including rings-only mode), EN/中文/日本語 support, gentle wind-chime SFX, and playful toys.",
   "logo": "assets/logo.png",
   "author": {
     "name": "OrangeOrcaDraws",
@@ -11,8 +11,8 @@
   },
   "repository": "https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet",
   "suggestedPrompts": [
-    "How do I open the Gemini-chan panel?",
-    "How do I pin a Gemini-chan action?",
-    "Where can I see my model quotas?"
+    "How do I open the Gemini-chan sidebar and floating desktop pet?",
+    "How do I switch Gemini-chan to rings-only mode or change the language?",
+    "How do I bind the desktop Quota ring and view live Context (CTX) usage?"
   ]
 }

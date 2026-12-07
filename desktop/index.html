@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self';">
   <title>Desktop Pet</title>
   <link rel="stylesheet" href="../sidecars/gemini_chan/styles.css">
   <link rel="stylesheet" href="styles.css">
@@ -11,23 +11,100 @@
 </head>
 <body data-side="left">
   <div class="bubble-space">
-    <button id="quote" class="bubble" data-bubble-style="speech" title="Next quote" aria-live="polite" hidden>
+    <div id="ring-report" class="bubble" data-bubble-style="speech" aria-live="polite" hidden>
+      <div id="ring-report-title"></div>
+      <div id="quota-report-rows" class="quote-line"></div>
+      <div id="context-hud" hidden>
+        <div id="context-report-value"></div>
+        <div id="context-report-bar" class="context-bar" aria-hidden="true"></div>
+        <div id="context-report-buckets" class="context-buckets"></div>
+        <div id="context-report-efficiency"></div>
+      </div>
+      <svg class="bubble-tail" viewBox="0 0 10 16" aria-hidden="true">
+        <path d="M0 .5 8.5 4.8Q9.2 5.1 8.6 5.8L0 15.5"/>
+      </svg>
+    </div>
+    <div id="quote" class="bubble" data-bubble-style="speech" role="button" tabindex="0" aria-live="polite" hidden>
       <span class="quote-line"></span><span class="bubble-heart" aria-hidden="true">♡</span>
       <svg class="bubble-tail" viewBox="0 0 10 16" aria-hidden="true">
-        <path d="M0 .5 9 5 0 15.5"/>
+        <path d="M0 .5 8.5 4.8Q9.2 5.1 8.6 5.8L0 15.5"/>
       </svg>
-    </button>
+    </div>
   </div>
+  <div id="compaction-effects" aria-hidden="true"></div>
   <button id="character" aria-label="Pet" title="Click to pet · Drag to move · Right-click for actions">
-    <span id="frames" class="sprite" aria-hidden="true"></span>
+    <span id="frames" class="sprite" aria-hidden="true">
+      <video preload="auto" muted playsinline></video>
+      <video preload="auto" muted playsinline></video>
+      <span id="frame-fallback"></span>
+    </span>
     <span id="hearts" class="hearts" aria-hidden="true"></span>
   </button>
-  <button id="quota-ring" type="button" aria-label="Show model quotas" title="Show model quotas" hidden>
+  <div class="rings">
+  <button class="meter" id="quota-ring" type="button" aria-label="Show model quotas" title="Show model quotas" aria-controls="ring-report" aria-expanded="false" hidden>
     <svg viewBox="0 0 40 40" aria-hidden="true">
       <circle class="quota-track" cx="20" cy="20" r="16.5"></circle>
       <circle class="quota-progress" cx="20" cy="20" r="16.5" pathLength="100"></circle>
     </svg>
-    <span class="quota-value" aria-hidden="true"></span>
+    <span class="meter-center" aria-hidden="true"><span class="quota-value"></span><small>Quota</small></span>
+    <span class="quota-label" aria-hidden="true"></span>
+  </button>
+  <button class="meter" id="context-ring" type="button" aria-controls="ring-report" aria-expanded="false" hidden>
+    <svg viewBox="0 0 40 40" aria-hidden="true">
+      <circle class="quota-track" cx="20" cy="20" r="16.5"></circle>
+      <circle class="context-inner-track" cx="20" cy="20" r="13.4"></circle>
+      <circle class="quota-progress" cx="20" cy="20" r="16.5" pathLength="100" stroke-dasharray="0 100"></circle>
+      <circle class="context-origin" cx="20" cy="3.5" r="1.35" hidden></circle>
+    </svg>
+    <span class="meter-center" aria-hidden="true"><span class="context-value"></span><small>CTX</small></span>
+    <span class="context-tip" role="tooltip" aria-hidden="true"></span>
+  </button>
+  </div>
+  <button id="toy" type="button" aria-label="Play with toy" hidden>
+    <svg class="feather" aria-hidden="true">
+      <defs>
+        <linearGradient id="wand-amethyst" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
+          <stop stop-color="#f4e3ff"/><stop offset=".38" stop-color="#a882eb"/><stop offset="1" stop-color="#53358e"/>
+        </linearGradient>
+        <linearGradient id="wand-silver" gradientUnits="userSpaceOnUse" x1="0" x2="120">
+          <stop stop-color="#9b7fd4"/><stop offset=".5" stop-color="#f8f2ff"/><stop offset="1" stop-color="#b2d4ed"/>
+        </linearGradient>
+        <linearGradient id="wand-mint" x2="90%" y2="100%">
+          <stop stop-color="#fff6ed"/><stop offset=".45" stop-color="#b9f3e2"/><stop offset="1" stop-color="#6ecdc6"/>
+        </linearGradient>
+        <linearGradient id="wand-plum" x2="70%" y2="100%">
+          <stop stop-color="#fff2ff"/><stop offset=".48" stop-color="#d8adf6"/><stop offset="1" stop-color="#9a66d8"/>
+        </linearGradient>
+        <linearGradient id="wand-pink" x2="70%" y2="100%">
+          <stop stop-color="#fff4dc"/><stop offset=".5" stop-color="#fbc5e1"/><stop offset="1" stop-color="#e88fbb"/>
+        </linearGradient>
+        <linearGradient id="wand-gold" x2="0%" y2="100%">
+          <stop stop-color="#fff3b1"/><stop offset=".55" stop-color="#efc05a"/><stop offset="1" stop-color="#c77b36"/>
+        </linearGradient>
+      </defs>
+      <path id="wand-string" fill="none" stroke="url(#wand-silver)" stroke-width="1.7" stroke-linecap="round"/>
+      <g id="wand-handle">
+        <path d="M4 6 35 45" stroke="#523772" stroke-width="9" stroke-linecap="round"/>
+        <path d="M4 6 35 45" stroke="url(#wand-amethyst)" stroke-width="6" stroke-linecap="round"/>
+        <path d="m24 29 10 12m-6-12 9 12" fill="none" stroke="#f6dca7" stroke-width="1" stroke-linecap="round"/>
+        <path d="M-7-8A12 12 0 1 0 8 8 10 10 0 0 1-7-8Z" fill="url(#wand-amethyst)" stroke="#7252ae" stroke-width="1.3"/>
+        <ellipse cx="0" cy="0" rx="14" ry="6" transform="rotate(-28)" fill="none" stroke="#d6b1ff" stroke-width="1.2"/>
+        <path d="M5-11 7-5 13-3 7-1 5 5 3-1-3-3 3-5Z" fill="#fff0c8" stroke="#ab74c5" stroke-width="1"/>
+      </g>
+      <g id="wand-plume">
+        <path d="M0 1C-16 5-34 15-30 33c2-4 4-7 8-8-3 7-2 12 0 16 3-7 7-8 9-12C-8 21-4 15 0 1Z" fill="url(#wand-mint)" stroke="#689fba"/>
+        <path d="M0 2C14 1 35 15 31 39l-5-8-1 11c-4-6-10-9-14-16C6 19 4 9 0 2Z" fill="url(#wand-plum)" stroke="#9c70c5"/>
+        <path d="M0 2C-11 13-13 25-9 34l3-4c1 8 4 16 8 21 8-12 11-21 8-30C8 13 5 7 0 2Z" fill="url(#wand-pink)" stroke="#c783af"/>
+        <path d="M-3 8q-14 9-20 22M5 8q14 10 21 24M1 10q-4 16 0 31" fill="none" stroke="#fff4fa" stroke-opacity=".85" stroke-linecap="round"/>
+        <path d="M-6 4q2-2 2-6a4 4 0 0 1 8 0q0 4 2 6Q0 8-6 4Z" fill="url(#wand-gold)" stroke="#956037"/>
+        <circle cy="6" r="1.5" fill="#a86a30"/>
+        <path d="M-2-2q0-2 2-2" fill="none" stroke="#fffae3" stroke-linecap="round"/>
+      </g>
+    </svg>
+    <svg class="yarn" viewBox="0 0 60 60" aria-hidden="true">
+      <circle cx="30" cy="30" r="24" fill="#db86a8" stroke="#603954" stroke-width="2"/>
+      <path d="M14 13c15 3 29 15 37 28M9 20c16 3 29 14 37 27M7 29c12 1 25 10 32 23M24 7c8 3 17 10 23 17M8 36c10 2 21 9 23 18M29 9c6 12 3 25-7 42M39 9c7 12 6 26-5 44M48 15c4 9 3 20-2 31" fill="none" stroke="#ffe4ed" stroke-width="2.1" stroke-linecap="round"/>
+    </svg>
   </button>
 </body>
 </html>

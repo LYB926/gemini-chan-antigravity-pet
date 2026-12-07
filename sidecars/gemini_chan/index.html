@@ -6,25 +6,36 @@
   <title>Gemini-chan</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/preload.js"></script>
-  <script src="/app.js" type="module"></script>
 </head>
 <body>
   <main class="panel">
     <header class="panel-header">
       <h1><span aria-hidden="true">✦</span> Gemini-chan</h1>
-      <button id="actions-button" class="small-button" type="button" popovertarget="actions" aria-controls="actions">
-        <span aria-hidden="true">☰</span> Actions
-      </button>
+      <div class="panel-controls">
+        <button id="desktop-pet" class="small-button" type="button" aria-pressed="false" title="Show the desktop overlay">
+          <span aria-hidden="true">▣</span> <span id="desktop-status" data-text="Desktop Pet">Desktop Pet</span>
+        </button>
+        <button id="actions-button" class="small-button" type="button" popovertarget="actions" aria-controls="actions">
+          <span aria-hidden="true">✦</span> <span data-text="Actions">Actions</span>
+        </button>
+        <button id="settings-button" class="small-button" type="button" aria-haspopup="dialog" aria-controls="settings">
+          <span aria-hidden="true">⚙</span> <span data-text="Settings">Settings</span>
+        </button>
+      </div>
     </header>
+    <p id="notice" role="status" hidden></p>
+    <p id="desktop-notice" role="status" hidden></p>
+    <button id="desktop-setup" class="small-button" type="button" data-text="Copy desktop install command" hidden>Copy desktop install command</button>
+    <input id="desktop-command" type="text" readonly data-label="Desktop install command" aria-label="Desktop install command" hidden>
 
-    <section class="studio" aria-label="Companion">
-      <button id="quote" class="bubble" data-bubble-style="speech" title="Next quote" type="button" hidden>
+    <section class="studio surface" data-label="Companion" aria-label="Companion">
+      <div id="quote" class="bubble" data-bubble-style="speech" role="button" tabindex="0" aria-live="polite" data-title="Pop speech bubble" title="Pop speech bubble" hidden>
         <span id="quote-line" class="quote-line"></span>
         <span class="bubble-heart" aria-hidden="true">♡</span>
         <svg class="bubble-tail" viewBox="0 0 16 10" aria-hidden="true">
-          <path d="M.5 0 4.5 9 15.5 0"/>
+          <path d="M.5 0 4.5 8.5Q4.7 9 5.2 8.6L15.5 0"/>
         </svg>
-      </button>
+      </div>
       <button id="pet" class="pet" type="button" aria-label="Pet Gemini-chan" aria-controls="actions">
         <span class="sprite" id="sprite" aria-hidden="true">
           <svg class="placeholder" viewBox="0 0 160 160" fill="none" aria-hidden="true">
@@ -34,49 +45,149 @@
           </svg>
         </span>
         <span id="hearts" class="hearts" aria-hidden="true"></span>
-        <span id="pet-count" class="pet-count" hidden></span>
       </button>
-      <div class="status" role="status">
-        <span id="mode" class="mode">Auto</span>
-        <span id="activity" class="activity">Idle</span>
-        <span id="active" class="active" hidden></span>
+      <div class="stage-badges">
+        <div class="status">
+          <button id="mode" class="small-button mode" type="button" title="Choose an action" popovertarget="actions" aria-controls="actions" disabled>
+            <span id="mode-dot" class="mode-dot" aria-hidden="true"></span>
+            <span id="mode-pin" aria-hidden="true" hidden>📌</span>
+            <span id="activity">Auto · Idle</span>
+            <span class="mode-chevron" aria-hidden="true"></span>
+          </button>
+          <button id="resume-auto" data-label="Resume Auto · Follow Agent" class="small-button resume-auto" type="button" aria-label="Resume Auto · Follow Agent" hidden>↺ <span data-text="Auto">Auto</span></button>
+          <span id="active" class="active" role="status" hidden></span>
+        </div>
+        <span id="pet-count" class="pet-count" hidden></span>
       </div>
     </section>
 
-    <section id="quota-card" class="quota-card" aria-labelledby="quota-heading">
-      <header class="quota-header">
-        <h2 id="quota-heading">Model Quotas</h2>
-        <span id="plan" class="plan" hidden></span>
-        <button id="refresh" class="icon-button" type="button" title="Refresh quota" aria-label="Refresh quota">↻</button>
+    <section id="context-card" class="context-card surface" aria-labelledby="context-heading">
+      <header class="context-header">
+        <h2 id="context-heading" data-text="Context">Context</h2>
+        <span id="context-model" class="model-badge" hidden></span>
+        <button id="context-link" class="small-button" type="button" aria-pressed="false"
+          data-label="Show Context Ring" data-title="Show Context Ring"><span aria-hidden="true">▣</span> CTX</button>
+        <div class="context-reading">
+          <strong id="context-percent">—</strong>
+          <span id="context-tokens">—</span>
+        </div>
       </header>
-      <p id="quota-message" role="status">Checking quotas…</p>
-      <div id="pools"></div>
+      <div id="context-bar" class="context-bar" aria-hidden="true"></div>
+      <div class="context-efficiency">
+        <span id="context-cache">—</span>
+        <span id="context-capacity">—</span>
+      </div>
+      <div id="context-buckets" class="context-buckets"></div>
+      <details class="context-details">
+        <summary data-text="Details">Details</summary>
+        <p id="context-extensions"></p>
+        <ul id="context-tools" class="context-tools"></ul>
+      </details>
     </section>
-    <p id="notice" role="status" hidden></p>
+
+    <section id="quota-card" class="quota-card surface" aria-labelledby="quota-heading">
+      <header class="quota-header">
+        <h2 id="quota-heading" data-text="Model Quotas">Model Quotas</h2>
+        <span id="plan" class="plan" hidden></span>
+        <button id="refresh" data-label="Refresh Quota" data-title="Refresh Quota" class="icon-button" type="button" title="Refresh quota" aria-label="Refresh quota">↻</button>
+      </header>
+      <p id="quota-message" data-text="Checking quotas…" role="status">Checking quotas…</p>
+      <div id="pools"></div>
+      <template id="quota-row">
+        <button type="button" class="pool" aria-pressed="false">
+          <span class="pool-top">
+            <span class="pool-period"></span>
+            <span class="pool-ring" aria-hidden="true">Ring</span>
+            <span class="pool-value"></span>
+          </span>
+          <span class="track" aria-hidden="true"><span class="fill"></span></span>
+          <span class="reset" hidden></span>
+        </button>
+      </template>
+    </section>
   </main>
 
-  <div id="actions" class="actions" popover="auto" role="group" aria-label="Companion actions">
+  <div id="actions" data-label="Companion actions" class="actions" popover="auto" role="group" aria-label="Companion actions">
     <button id="auto" class="menu-button" type="button" aria-pressed="true">
-      <span id="auto-check" class="menu-icon" aria-hidden="true">✓</span> Auto · Follow Agent
+      <span id="auto-check" class="menu-icon" aria-hidden="true">✓</span> <span data-text="Auto · Follow Agent">Auto · Follow Agent</span>
     </button>
     <p id="pinned" class="pinned" hidden></p>
     <div id="work" class="menu-group" role="group" aria-labelledby="work-title">
-      <h2 id="work-title">Work States</h2>
+      <h2 id="work-title" data-text="Work States">Work States</h2>
     </div>
     <div id="reaction" class="menu-group" role="group" aria-labelledby="reaction-title">
-      <h2 id="reaction-title">Reactions &amp; Specials</h2>
+      <h2 id="reaction-title" data-text="Reactions &amp; Specials">Reactions &amp; Specials</h2>
     </div>
     <div id="vibe" class="menu-group" role="group" aria-labelledby="vibe-title">
-      <h2 id="vibe-title">Chill &amp; Vibes</h2>
+      <h2 id="vibe-title" data-text="Chill &amp; Vibes">Chill &amp; Vibes</h2>
     </div>
-    <div class="menu-group" role="group" aria-label="Quick actions">
-      <button id="next-quote" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">…”</span>Next Quote</button>
-      <button id="menu-refresh" class="menu-button" type="button"><span class="menu-icon" aria-hidden="true">↻</span>Refresh Quota</button>
-      <button id="sound" class="menu-button" type="button" aria-pressed="false"></button>
-      <button id="toggle-quota" class="menu-button" type="button" aria-pressed="true"></button>
-      <button id="toggle-bubble" class="menu-button" type="button" aria-pressed="true"></button>
-      <button id="ambient-chatter" class="menu-button" type="button" aria-pressed="true">Ambient Chatter</button>
+    <div class="menu-group" role="group" aria-labelledby="toys-title">
+      <h2 id="toys-title" data-text="Play Toy">Play Toy</h2>
+      <button id="toy-feather" class="menu-button" type="button" data-text="Feather Wand">Feather Wand</button>
+      <button id="toy-yarn" class="menu-button" type="button" data-text="Yarn Ball">Yarn Ball</button>
+      <button id="toy-away" class="menu-button" type="button" data-text="Put Away">Put Away</button>
     </div>
   </div>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <header class="settings-header">
+      <h2 id="settings-title" data-text="Settings">Settings</h2>
+      <form method="dialog">
+        <button class="icon-button" type="submit" data-label="Close" aria-label="Close">×</button>
+      </form>
+    </header>
+    <fieldset><legend data-text="Desktop Display">Desktop Display</legend>
+      <label><span data-text="Show Pet">Show Pet</span><input type="checkbox" id="pref-showPet"></label>
+      <label><span data-text="Show Quota Ring">Show Quota Ring</span><input type="checkbox" id="pref-showQuotaRing"></label>
+      <label><span data-text="Show Context Ring">Show Context Ring</span><input type="checkbox" id="pref-showContextRing"></label>
+      <label><span data-text="Always on Top">Always on Top</span><input type="checkbox" id="pref-alwaysOnTop"></label>
+      <label><span data-text="Layout Side">Layout Side</span>
+        <select id="pref-side">
+          <option value="left" data-text="Left">Left</option>
+          <option value="right" data-text="Right">Right</option>
+        </select>
+      </label>
+      <label><span data-text="Size">Size</span>
+        <select id="pref-scale">
+          <option value="0.6" data-text="Small (60%)">Small (60%)</option>
+          <option value="0.8" data-text="Compact (80%)">Compact (80%)</option>
+          <option value="1" data-text="Normal (100%)">Normal (100%)</option>
+          <option value="1.2" data-text="Large (120%)">Large (120%)</option>
+          <option value="1.4" data-text="Extra Large (140%)">Extra Large (140%)</option>
+        </select>
+      </label>
+      <label><span data-text="Context Ring Readout">Context Ring Readout</span>
+        <select id="pref-contextRingMode">
+          <option value="percent" data-text="Percentage">Percentage</option>
+          <option value="tokens" data-text="Tokens">Tokens</option>
+        </select>
+      </label>
+      <label><span data-text="Quota Ring">Quota Ring</span>
+        <select id="pref-quotaSelection">
+          <option value="gemini:5h" data-text="Gemini · 5h">Gemini · 5h</option>
+          <option value="gemini:weekly" data-text="Gemini · Weekly">Gemini · Weekly</option>
+          <option value="claude:5h" data-text="Claude / GPT · 5h">Claude / GPT · 5h</option>
+          <option value="claude:weekly" data-text="Claude / GPT · Weekly">Claude / GPT · Weekly</option>
+        </select>
+      </label>
+    </fieldset>
+    <fieldset><legend data-text="Sidebar">Sidebar</legend>
+      <label><span data-text="Show Context Card">Show Context Card</span><input type="checkbox" id="pref-showSidecarContextCard"></label>
+      <label><span data-text="Show Quota Card">Show Quota Card</span><input type="checkbox" id="pref-showSidecarQuotaCard"></label>
+    </fieldset>
+    <fieldset><legend data-text="General">General</legend>
+      <label><span data-text="Automatic Bubbles">Automatic Bubbles</span><input type="checkbox" id="pref-showBubble"></label>
+      <label><span data-text="Quiet Bubbles">Quiet Bubbles</span><input type="checkbox" id="pref-quietBubbles"></label>
+      <label><span data-text="Sound Effects">Sound Effects</span><input type="checkbox" id="pref-sfxEnabled"></label>
+      <label><span data-text="Language">Language</span>
+        <select id="pref-language">
+          <option value="en">English</option>
+          <option value="zh">中文</option>
+          <option value="ja">日本語</option>
+        </select>
+      </label>
+    </fieldset>
+  </dialog>
+  <script src="/app.js"></script>
 </body>
 </html>

@@ -1,41 +1,107 @@
-import { readFileSync, watchFile } from 'node:fs';
-import { extname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, watchFile, writeFileSync } from 'node:fs';
+import { dirname, extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createDesktopController } from '../../scripts/desktop-pet.mjs';
+import { createPoseScheduler, leasedWork } from '../../scripts/pose-scheduler.mjs';
 import { SidecarApp, Response } from 'sidecar_sdk';
+import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
-  customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, readJson, settingsPath, writeJson
+  customQuotesPath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
+  desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
+  readJson, setUnifiedConfig, settingsPath, toggleDesktopMask, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
-import { createIdleCycle } from './idle.mjs';
-import { mergeQuotes } from './quotes.mjs';
+import { createContextSource } from './context.mjs';
+import { bubbleDurationMs, createEventBubbles, createPetPokes, createSleepTaps, isWorking, minBubbleDisplayMs } from './interactions.mjs';
+import { createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from './idle.mjs';
+import { resolveVideo, withVideo } from './video-assets.mjs';
+import { mergeLocalizedQuotes } from './quotes.mjs';
+import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
-import { countRunning, emptyQuota, parseQuota, quotaSignals } from './quota.mjs';
+import { countRunning, emptyQuota, parseQuota, quotaGroups, quotaPool, quotaSignals } from './quota.mjs';
+
+try {
+  const runtimeDir = dirname(desktopRuntimeDir);
+  mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(runtimeDir, 'node-path'), process.execPath + '\n', { mode: 0o600 });
+} catch {}
+
+if (process.platform === 'win32') {
+  try {
+    const path = new URL('../../hooks.json', import.meta.url);
+    const hooks = readFileSync(path, 'utf8');
+    const updated = hooks.replaceAll('./scripts/run-hook.sh', 'node ./scripts/hook-bridge.mjs');
+    if (updated !== hooks) writeFileSync(path, updated);
+  } catch {}
+}
 
 const app = new SidecarApp();
 const readConfig = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
 const actions = readConfig('./actions.json');
 const builtInQuotes = readConfig('./quotes.json');
+const localizedQuotes = { zh: readConfig('./quotes-zh.json'), ja: readConfig('./quotes-ja.json') };
 const actionIds = actions.map(action => action.id);
-const workStates = new Set(actions.filter(action => action.group === 'work' && !['idle', 'done'].includes(action.id))
-  .map(action => action.id));
 const idleState = createIdleCycle(actions);
-const defaults = { autoMode: true, sfxEnabled: false, showBubble: true, showQuota: true, ambientChatter: true };
+let schedulePose = createPoseScheduler();
+const hookOneShots = createHookOneShots();
+const oneShotIds = new Set(actions.filter(action => action.oneShot).map(action => action.id));
+const videoDirectory = fileURLToPath(new URL('../../assets/videos/', import.meta.url));
+const desktopPet = createDesktopController(fileURLToPath(new URL('../../desktop/', import.meta.url)), { hostPid: process.ppid });
+let desktopTransition = 0;
+let desktopHint = '';
+let desktopTarget;
 
-function actionsWithQuotes() {
-  const { states, ambient } = mergeQuotes(actionIds, builtInQuotes, readJson(customQuotesPath));
-  return { actions: actions.map(action => ({ ...action, quotes: states[action.id] })), ambient };
+function desktopStatus() {
+  const status = desktopPet.status();
+  return { ...status, active: desktopTarget ?? status.running, hint: desktopHint };
 }
 
-function settingChanges(data) {
-  return Object.fromEntries(Object.keys(defaults)
-    .filter(key => typeof data?.[key] === 'boolean').map(key => [key, data[key]]));
+function reconcileDesktop(config) {
+  const transition = ++desktopTransition;
+  desktopHint = '';
+  desktopTarget = desktopMask(config) !== 0;
+  const operation = desktopTarget ? desktopPet.ensureRunning() : desktopPet.ensureStopped();
+  void operation.then(result => {
+    if (transition === desktopTransition) desktopHint = result.hint || '';
+  }).catch(() => {
+    if (transition === desktopTransition) desktopHint = 'Could not reach the desktop pet controls. Try again.';
+  }).finally(() => {
+    if (transition === desktopTransition) desktopTarget = undefined;
+  });
+}
+
+function actionsWithQuotes() {
+  const quoteBooks = mergeLocalizedQuotes(actionIds, builtInQuotes, localizedQuotes, readJson(customQuotesPath));
+  const { states, ambient } = quoteBooks.en;
+  return {
+    actions: actions.map(action => ({ ...withVideo(videoDirectory, action), quotes: states[action.id] })),
+    ambient, quoteBooks
+  };
 }
 
 const saved = readJson(settingsPath);
 let preferences = {
-  settings: { ...defaults, ...settingChanges(saved?.settings) },
-  pinned: actionIds.includes(saved?.pinned) ? saved.pinned : 'idle',
   petCount: Number.isSafeInteger(saved?.petCount) && saved.petCount >= 0 ? saved.petCount : 0
 };
-let petUntil = 0;
+const contextSource = createContextSource({ pollMs: 750 });
+const hostAppDataDir = findHostAppDataDir();
+let eventBubble = createEventBubbles();
+const sleepTaps = createSleepTaps();
+const petPokes = createPetPokes();
+let visibleConversation;
+let sleepyTapCount = 0;
+let notice;
+let noticeId = 0;
+const clips = createClipPlayback();
+let finishedReset;
+let finishedError;
+let lastWorkAt = 0;
+
+function announce(event, now) {
+  notice = event && { ...event, id: ++noticeId, expiresAt: now + bubbleDurationMs };
+}
+let manualOneShot;
+
 let resetUntil = 0;
 let quota = emptyQuota;
 let lastAvailableQuota = emptyQuota;
@@ -106,41 +172,179 @@ function publishQuotaSnapshot() {
   }
 }
 
-function snapshot(now = Date.now()) {
-  const hook = readJson(hookStatePath);
-  const fresh = hook && now - hook.updatedAt < 15_000;
-  const hookWork = hook?.resumeState || hook?.state;
-  const working = fresh && workStates.has(hookWork);
-  const activityAt = Math.max(lastActivity, lastBusy, hook?.updatedAt || 0);
-  const { pinned, petCount, settings } = preferences;
+function requestedConversation(data) {
+  return isConversationId(data?.conversationId) ? data.conversationId
+    : (data?.explicitEmpty === true || data?.explicitEmpty === 'true') &&
+        (data.conversationId === null || data.conversationId === undefined)
+      ? null : undefined;
+}
+
+function paneConversation(data) {
+  const requested = requestedConversation(data);
+  return requested === undefined && isConversationId(app.config?.conversationId) ? app.config.conversationId : requested;
+}
+
+let lastContextActivation;
+
+function contextFor(data, hook, now, activate = false) {
+  const requestedId = requestedConversation(data);
+  const id = paneConversation(data);
+  const activeHook = isConversationId(hook?.conversationId) ? hook : hook?.contextActivity;
+  const selected = id === undefined ? readActiveConversation(undefined, undefined, now) : id;
+  const target = contextSource.select(selected, activeHook, hostAppDataDir);
+  const activity = activeHook?.eventId ?? activeHook?.updatedAt;
+  const activatedAt = data?.activatedAt ?? now;
+  const newActivation = activate && (lastContextActivation?.id !== id ||
+    lastContextActivation?.activatedAt !== activatedAt);
+  const context = contextSource.read(target, activity, { force: newActivation });
+  try {
+    const foreground = activate && reportVisibleConversation({
+      conversationId: id, explicitEmpty: requestedId === null,
+      activatedAt, appDataDir: target.appDataDir
+    }, undefined, now);
+    if (foreground) lastContextActivation = { id, activatedAt };
+    // An inactive pane may render its own context without replacing the desktop's copy.
+    const leasedId = readActiveConversation(undefined, undefined, now);
+    const mayPublish = foreground ? leasedId === id : id === undefined && leasedId === undefined;
+    const stored = mayPublish && readContextSnapshot(undefined, now);
+    if (mayPublish && context.etag && (stored?.context.etag !== context.etag ||
+        stored?.appDataDir !== target.appDataDir || stored?.activity !== activity)) {
+      writeContextSnapshot({ context, appDataDir: target.appDataDir, activity }, undefined, now);
+    }
+  } catch {
+    // The sidebar remains usable if shared runtime storage is unavailable.
+  }
+  return context;
+}
+
+function snapshot(data, now = Date.now(), announceEvents = true, context) {
+  clips.expire(now);
+  const pane = paneConversation(data);
+  const foreground = pane === undefined ? readActiveConversation(undefined, undefined, now) : pane;
+  const hook = readHookState(undefined, undefined, now, foreground);
+  const conversation = foreground === undefined ? hook?.conversationId : foreground;
+  if (conversation !== visibleConversation) {
+    manualOneShot = undefined;
+    visibleConversation = conversation;
+    schedulePose = createPoseScheduler();
+    eventBubble = createEventBubbles();
+    sleepTaps.reset();
+    petPokes.reset();
+    lastWorkAt = 0;
+    notice = undefined;
+  }
+  const hookWork = leasedWork(hook, now);
+  const hookOneShot = hookOneShots.resolve(hook, now);
+  const stoppedWithError = hook?.event === 'Stop' && hook.state === 'error' && now - hook.updatedAt < 6000;
+  const activityAt = Math.max(lastActivity, lastWorkAt, foreground === undefined ? lastBusy : 0, hook?.updatedAt || 0);
+  const presentation = readUnifiedConfig();
+  const { petCount } = preferences;
+  const pinned = presentation.pinned ?? 'idle';
+  const settings = {
+    autoMode: presentation.autoMode, sfxEnabled: presentation.sfxEnabled, showBubble: presentation.showBubble,
+    quietBubbles: presentation.quietBubbles, showQuota: presentation.showSidecarQuotaCard
+  };
+  const { language } = presentation;
+  const globalBusy = foreground === undefined && activeCount > 0;
+  const followTask = settings.autoMode || pinned === 'sleeping' && Boolean(hookWork);
+  const error = followTask && hook?.errorUntil > now;
   let state = 'idle';
-  if (!settings.autoMode) state = pinned;
-  else if (hook?.errorUntil > now) state = 'error';
-  else if (resetUntil > now) state = 'reset_hype';
-  else if (hook?.state === 'done' && hook.until > now) state = 'done';
-  else if ((activeCount ?? 0) > 0) state = working ? hookWork : 'running';
-  else if (working) state = hookWork;
-  else state = idleState(now, activityAt, settings.ambientChatter, quotaSignals(emptyQuota, quota).low);
-  if (petUntil > now) state = 'petting';
+  if (!followTask) state = pinned;
+  else if (error && finishedError !== hook.errorUntil) state = 'error';
+  else if (hookOneShot) state = hookOneShot.state;
+  else if (resetUntil > now && finishedReset !== resetUntil) state = 'reset_hype';
+  else if (hookWork || (!stoppedWithError && globalBusy)) state = hookWork || 'thinking';
+  else if (!clips.active) state = idleState(now, activityAt, true, quotaSignals(emptyQuota, quota).low);
+  const work = followTask ? hookWork || (globalBusy && !stoppedWithError ? 'thinking' : null)
+    : isWorking(pinned) ? pinned : null;
+  const poke = petPokes.resolve(work, now);
+  if (followTask && work) lastWorkAt = now;
+  const completion = settings.autoMode
+    ? completionCue(state, state === 'reset_hype' ? resetUntil : hook?.eventId, !!hookOneShot?.token) : null;
+  const taskState = work || hookOneShot?.token || ['error', 'reset_hype', 'sleeping'].includes(state);
+  const announcement = eventBubble({
+    state: settings.autoMode && taskState ? state : 'idle',
+    eventId: hook?.eventId,
+    turnId: settings.autoMode && hookWork ? hook.turnId : undefined,
+    bubbleEvents: settings.autoMode ? hook?.bubbleEvents : undefined,
+    quotaLow: quotaSignals(emptyQuota, quota).low, activityAt,
+    idleEligible: settings.autoMode && !clips.active && !manualOneShot
+  }, now, settings.quietBubbles, {
+    enabled: settings.showBubble,
+    ready: !poke?.token && announceEvents && (!notice || now >= notice.expiresAt - bubbleDurationMs + minBubbleDisplayMs)
+  });
+  if (announcement) announce({ action: announcement.id, text: announcement.text, ambient: announcement.ambient }, now);
+  const autoPose = schedulePose(state, now, {
+    work: followTask && isWorking(state) ? work : null, immediate: !followTask
+  });
+  if (manualOneShot?.until <= now || error) manualOneShot = undefined;
+  if (error) petPokes.reset();
+  let candidate;
+  if (error && finishedError !== hook.errorUntil) {
+    const until = hook.errorUntil;
+    candidate = { id: 'error', key: 'error:' + until, complete: () => { finishedError = until; } };
+  } else if (poke && !error) {
+    candidate = { id: poke.id, key: poke.token, complete: () => petPokes.finish(poke.token) };
+  } else if (manualOneShot) {
+    const manual = manualOneShot;
+    candidate = { id: manual.id, key: manual, complete: () => {
+      if (manualOneShot === manual) manualOneShot = undefined;
+    } };
+  } else if (settings.autoMode && state === hookOneShot?.state && hookOneShot.token) {
+    const { token } = hookOneShot;
+    candidate = { id: state, key: 'hook:' + token, complete: () => hookOneShots.finish(token) };
+  } else if (state === 'reset_hype' && settings.autoMode) {
+    const reset = resetUntil;
+    candidate = { id: state, key: 'reset:' + reset, complete: () => { finishedReset = reset; } };
+  } else if (oneShotIds.has(autoPose)) {
+    const key = idleState.clipKey();
+    candidate = { id: autoPose, key: 'ambient:' + key, complete: at => idleState.finish(autoPose, at, key) };
+  }
+  const clip = clips.resolve(candidate, now, {
+    interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
+      poke?.id === 'pout_turn' && ['sweat', 'petting'].includes(clips.active?.id)
+  });
+  state = clip?.id ?? (candidate && candidate.id === autoPose ? 'idle' : autoPose);
+  if (state !== 'sleeping') {
+    sleepTaps.reset();
+    if (notice?.dream) notice = undefined;
+  }
   return {
-    state, pinned, petCount, settings, activeCount,
+    state, work, pinned, petCount, sleepyTapCount, settings, activeCount,
+    notice: notice?.expiresAt > now ? notice : null,
+    language, display: presentation, completion, showContext: presentation.showSidecarContextCard,
+    context: context ?? contextFor(data, hook, now),
+    oneShotToken: clip?.token,
+    desktopPet: desktopStatus(),
+    desktopSide: presentation.side,
+    quotaSelection: presentation.quotaSelection,
     quota: {
-      ...quota,
-      pools: quota.pools.map(pool => ({
-        ...pool,
-        percentage: formatPercent(pool.fraction),
-        countdown: formatCountdown(pool.resetTime, now)
+      plan: quota.plan,
+      available: quota.available,
+      groups: quotaGroups.map(({ name, entries }) => ({
+        name,
+        rows: entries.map(({ id, period }) => {
+          const pool = quotaPool(quota, id);
+          return {
+            id, period,
+            fraction: pool?.fraction ?? null,
+            percentage: pool ? formatPercent(pool.fraction) : '—',
+            countdown: formatCountdown(pool?.resetTime, now, language)
+          };
+        })
       }))
     },
     hook: hook && {
       tool: hook.errorUntil > now ? hook.errorTool : hook.tool,
-      event: hook.event, eventId: hook.eventId, updatedAt: hook.updatedAt, welcome: hook.welcome && fresh,
-      relevant: working || hook.errorUntil > now
+      event: hook.event, eventId: hook.eventId, updatedAt: hook.updatedAt, welcome: hook.welcome && hook.until > now,
+      relevant: Boolean(hookWork) || hook.errorUntil > now
     }
   };
 }
 
 function save(patch) {
+  // Migrate shared keys before replacing the old sidebar preferences.
+  readUnifiedConfig();
   const next = { ...preferences, ...patch };
   writeJson(settingsPath, next);
   preferences = next;
@@ -157,12 +361,13 @@ const mime = {
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png'
+  '.png': 'image/png',
+  '.webm': 'video/webm'
 };
 const noStore = { 'Cache-Control': 'no-store' };
 
-function jsonResponse(data) {
-  return new Response(JSON.stringify(data), { contentType: mime['.json'], headers: noStore });
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, contentType: mime['.json'], headers: noStore });
 }
 
 function staticFile(file) {
@@ -177,8 +382,25 @@ function staticFile(file) {
   };
 }
 
+function browserAppBundle() {
+  const strip = src => src
+    .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
+    .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, '');
+  return () => {
+    try {
+      const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', '../../scripts/context-display.mjs', 'app.js']
+        .map(file => strip(readFileSync(new URL('./' + file, import.meta.url), 'utf8')));
+      const body = '(() => {\n"use strict";\n' + parts.join('\n') + '\n})();\n';
+      return new Response(body, { contentType: mime['.js'], headers: noStore });
+    } catch {
+      return new Response('Not found', { status: 404, headers: noStore });
+    }
+  };
+}
+
 app.page('/', staticFile('./index.html'));
-for (const file of ['styles.css', 'app.js', 'quotes.mjs']) {
+app.api('/app.js', browserAppBundle(), 'GET');
+for (const file of ['styles.css', 'quotes.mjs', 'i18n.mjs', 'sfx.mjs']) {
   app.api('/' + file, staticFile('./' + file), 'GET');
 }
 app.api('/actions.json', () => jsonResponse(actionsWithQuotes().actions), 'GET');
@@ -192,34 +414,129 @@ for (const frame of frames) {
     app.api('/assets/states/' + frame, staticFile('../../assets/states/' + frame), 'GET');
   }
 }
+for (const id of actionIds) {
+  const name = id + '.webm';
+  if (!/^[\w-]+\.webm$/i.test(name)) continue;
+  app.api('/assets/videos/' + name, () => {
+    const path = resolveVideo(videoDirectory, name);
+    try {
+      if (path) return new Response(readFileSync(path), { contentType: mime['.webm'], headers: noStore });
+    } catch {
+      // An asset may be removed while the sidecar is running.
+    }
+    return new Response('Not found', { status: 404, headers: noStore });
+  }, 'GET');
+}
 app.api('/assets/logo.png', staticFile('../../assets/logo.png'), 'GET');
-app.api('/api/state', () => snapshot(), 'GET');
-app.api('/api/activity', () => snapshot(interact()));
-app.api('/api/action', ({ action }) => {
+app.api('/api/state', data => snapshot(data), 'GET');
+app.api('/api/conversation/visible', data => {
+  const now = Date.now();
+  return snapshot(data, now, true, contextFor(data, readHookState(undefined, undefined, now, paneConversation(data)), now, true));
+}, 'POST');
+function saveShared(data, patch) {
+  if (!setUnifiedConfig(patch)) return jsonResponse({ error: 'Invalid setting or storage busy.' }, 400);
+  const config = readUnifiedConfig();
+  if (displayKeys.some(key => Object.hasOwn(patch, key))) reconcileDesktop(config);
+  if (!config.showBubble && !notice?.interactive) notice = null;
+  return snapshot(data);
+}
+
+app.api('/api/desktop-pet/toggle', data => {
+  const current = readUnifiedConfig();
+  const mask = desktopMask(current);
+  const startConfigured = mask && !desktopStatus().active;
+  const now = Date.now();
+  // Publish before restoring the desktop mask or spawning Electron.
+  const context = (startConfigured || !mask || !current.showPet) &&
+    contextFor(data, readHookState(undefined, undefined, now, paneConversation(data)), now, true);
+  let saved = true;
+  if (startConfigured) {
+    if (!current.showPet) saved = setUnifiedConfig({ showPet: true });
+  } else if (mask && !current.showPet) {
+    saved = setUnifiedConfig({ showPet: true });
+  } else {
+    saved = toggleDesktopMask();
+    if (saved && !mask && !readUnifiedConfig().showPet) {
+      saved = setUnifiedConfig({ showPet: true });
+    }
+  }
+  if (!saved) {
+    return jsonResponse({ error: 'Could not save desktop visibility.' }, 409);
+  }
+  reconcileDesktop(readUnifiedConfig());
+  return snapshot(data, now, true, context || undefined);
+}, 'POST');
+app.api('/api/desktop-pet/side', data => saveShared(data, { side: data?.side }), 'POST');
+app.api('/api/presentation', data => saveShared(data, { [data?.key]: data?.value }), 'POST');
+app.api('/api/context/visibility', data => saveShared(data, { showContextRing: data?.visible }), 'POST');
+app.api('/api/quota/selection', data => saveShared(data, { quotaSelection: data?.id }), 'POST');
+app.api('/api/desktop-pet/toy', data => {
+  const { kind } = data ?? {};
+  const config = readUnifiedConfig();
+  if (![null, 'feather', 'yarn'].includes(kind) || (kind && !config.showPet)) {
+    return jsonResponse({ error: 'Choose a toy while the desktop pet is visible.' }, 400);
+  }
+  writeJson(desktopToyPath, { kind, id: randomUUID(), requestedAt: Date.now() });
+  if (kind) reconcileDesktop(config);
+  return snapshot(data);
+}, 'POST');
+app.api('/api/action/finished', data => {
+  const { token } = data;
+  const now = Date.now();
+  clips.finish(token, now);
+  return snapshot(data, now);
+});
+app.api('/api/activity', data => snapshot(data, interact()));
+app.api('/api/action', data => {
+  const { action } = data;
   if (action === 'pet') {
-    save({ petCount: preferences.petCount + 1 });
-    petUntil = Date.now() + 2400;
+    const now = Date.now();
+    const current = snapshot(data, now, false);
+    if (current.state === 'sleeping' && !sleepTaps.tap(now)) {
+      sleepyTapCount++;
+      announce({ action: 'sleeping', interactive: true, dream: true }, now);
+      return snapshot(data, now, false);
+    }
+    const reaction = petPokes.react(current.work, now, current.language);
+    if (!reaction) return current;
+    if (reaction.id === 'petting') {
+      save({ petCount: preferences.petCount + 1 });
+      announce({ action: 'petting', interactive: true }, now);
+    } else {
+      const text = reaction.reason
+        ? (localizedQuotes[current.language] ?? builtInQuotes).pout[reaction.reason] : reaction.text;
+      announce({ action: reaction.id, text, language: current.language, interactive: true }, now);
+    }
+    return { ...snapshot(data, interact(), false), sfxCue: reaction.id === 'petting' ? 'pet' : 'poke' };
+  } else if (oneShotIds.has(action)) {
+    petPokes.reset();
+    manualOneShot = { id: action, until: Date.now() + oneShotMs };
+    clips.cancel(Date.now());
   } else if (action === 'auto' || actionIds.includes(action)) {
-    save({
-      pinned: action === 'auto' ? preferences.pinned : action,
-      settings: { ...preferences.settings, autoMode: action === 'auto' }
-    });
-    petUntil = 0;
+    manualOneShot = undefined;
+    if (!setUnifiedConfig({ autoMode: action === 'auto', pinned: action === 'auto' ? null : action })) {
+      return jsonResponse({ error: 'Could not save the action.' }, 409);
+    }
+    petPokes.reset();
+    clips.cancel(Date.now());
   } else {
     return new Response('{"error":"Unknown action"}', {
       status: 400, contentType: mime['.json']
     });
   }
-  return snapshot(interact());
+  return { ...snapshot(data, interact()), sfxCue: soundForAction(action) };
 });
 app.api('/api/settings', data => {
-  save({ settings: { ...preferences.settings, ...settingChanges(data) } });
-  return snapshot(interact());
+  const { autoMode, showQuota, showBubble, quietBubbles, sfxEnabled } = data ?? {};
+  const patch = Object.fromEntries(Object.entries({
+    autoMode, showSidecarQuotaCard: showQuota, showBubble, quietBubbles, sfxEnabled
+  }).filter(([, value]) => typeof value === 'boolean'));
+  return Object.keys(patch).length ? saveShared(data, patch) : snapshot(data, interact());
 });
-app.api('/api/quota/refresh', async () => {
+app.api('/api/quota/refresh', async data => {
   interact();
   await refreshQuota();
-  return snapshot();
+  return snapshot(data);
 });
 
 await app.run();

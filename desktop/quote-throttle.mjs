@@ -1,4 +1,6 @@
-export const minDisplayMs = 1200;
+import { minBubbleDisplayMs } from '../sidecars/gemini_chan/interactions.mjs';
+
+export const minDisplayMs = minBubbleDisplayMs;
 
 export function createQuoteThrottle(display, {
   now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout

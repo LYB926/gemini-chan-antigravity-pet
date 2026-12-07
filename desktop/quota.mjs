@@ -1,34 +1,10 @@
 import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
-
-const isAvailablePool = pool => pool && Number.isFinite(pool.fraction) &&
-  pool.fraction >= 0 && pool.fraction <= 1;
-
-const reportWindows = [
-  ['geminiWeekly', 'Gemini 7d'],
-  ['gemini5h', 'Gemini 5h'],
-  ['claudeWeekly', 'Claude 7d']
-];
-
-function windowPool(quota, key, name) {
-  const window = quota.windows?.[key];
-  return isAvailablePool(window) ? { name, ...window } : undefined;
-}
-
-export function primaryQuotaPool(quota) {
-  if (!quota.available) return undefined;
-  const pools = quota.pools.filter(isAvailablePool);
-  return windowPool(quota, 'gemini5h', 'Gemini 5h') ??
-    windowPool(quota, 'geminiWeekly', 'Gemini 7d') ??
-    windowPool(quota, 'claudeWeekly', 'Claude 7d') ??
-    pools.find(pool => pool.name === 'Gemini') ??
-    pools.reduce((lowest, pool) => !lowest || pool.fraction < lowest.fraction ? pool : lowest, undefined);
-}
+import { quotaEntries, quotaPool } from '../sidecars/gemini_chan/quota.mjs';
 
 export function formatQuotaReport(quota) {
-  if (!quota.available) return [];
-  return reportWindows.flatMap(([key, label]) => {
-    const pool = windowPool(quota, key, label);
-    return pool ? [[label, formatPercent(pool.fraction)]] : [];
+  return quotaEntries.flatMap(({ id }) => {
+    const pool = quotaPool(quota, id, { summaryOnly: true });
+    return pool ? [[pool.name, formatPercent(pool.fraction)]] : [];
   });
 }
 

@@ -1,36 +1,222 @@
-const previewMs = 12_000;
-const headpatMs = 2_400;
+import { oneShotMs, quietPeriod } from '../sidecars/gemini_chan/idle.mjs';
 
-export function createActionPlayback(settings, clock = Date.now) {
+const previewMs = 12_000;
+
+export function createTokenReward() {
+  let baseline;
+  return ({ turnId, completedTurnId, conversationId, context, state }) => {
+    if (baseline?.conversationId !== conversationId) baseline = undefined;
+    if (!conversationId || context?.conversationId !== conversationId || !Number.isFinite(context.usedTokens)) return false;
+    if (turnId && baseline?.turnId !== turnId) {
+      baseline = { turnId, conversationId, tokens: context.usedTokens };
+    }
+    if (!completedTurnId || baseline?.turnId !== completedTurnId || state === 'error' ||
+        context.usedTokens - baseline.tokens < 15_000) return false;
+    baseline = undefined;
+    return true;
+  };
+}
+
+export function dragAction(drag, currentAction) {
+  return drag?.character && drag.moving ? 'dangling' : currentAction;
+}
+
+export function createActionPlayback(settings, clock = Date.now, { actions = [], random = Math.random } = {}) {
+  const ambientActions = actions.filter(action => action.idleAmbient);
+  const videoActions = ambientActions.filter(action => action.video);
+  const choices = videoActions.length ? videoActions : ambientActions;
+  const edgePeek = choices.find(action => action.id === 'edge_peek');
   let preview;
-  let petUntil = 0;
+  let ambient;
+  let nextAmbientAt;
+  let lastAmbient;
+  let token = 0;
+  let hookToken;
+
+  function clearAmbient() {
+    ambient = undefined;
+    nextAmbientAt = undefined;
+  }
 
   return {
-    get selected() { return settings.pinned ?? preview?.id ?? null; },
-    select(id) {
-      petUntil = 0;
-      settings.pinned = settings.lockAction ? id : null;
-      preview = id !== null && !settings.lockAction ? { id, until: clock() + previewMs } : undefined;
+    get selected() { return preview?.id ?? settings.pinned ?? null; },
+    get oneShotToken() { return preview?.token ?? ambient?.token ?? hookToken; },
+    select(id, { oneShot = false } = {}) {
+      clearAmbient();
+      const startedAt = clock();
+      if (oneShot) {
+        preview = { id, until: startedAt + oneShotMs, startedAt, token: ++token };
+      } else {
+        settings.pinned = settings.lockAction ? id : null;
+        preview = id !== null && !settings.lockAction
+          ? { id, until: startedAt + previewMs, startedAt } : undefined;
+      }
     },
     setLocked(locked) {
+      clearAmbient();
       settings.lockAction = locked;
       if (!locked) {
         settings.pinned = null;
         preview = undefined;
       }
     },
-    headpat() { petUntil = clock() + headpatMs; },
-    resolve({ state, activityHookAt }, petAction) {
+    interrupt() {
+      clearAmbient();
+      if (preview?.token) preview = undefined;
+    },
+    finishOneShot(finishedToken) {
+      if (!finishedToken) return false;
+      if (preview?.token === finishedToken) preview = undefined;
+      else if (ambient?.token === finishedToken) clearAmbient();
+      else return false;
+      return true;
+    },
+    headpat() {
+      clearAmbient();
+      preview = undefined;
+    },
+    resolve({ state, pose = state, activityHookAt, hookOneShotToken }, { canIdle = true, nearEdge = false } = {}) {
       const now = clock();
-      if (preview && (now >= preview.until || activityHookAt > preview.until - previewMs)) {
-        preview = undefined;
+      hookToken = undefined;
+      if (preview && (now >= preview.until || activityHookAt > preview.startedAt)) preview = undefined;
+      if (state === 'error' && preview?.token) preview = undefined;
+      if (!canIdle || settings.lockAction || this.selected || state !== 'idle' || pose !== 'idle' || !choices.length) {
+        clearAmbient();
+        if (!this.selected) hookToken = hookOneShotToken;
+        return this.selected ?? pose;
       }
-      if (now < petUntil) return petAction;
-      if (petUntil) {
-        petUntil = 0;
-        preview = undefined;
+      if (ambient && (now >= ambient.until || activityHookAt > ambient.startedAt)) clearAmbient();
+      nextAmbientAt ??= now + quietPeriod(random);
+      if (!ambient && now >= nextAmbientAt) {
+        const alternatives = choices.filter(action => action.id !== lastAmbient);
+        const pool = alternatives.length ? alternatives : choices;
+        const { id, oneShot } = nearEdge && edgePeek && random() < 0.55
+          ? edgePeek : pool[Math.floor(random() * pool.length)];
+        lastAmbient = id;
+        ambient = { id, until: now + (oneShot === true ? oneShotMs : 8000), startedAt: now,
+          token: oneShot === true ? ++token : undefined };
       }
-      return this.selected ?? state;
+      return ambient?.id ?? state;
+    }
+  };
+}
+
+export function actionPlaybackRate({ playbackRate }) {
+  return Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+}
+
+export function createVideoSlots(slots, { showFallback, hideFallback, onEnded }) {
+  const firstFrameReady = 2; // HTMLMediaElement.HAVE_CURRENT_DATA
+  let front;
+  let pending;
+  let visible = false;
+  let animate = false;
+  let requested;
+
+  function release(slot) {
+    if (!slot) return;
+    clearTimeout(slot.timeout);
+    const { element } = slot;
+    element.onloadeddata = element.onerror = element.onended = null;
+    element.classList.remove('current');
+    element.pause();
+    element.removeAttribute('src');
+    element.load();
+  }
+
+  function fallback(slot) {
+    if (pending === slot) {
+      showFallback(slot.action, slot.token);
+      release(pending);
+      pending = undefined;
+    } else if (front === slot) {
+      if (pending) showFallback(pending.action);
+      else showFallback(slot.action, slot.token);
+    } else return;
+    release(front);
+    front = undefined;
+  }
+
+  function play(slot) {
+    const { element } = slot;
+    if (!element.ended && element.paused) {
+      void element.play().catch(error => {
+        if (error.name !== 'AbortError' && visible && animate) fallback(slot);
+      });
+    }
+  }
+
+  function commit(slot) {
+    const { element } = slot;
+    if (pending !== slot || !visible || element.currentSrc !== element.src ||
+        element.readyState < firstFrameReady) return;
+    const previous = front;
+    front = slot;
+    pending = undefined;
+    clearTimeout(slot.timeout);
+    // Only the fully decoded back slot becomes visible, in the same paint as the old slot is retired.
+    element.classList.add('current');
+    hideFallback();
+    release(previous);
+    if (animate) play(slot);
+  }
+
+  function sync() {
+    if (pending) {
+      if (visible) {
+        const slot = pending;
+        slot.timeout ??= setTimeout(() => fallback(slot), 2000);
+        commit(slot);
+      } else {
+        clearTimeout(pending.timeout);
+        pending.timeout = undefined;
+      }
+    }
+    if (front) {
+      if (visible && animate) play(front);
+      else {
+        front.element.pause();
+        if (visible && !animate && front.token === undefined && front.element.currentTime !== 0) front.element.currentTime = 0;
+      }
+    }
+  }
+
+  return {
+    get hasVideo() { return !!front; },
+    load(action, token) {
+      if (requested?.id === action.id && requested.video === action.video && requested.token === token) return;
+      requested = { id: action.id, video: action.video, token };
+      if (token !== undefined && action.oneShot !== true) action = { ...action, oneShot: true };
+      release(pending);
+      pending = undefined;
+      if (!action.video) {
+        showFallback(action, token);
+        release(front);
+        front = undefined;
+        return;
+      }
+      if (!front) showFallback(action);
+      const element = slots.find(element => element !== front?.element);
+      const slot = { element, action, token };
+      pending = slot;
+      element.loop = action.oneShot !== true;
+      element.playbackRate = actionPlaybackRate(action);
+      element.defaultPlaybackRate = element.playbackRate;
+      element.onloadeddata = () => commit(slot);
+      element.onerror = () => fallback(slot);
+      element.onended = () => {
+        if (front === slot && !pending && token !== undefined && element.ended && !slot.finished) {
+          slot.finished = true;
+          onEnded(token);
+        }
+      };
+      element.src = action.video;
+      sync();
+    },
+    sync(show, moving) {
+      visible = show;
+      animate = moving;
+      sync();
     }
   };
 }

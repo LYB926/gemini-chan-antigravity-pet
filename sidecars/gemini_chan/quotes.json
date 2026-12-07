@@ -122,9 +122,9 @@
     ],
     "sleeping": [
       "Catnap… zzz~",
-      "Curled up.",
+      "Mmm… pillow says no.",
       "*tiny snore*",
-      "Paws tucked.",
+      "My paws are asleep.",
       "Sleepy mew…",
       "Power nap, nya~",
       "Five more minutes in the sunbeam.",
@@ -179,6 +179,57 @@
       "Spell cast, mew~",
       "My spellbook came with a lockfile.",
       "I banish this bug with one boop."
+    ],
+    "spin": [
+      "Wheee!",
+      "Tail in orbit.",
+      "One more twirl?",
+      "Watch my landing.",
+      "Still got it!",
+      "Round I go!",
+      "I think my tail lapped me.",
+      "The room can stop spinning now."
+    ],
+    "wave": [
+      "Hiya!",
+      "Paw up!",
+      "Hello down there.",
+      "Oh, you're back!",
+      "Little wave, big hello.",
+      "Mew to you!",
+      "I saved you a sunny spot.",
+      "Can you see my toe beans?"
+    ],
+    "wrench": [
+      "One more turn."
+    ],
+    "notes": [
+      "That goes in the margin."
+    ],
+    "brainstorm": [
+      "Aha! It clicks."
+    ],
+    "dangling": [
+      "Hey, where did the floor go?"
+    ],
+    "eat_tokens": [
+      "Crunchy context!"
+    ],
+    "edge_peek": [
+      "Tap tap. You there?"
+    ],
+    "holo_desk": [
+      "Air keyboard. Real typos.",
+      "Paws on the projected keys!",
+      "This desk fits in my pocket."
+    ],
+    "holo_panels": [
+      "Swipe left for more logs.",
+      "Who opened twelve panels?",
+      "Where did that window float off to?"
+    ],
+    "pout_turn": [
+      "I’m looking this way on purpose."
     ]
   },
   "ambient": [
@@ -194,5 +245,9 @@
     "I put your cursor in time-out.",
     "Your lap has excellent Wi-Fi.",
     "The sunbeam moved. This is a crisis."
-  ]
+  ],
+  "pout": {
+    "work": "Hmph! You made me lose my place!",
+    "idle": "Hmph! Stop poking me, you'll mess up my hair!"
+  }
 }

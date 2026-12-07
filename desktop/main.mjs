@@ -1,32 +1,44 @@
-import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, screen } from 'electron';
-import { readFileSync } from 'node:fs';
+import { BrowserWindow, Menu, Tray, app, globalShortcut, ipcMain, nativeImage, screen } from 'electron';
+import { readFileSync, watchFile } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeJson } from '../scripts/runtime-paths.mjs';
-import { createActionPlayback } from './action-playback.mjs';
+import {
+  desktopMask, desktopPidPath, desktopQuitPath, desktopScales, desktopToyPath, displayKeys, desktopSettingsPath as preferencesPath,
+  isDesktopSide, readJson, readUnifiedConfig, setUnifiedConfig, watchUnifiedConfig, writeJson
+} from '../scripts/runtime-paths.mjs';
+import { clearDesktopRecord, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { createCompactionTracker } from '../scripts/context-engine.mjs';
+import { contextTokenCount } from '../scripts/context-display.mjs';
+import { createActionPlayback, createTokenReward, dragAction } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
-import { hitsInteractiveRegion, scaleHitRect } from './hit-test.mjs';
+import { hitsInteractiveRegion } from './hit-test.mjs';
+import { baseSize, desktopAnchorPoint, petNearHorizontalEdge, placeDesktopWindow, sidebarWidth } from './layout.mjs';
 import { createLogger } from './logger.mjs';
-import { characterPack, createAntigravityAdapter, preferencesPath } from './adapters/antigravity.mjs';
+import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
 import { formatQuotaReport } from './quota.mjs';
+import { bubbleDurationMs, createEventBubbles, createPetPokes, createSleepTaps, createToyPlay, isWorking, minBubbleDisplayMs } from '../sidecars/gemini_chan/interactions.mjs';
+import { actionLabel, languages, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
+import { createClipPlayback, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
+import { completionCue, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
+import { quotaEntries } from '../sidecars/gemini_chan/quota.mjs';
 
 const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
-const baseSize = { width: 560, height: 300 };
-const sides = [['Left (Default)', 'left'], ['Right', 'right']];
-const sizes = [
-  ['Compact (80%)', 0.8], ['Normal (100%)', 1], ['Large (120%)', 1.2]
-];
+const visibilityShortcut = 'CommandOrControl+Shift+G';
+const sides = [['Left', 'left'], ['Right', 'right']];
+const sizeLabels = ['Small (60%)', 'Compact (80%)', 'Normal (100%)', 'Large (120%)', 'Extra Large (140%)'];
 const groups = [
   ['Work States', 'work'], ['Reactions & Specials', 'reaction'], ['Chill & Vibes', 'vibe']
 ];
 
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (x11) app.commandLine.appendSwitch('ozone-platform', 'x11');
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on('uncaughtExceptionMonitor', (error, origin) => log(origin, error));
+  process.on('SIGTERM', () => app.quit());
   app.whenReady().then(start).catch(error => {
     log('Desktop pet failed to start', error);
     console.error('Desktop pet failed to start:', error);
@@ -35,6 +47,11 @@ else {
 }
 
 async function start() {
+  let presentation = readUnifiedConfig();
+  if (!desktopMask(presentation)) {
+    app.quit();
+    return;
+  }
   const character = loadCharacter(characterPack, log);
   const source = createAntigravityAdapter(character);
   const actions = new Map(character.actions.map(action => [action.id, action]));
@@ -44,29 +61,52 @@ async function start() {
     if (error.code !== 'ENOENT') log('Could not read desktop settings', error);
   }
   const settings = {
-    lockAction: saved?.lockAction === true,
-    pinned: saved?.lockAction === true && actions.has(saved.pinned) ? saved.pinned : null,
-    scale: sizes.some(([, scale]) => scale === saved?.scale) ? saved.scale : 1,
-    side: saved?.side === 'right' ? 'right' : 'left'
+    lockAction: !presentation.autoMode,
+    pinned: presentation.autoMode ? null : presentation.pinned ?? source.idleAction,
+    scale: presentation.scale,
+    side: presentation.side,
+    alwaysOnTop: presentation.alwaysOnTop,
+    quietBubbles: presentation.quietBubbles,
+    showBubble: presentation.showBubble
   };
-  const playback = createActionPlayback(settings);
-  for (const [key, fallback] of Object.entries({
-    alwaysOnTop: true, ambientChatter: true, showBubble: true, showQuotaRing: true, sfxEnabled: false
-  })) settings[key] = typeof saved?.[key] === 'boolean' ? saved[key] : fallback;
+  let quotaSelection = presentation.quotaSelection;
+  let configMonitor;
+  let lastToyRequest;
+  let lastCompletion;
+  const playback = createActionPlayback(settings, Date.now, { actions: character.actions });
+  let eventBubble = createEventBubbles();
+  let visibleConversation;
+  const petPokes = createPetPokes();
+  const clips = createClipPlayback();
+  const toy = createToyPlay();
+  const sleepTaps = createSleepTaps();
+  const trackCompaction = createCompactionTracker();
+  const tokenReward = createTokenReward();
+  let compactionUntil = 0;
+  let finishedReset;
+  let finishedError;
+  let pendingFeeding = false;
+  let compaction;
   let position = Number.isInteger(saved?.position?.x) && Number.isInteger(saved.position.y)
     ? saved.position : null;
+  let layoutSide = isDesktopSide(saved?.positionSide) ? saved.positionSide : settings.side;
+  let nearEdge = false;
   let drag;
   let patCount = 0;
+  let sleepyTapCount = 0;
   let current;
   let currentQuote;
+  let quoteReadyAt = 0;
+  let quotaRowsKey;
+  let quotaRows;
   let tray;
   let trayMenuKey;
   let updateTimer;
+  const instance = { pid: process.pid, startedAt: Date.now() };
   let exiting = false;
   let rects = [];
   let windowScale;
   let ignoringMouse;
-  let shapeKey;
 
   const window = new BrowserWindow({
     ...baseSize, title: character.name, icon: character.logoPath,
@@ -110,36 +150,36 @@ async function start() {
     ignoringMouse = value;
   }
 
-  function syncInput() {
-    if (window.isDestroyed()) return;
-    if (x11) {
-      if (!drag && !rects.length) {
-        setMouseIgnored(true);
-        return;
-      }
-      const shape = drag ? [] : rects.map(rect => scaleHitRect(rect, windowScale ?? 1));
-      setMouseIgnored(false);
-      const key = JSON.stringify(shape);
-      if (key !== shapeKey) {
-        window.setShape(shape);
-        shapeKey = key;
-      }
-    } else if (!drag && window.isVisible() && position) {
-      setMouseIgnored(!hitsInteractiveRegion(screen.getCursorScreenPoint(), position, windowScale, rects));
+  function syncInput(cursor) {
+    if (!window.isDestroyed() && !drag && window.isVisible() && position) {
+      setMouseIgnored(!hitsInteractiveRegion(cursor ?? screen.getCursorScreenPoint(), position, windowScale, rects));
     }
   }
 
-  function place(target = position, display) {
+  function pushCursor(cursor) {
+    if (current?.toy !== 'feather' || !position || !window.isVisible() || page.isCrashed()) return;
+    cursor ??= screen.getCursorScreenPoint();
+    page.send('pet:cursor', {
+      x: (cursor.x - position.x) / windowScale,
+      y: (cursor.y - position.y) / windowScale
+    });
+  }
+
+  function pollInput() {
+    if (window.isDestroyed() || !window.isVisible() || drag) return;
+    const cursor = screen.getCursorScreenPoint();
+    syncInput(cursor);
+    if (current?.toy === 'feather') pushCursor(cursor);
+  }
+
+  function place(target = position, display, fromSide = layoutSide, fromScale = windowScale) {
     display ??= target
-      ? screen.getDisplayMatching({ ...target, ...baseSize })
+      ? screen.getDisplayNearestPoint(desktopAnchorPoint(target, fromSide, fromScale ?? settings.scale, presentation))
       : screen.getPrimaryDisplay();
-    const area = display.workArea;
-    const scale = Math.min(settings.scale, area.width / baseSize.width, area.height / baseSize.height);
-    const width = Math.round(baseSize.width * scale);
-    const height = Math.round(baseSize.height * scale);
-    const x = Math.min(Math.max(target?.x ?? area.x + area.width - width - 18, area.x), area.x + area.width - width);
-    const y = Math.min(Math.max(target?.y ?? area.y + area.height - height - 18, area.y), area.y + area.height - height);
+    const { x, y, scale, width, height, side } = placeDesktopWindow(target, display.workArea, presentation, fromSide, fromScale);
     window.setBounds({ x, y, width, height });
+    const changedSide = layoutSide !== side;
+    layoutSide = side;
     if (windowScale !== scale) {
       page.setZoomFactor(scale);
       windowScale = scale;
@@ -147,79 +187,231 @@ async function start() {
     }
     const [actualX, actualY] = window.getPosition();
     position = { x: actualX, y: actualY };
-    if (x11 && !drag) syncInput();
+    nearEdge = petNearHorizontalEdge(position, layoutSide, windowScale, presentation, display.workArea);
+    syncInput();
+    return changedSide;
   }
 
   function save() {
-    try { writeJson(preferencesPath, { ...settings, position }); }
+    try {
+      writeJson(preferencesPath, { position, positionSide: layoutSide });
+    }
     catch (error) { log('Could not save desktop settings', error); }
   }
 
-  function update({ interactive = false } = {}) {
-    if (window.isDestroyed() || page.isCrashed()) return;
-    const snapshot = source.snapshot(settings.ambientChatter);
-    const id = playback.resolve(snapshot, source.petAction);
+  function syncConfig(force) {
+    const previous = presentation;
+    presentation = configMonitor?.read(force) ?? readUnifiedConfig();
+    if (previous.revision === presentation.revision) return;
+    if (previous.language !== presentation.language || !presentation.showPet ||
+        (!presentation.showBubble && !currentQuote?.interactive)) currentQuote = undefined;
+    if (previous.showPet && !presentation.showPet) toy.select(null);
+    if (previous.side !== presentation.side || previous.scale !== presentation.scale ||
+        displayKeys.some(key => previous[key] !== presentation[key])) {
+      settings.side = presentation.side;
+      settings.scale = presentation.scale;
+      place();
+    }
+    if (previous.autoMode !== presentation.autoMode || previous.pinned !== presentation.pinned) {
+      clips.cancel(Date.now());
+      playback.setLocked(!presentation.autoMode);
+      playback.select(presentation.autoMode ? null : presentation.pinned ?? source.idleAction);
+    }
+    if (settings.alwaysOnTop !== presentation.alwaysOnTop) {
+      settings.alwaysOnTop = presentation.alwaysOnTop;
+      setAlwaysOnTop();
+    }
+    settings.showBubble = presentation.showBubble;
+    settings.quietBubbles = presentation.quietBubbles;
+    quotaSelection = presentation.quotaSelection;
+  }
+
+  function syncToy() {
+    const request = readJson(desktopToyPath);
+    if (!request?.id || request.id === lastToyRequest) return;
+    lastToyRequest = request.id;
+    if (Date.now() - request.requestedAt >= 10_000 ||
+        ![null, 'feather', 'yarn'].includes(request.kind) ||
+        (request.kind && !presentation.showPet)) return;
+    toy.select(request.kind);
+    playback.interrupt();
+    source.interact();
+  }
+
+  function update({ interactive = false, forceConfig = false } = {}) {
+    if (exiting || window.isDestroyed() || page.isCrashed()) return;
+    syncConfig(forceConfig);
+    syncToy();
+    const { showPet, showQuotaRing, showContextRing: showContext, language, sfxEnabled, contextRingMode } = presentation;
+    // Desktop playback schedules its own idle actions while the adapter tracks work and quotas.
+    const snapshot = source.snapshot(false, quotaSelection, true);
+    const now = Date.now();
+    clips.expire(now);
+    const compressed = trackCompaction(snapshot.context);
+    if (snapshot.conversationId !== visibleConversation) {
+      pendingFeeding = false;
+      visibleConversation = snapshot.conversationId;
+      eventBubble = createEventBubbles();
+      sleepTaps.reset();
+      petPokes.reset();
+      lastCompletion = undefined;
+      if (currentQuote) currentQuote = undefined;
+    }
+    if (compaction && compaction.id !== snapshot.context?.conversationId) {
+      compaction = undefined;
+      compactionUntil = 0;
+    }
+    if (compressed && window.isVisible() && (showPet || showContext)) {
+      compaction = compressed;
+      compactionUntil = now + oneShotMs;
+      playSound('compaction');
+      if (showPet && settings.showBubble) sendQuote({
+        text: '-' + contextTokenCount(compressed.savedTokens) + ' ' + t(language, 'CTX') + ' ✦',
+        style: 'thought'
+      });
+    }
+    const error = snapshot.state === 'error';
+    const canPlay = showPet && window.isVisible() && !drag?.moving;
+    const canFeed = canPlay && !settings.lockAction && !playback.selected;
+    if (tokenReward(snapshot) && canFeed) pendingFeeding = true;
+    if (error) {
+      pendingFeeding = false;
+      petPokes.reset();
+    }
+    if (pendingFeeding && canFeed && !clips.active && !snapshot.hookOneShotToken) {
+      playback.select('eat_tokens', { oneShot: true });
+      pendingFeeding = false;
+    }
+    const consumed = snapshot.state === 'reset_hype' && snapshot.resetUntil === finishedReset ||
+      error && snapshot.errorUntil === finishedError;
+    const normalState = consumed ? { ...snapshot, state: 'idle', pose: 'idle' } : snapshot;
+    let normal = playback.resolve(normalState, { canIdle: canPlay && !toy.kind, nearEdge });
+    if (normal === 'sleeping' && snapshot.work) normal = snapshot.pose;
+    const work = snapshot.work || (playback.selected && isWorking(normal) ? normal : null);
+    const poke = petPokes.resolve(work, now);
+    const toyEligible = !work && !poke && !playback.selected && normal === 'idle' && normalState.state === 'idle';
+    const playingToy = toy.playbackToken !== undefined && clips.active?.key === toy.playbackToken;
+    const toyAction = playingToy ? clips.active.id : toy.resolve(toyEligible ? 'idle' : 'busy', now);
+    let candidate;
+    if (canPlay && error && !consumed && (!settings.lockAction || clips.active)) {
+      const until = snapshot.errorUntil;
+      candidate = { id: 'error', key: 'error:' + until, complete: () => { finishedError = until; } };
+    } else if (canPlay && !error) {
+      if (poke) {
+        candidate = { id: poke.id, key: poke.token, complete: () => petPokes.finish(poke.token) };
+      } else if (toyAction) {
+        const token = toy.playbackToken;
+        candidate = { id: toyAction, key: token, complete: at => toy.finish(token, at) };
+      } else if (playback.oneShotToken !== undefined) {
+        const token = playback.oneShotToken;
+        candidate = { id: normal, key: token, complete: () => {
+          if (!playback.finishOneShot(token)) source.finishOneShot(token);
+        } };
+      } else if (normal === 'reset_hype' && snapshot.resetUntil > now && !playback.selected) {
+        const reset = snapshot.resetUntil;
+        candidate = { id: normal, key: 'reset:' + reset, complete: () => { finishedReset = reset; } };
+      } else if (now < compactionUntil && !playback.selected && normal !== 'sleeping') {
+        const celebration = compaction;
+        candidate = { id: 'magic', key: celebration, complete: () => {
+          if (compaction === celebration) compactionUntil = 0;
+        } };
+      }
+    }
+    const clip = clips.resolve(candidate, now, {
+      interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
+        drag?.character && drag.moving ||
+        poke?.id === 'pout_turn' && ['sweat', 'petting'].includes(clips.active?.id)
+    });
+    const toyState = toyEligible && !clip ? 'idle' : 'busy';
+    const id = dragAction(drag, clip?.id ?? (candidate?.id === normal ? 'idle' : normal));
     const action = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
-    const next = { action, side: settings.side, showBubble: settings.showBubble, ambientChatter: settings.ambientChatter,
-      sfxEnabled: settings.sfxEnabled, patCount,
-      quotaFraction: settings.showQuotaRing ? snapshot.primaryPool?.fraction : undefined };
-    const actionChanged = current?.action !== action;
-    const needsQuote = actionChanged || !current.showBubble;
-    if (actionChanged || current.side !== next.side || current.showBubble !== next.showBubble ||
-        current.ambientChatter !== next.ambientChatter || current.sfxEnabled !== next.sfxEnabled ||
-        current.patCount !== next.patCount || current.quotaFraction !== next.quotaFraction) {
+    const rows = formatQuotaReport(snapshot.quota);
+    const rowsKey = JSON.stringify(rows);
+    if (rowsKey !== quotaRowsKey) {
+      quotaRowsKey = rowsKey;
+      quotaRows = rows;
+    }
+    const next = { action, side: layoutSide, conversationId: visibleConversation, showBubble: settings.showBubble,
+      showPet, showQuotaRing, language, sfxEnabled, patCount, sleepyTapCount, compaction,
+      playbackToken: clip?.token,
+      quotaFraction: snapshot.primaryPool?.fraction,
+      quotaLabel: snapshot.primaryPool?.name ?? quotaEntries.find(entry => entry.id === quotaSelection)?.name, quotaRows,
+      showContext, contextRingMode, context: showContext ? snapshot.context : null,
+      toy: showPet && !drag && (toyEligible || playingToy && !error) ? toy.kind : null,
+      toyBurst: toy.burst };
+    if (!current || Object.keys(next).some(key => current[key] !== next[key])) {
       page.send('pet:update', next);
       current = next;
     }
-    if (next.showBubble && !interactive) {
-      if (snapshot.quotaAlert) sendQuote({ text: snapshot.quotaAlert, style: action.bubbleStyle });
-      else if (needsQuote) showQuote();
+    const completion = completionCue(snapshot.state, snapshot.state === 'reset_hype'
+      ? snapshot.resetUntil : snapshot.eventId, !!snapshot.hookOneShotToken);
+    if (lastCompletion !== undefined && completion && completion !== lastCompletion) playSound('done');
+    lastCompletion = completion;
+    if (window.isVisible()) {
+      const feeding = id === 'eat_tokens' && next.playbackToken !== undefined;
+      const announcement = eventBubble({
+        ...snapshot, idleEligible: !drag && !toy.kind && !playback.selected && normal !== 'petting'
+      }, now, settings.quietBubbles, {
+        enabled: next.showPet && next.showBubble,
+        ready: !feeding && !poke?.token && !interactive && now >= quoteReadyAt
+      });
+      if (announcement) {
+        const eventAction = actions.get(announcement.id);
+        sendQuote({ text: announcement.text ?? source.pickQuote(announcement.id, announcement.ambient, language),
+          style: eventAction?.bubbleStyle });
+      }
     }
     if (tray && x11) {
-      const key = JSON.stringify([settings, playback.selected, window.isVisible()]);
+      const key = JSON.stringify([settings, presentation, quotaSelection, playback.selected, toy.kind, window.isVisible()]);
       if (key !== trayMenuKey) {
         tray.setContextMenu(buildMenu());
         trayMenuKey = key;
       }
     }
-    return snapshot;
+    return { ...snapshot, work, toyState };
   }
 
   function sendQuote(quote) {
-    currentQuote = quote;
-    page.send('pet:quote', quote);
+    if (!presentation.showPet || !quote.text) return;
+    const now = Date.now();
+    quoteReadyAt = now + minBubbleDisplayMs;
+    currentQuote = { ...quote, expiresAt: now + bubbleDurationMs };
+    page.send('pet:quote', currentQuote);
   }
 
-  function showQuote(interactive = false) {
-    const { id, bubbleStyle } = current.action;
-    sendQuote({ text: source.pickQuote(id, settings.ambientChatter), style: bubbleStyle, interactive });
-  }
-
-  function nextQuote() {
+  function selectToy(kind) {
+    if (kind && !presentation.showPet) return;
+    toy.select(kind);
+    playback.interrupt();
     source.interact();
-    if (update({ interactive: true }) && settings.showBubble) showQuote(true);
+    update();
   }
 
   function selectAction(id) {
-    playback.select(id);
+    if (actions.get(id)?.oneShot !== true && (id === null || settings.lockAction)) {
+      if (!setUnifiedConfig({ autoMode: id === null, pinned: id })) return;
+    }
+    clips.cancel(Date.now());
+    petPokes.reset();
+    playback.select(id, { oneShot: actions.get(id)?.oneShot });
     source.interact();
-    save();
-    update();
+    update({ forceConfig: true });
+    const sound = soundForAction(id);
+    if (sound) playSound(sound);
   }
 
-  function toggle(key, value) {
-    if (key === 'lockAction') playback.setLocked(value);
-    else settings[key] = value;
-    if (key === 'alwaysOnTop') setAlwaysOnTop();
-    save();
-    update();
+  function playSound(scene) {
+    if (presentation.sfxEnabled) page.send('pet:chime', scene);
   }
 
-  function changeSize(scale) {
-    settings.scale = scale;
-    place();
-    save();
-    update();
+  function changePresentation(key, value) {
+    try {
+      if (!setUnifiedConfig({ [key]: value })) return;
+      const config = readUnifiedConfig();
+      if (!desktopMask(config)) writeJson(desktopQuitPath, instance);
+      update({ forceConfig: true });
+      if (key === 'sfxEnabled' && value) playSound('pet');
+    } catch (error) { log('Could not save shared preferences', error); }
   }
 
   function toggleVisibility() {
@@ -233,36 +425,74 @@ async function start() {
   }
 
   function buildMenu() {
+    const prefs = readUnifiedConfig();
     const selected = playback.selected;
-    const checkbox = (label, key) => ({
-      label, type: 'checkbox', checked: settings[key], click: item => toggle(key, item.checked)
+    const { language } = prefs;
+    const label = key => t(language, key);
+    const shared = (key, setting) => ({
+      label: label(key), type: 'checkbox', checked: prefs[setting],
+      click: item => changePresentation(setting, item.checked)
     });
     return Menu.buildFromTemplate([
-      { label: source.followLabel, type: 'checkbox', checked: selected === null,
+      { label: label(source.followLabel), type: 'checkbox', checked: selected === null,
         click: () => selectAction(null) },
-      checkbox('Lock Selected Action', 'lockAction'),
-      ...groups.map(([label, group]) => ({
-        label,
+      { label: label('Lock Selected Action'), type: 'checkbox', checked: settings.lockAction,
+        click: item => {
+          const selectedAction = actions.get(selected);
+          const pinned = item.checked ? selectedAction && !selectedAction.oneShot ? selected : source.idleAction : null;
+          if (setUnifiedConfig({ autoMode: !item.checked, pinned })) update({ forceConfig: true });
+        } },
+      ...groups.map(([key, group]) => ({
+        label: label(key),
         submenu: character.actions.filter(action => action.group === group).map(action => ({
-          label: action.label, type: 'checkbox', checked: selected === action.id,
+          label: actionLabel(language, action), type: 'checkbox', checked: selected === action.id,
           click: () => selectAction(action.id)
         }))
       })),
       { type: 'separator' },
-      checkbox('Show Quota Ring', 'showQuotaRing'),
-      checkbox('Always on Top', 'alwaysOnTop'),
-      checkbox('Ambient Chatter', 'ambientChatter'),
-      checkbox('Show Comic Bubble', 'showBubble'),
-      checkbox('Sound Effects', 'sfxEnabled'),
-      { label: 'Layout Side', submenu: sides.map(([label, side]) => ({
-        label, type: 'radio', checked: settings.side === side, click: () => toggle('side', side)
+      { label: label('Feed Tokens'), enabled: prefs.showPet, click: () => {
+        if (update({ interactive: true })?.state === 'error') return;
+        selectAction('eat_tokens');
+        if (current?.action.id === 'eat_tokens' && settings.showBubble) {
+          sendQuote({ text: source.pickQuote('eat_tokens', false, language), style: 'love', interactive: true });
+        }
+      } },
+      shared('Show Pet', 'showPet'),
+      shared('Show Quota Ring', 'showQuotaRing'),
+      shared('Show Context Ring', 'showContextRing'),
+      { label: label('Quota Ring'), submenu: quotaEntries.map(({ id, name }) => ({
+        label: quotaName(language, name), type: 'radio', checked: prefs.quotaSelection === id,
+        click: () => changePresentation('quotaSelection', id)
       })) },
-      { label: 'Size', submenu: sizes.map(([label, scale]) => ({
-        label, type: 'radio', checked: settings.scale === scale, click: () => changeSize(scale)
+      { label: label('Context Ring Readout'), submenu: [['Percentage', 'percent'], ['Tokens', 'tokens']].map(([key, mode]) => ({
+        label: label(key), type: 'radio', checked: prefs.contextRingMode === mode,
+        click: () => changePresentation('contextRingMode', mode)
       })) },
-      { label: window.isVisible() ? 'Hide Pet' : 'Show Pet', click: toggleVisibility },
+      shared('Always on Top', 'alwaysOnTop'),
+      shared('Quiet Bubbles', 'quietBubbles'),
+      { label: label('Play Toy'), enabled: prefs.showPet, submenu: [
+        { label: label('Feather Wand'), type: 'radio', checked: toy.kind === 'feather', click: () => selectToy('feather') },
+        { label: label('Yarn Ball'), type: 'radio', checked: toy.kind === 'yarn', click: () => selectToy('yarn') },
+        { type: 'separator' },
+        { label: label('Put Away'), enabled: Boolean(toy.kind), click: () => selectToy(null) }
+      ] },
+      shared('Automatic Bubbles', 'showBubble'),
+      shared('Sound Effects', 'sfxEnabled'),
+      { label: label('Language'), submenu: Object.entries(languages).map(([id, name]) => ({
+        label: name, type: 'radio', checked: id === language, click: () => changePresentation('language', id)
+      })) },
+      { label: label('Layout Side'), submenu: sides.map(([key, side]) => ({
+        label: label(key), type: 'radio', checked: prefs.side === side,
+        click: () => changePresentation('side', side)
+      })) },
+      { label: label('Size'), submenu: desktopScales.map((scale, index) => ({
+        label: label(sizeLabels[index]), type: 'radio', checked: prefs.scale === scale,
+        click: () => changePresentation('scale', scale)
+      })) },
+      { label: label(window.isVisible() ? 'Hide Desktop Window' : 'Show Desktop Window'),
+        accelerator: visibilityShortcut, click: toggleVisibility },
       { type: 'separator' },
-      { label: 'Quit', click: () => app.quit() }
+      { label: label('Quit'), click: () => app.quit() }
     ]);
   }
 
@@ -271,17 +501,25 @@ async function start() {
     const cursor = screen.getCursorScreenPoint();
     const dx = cursor.x - drag.cursor.x;
     const dy = cursor.y - drag.cursor.y;
-    drag.moving ||= Math.hypot(dx, dy) >= 5;
-    if (drag.moving) place({
-      x: drag.position.x + dx, y: drag.position.y + dy
-    }, screen.getDisplayNearestPoint(cursor));
+    const started = !drag.moving && Math.hypot(dx, dy) >= 5;
+    drag.moving ||= started;
+    if (drag.moving) {
+      const changedSide = place({
+        x: drag.position.x + dx, y: drag.position.y + dy
+      }, screen.getDisplayNearestPoint(cursor), drag.side, drag.scale);
+      if (started || changedSide) update({ interactive: true });
+    }
   }
 
   function endDrag() {
     const moved = drag?.moving;
-    if (moved) save();
+    if (moved) {
+      if (drag.before !== 'sleeping') source.interact();
+      save();
+    }
     drag = null;
     syncInput();
+    if (moved) update({ interactive: true });
     return Boolean(moved);
   }
 
@@ -294,41 +532,75 @@ async function start() {
 
   handle('pet:init', () => {
     update();
-    return { ...current, name: character.name, actions: character.actions,
-      quote: settings.showBubble ? currentQuote : undefined, sfxEnabled: settings.sfxEnabled };
+    return { ...current, name: character.name, actions: character.actions, sidebarWidth,
+      quote: currentQuote?.expiresAt > Date.now() ? currentQuote : undefined };
   });
   listen('pet:headpat', () => {
+    const snapshot = update({ interactive: true });
+    if (!snapshot || !presentation.showPet) return;
+    if (current?.action.id === 'sleeping' && !sleepTaps.tap(Date.now())) {
+      sleepyTapCount++;
+      update({ interactive: true });
+      sendQuote({ text: source.pickQuote('sleeping', false, presentation.language), style: 'thought', interactive: true, dream: true });
+      return;
+    }
     source.interact();
+    const language = presentation.language;
+    const reaction = petPokes.react(snapshot.work, Date.now(), language);
+    if (!reaction) return;
+    if (reaction.id !== 'petting') {
+      const text = reaction.reason ? (character.quoteBooks[language] ?? character.quoteBooks.en).pout[reaction.reason]
+        : reaction.text;
+      update({ interactive: true });
+      if (text) sendQuote({ text, style: 'burst', interactive: true });
+      playSound('poke');
+      return;
+    }
     playback.headpat();
     patCount++;
-    if (update({ interactive: true }) && settings.showBubble) showQuote(true);
-    if (settings.sfxEnabled) page.send('pet:chime');
+    update({ interactive: true });
+    sendQuote({ text: source.pickQuote(source.petAction, false, presentation.language),
+      style: 'love', interactive: true });
+    playSound('pet');
   });
-  listen('pet:next-quote', nextQuote);
-  listen('pet:ambient-quote', () => {
-    if (settings.showBubble && settings.ambientChatter) showQuote();
+  listen('pet:one-shot-ended', token => {
+    if (clips.finish(token, Date.now())) update();
   });
-  listen('pet:report-quota', () => {
-    if (!settings.showQuotaRing) return;
+  listen('pet:toy-near', manual => {
     const snapshot = update({ interactive: true });
-    if (!snapshot) return;
-    sendQuote({ rows: formatQuotaReport(snapshot.quota), style: 'speech', interactive: true });
+    if (!snapshot || !window.isVisible() || drag || !presentation.showPet) return;
+    const reaction = toy.approach(snapshot.toyState, Date.now(), manual === true, presentation.language);
+    if (!reaction) return;
+    update({ interactive: true });
+    if (toy.kind === 'feather') playSound('bell');
+    if (reaction.text) {
+      sendQuote({ text: reaction.text, style: 'love', interactive: true });
+      if (toy.kind === 'yarn') playSound('pet');
+    }
+  });
+  listen('pet:toy-away', () => selectToy(null));
+  listen('pet:report-quota', () => {
+    if (!presentation.showQuotaRing) return;
     try { source.refreshQuotas(); }
     catch (error) { log('Could not request quota refresh', error); }
   });
-  listen('pet:menu', () => buildMenu().popup({ window }));
+  listen('pet:menu', () => {
+    buildMenu().popup({ window });
+  });
   listen('pet:hit-regions', regions => {
-    if (!Array.isArray(regions) || regions.length > 3 || !regions.every(rect =>
+    if (!Array.isArray(regions) || regions.length > 6 || !regions.every(rect =>
       rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) &&
-      rect.width > 0 && rect.height > 0)) return;
+      rect.width > 0 && rect.height > 0 &&
+      (rect.circle === undefined || rect.circle === true) &&
+      (rect.cornerRadius === undefined || (Number.isFinite(rect.cornerRadius) && rect.cornerRadius >= 0)))) return;
     rects = regions;
     syncInput();
   });
-  listen('pet:drag-start', () => {
+  listen('pet:drag-start', character => {
     const [x, y] = window.getPosition();
-    drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false };
+    drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false,
+      side: layoutSide, scale: windowScale, character: character === true, before: current?.action.id };
     setMouseIgnored(false);
-    if (x11) syncInput();
   });
   listen('pet:drag-move', moveDrag);
   listen('pet:drag-cancel', endDrag);
@@ -343,11 +615,14 @@ async function start() {
   };
   app.on('activate', restore);
   app.on('second-instance', restore);
-  const inputTimer = x11 ? undefined : setInterval(syncInput, 15);
+  const inputTimer = setInterval(pollInput, 15);
+  const stopWatchdog = watchDesktopParent(process.env.GEMINI_CHAN_HOST_PID, () => app.quit());
   app.on('before-quit', () => {
     exiting = true;
+    globalShortcut.unregisterAll();
     clearInterval(updateTimer);
     clearInterval(inputTimer);
+    stopWatchdog?.();
     save();
   });
   window.on('close', event => {
@@ -359,9 +634,10 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
   });
+  window.on('show', () => syncInput());
   window.on('hide', () => {
     endDrag();
-    if (!x11) setMouseIgnored(true);
+    setMouseIgnored(true);
   });
 
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
@@ -394,6 +670,37 @@ async function start() {
   log('Desktop pet started', { platform: process.platform, scale: windowScale, position });
   window.showInactive();
   syncInput();
+  configMonitor = watchUnifiedConfig(() => update());
   update();
-  updateTimer = setInterval(update, 350);
+  updateTimer = setInterval(update, 300);
+  const toyWatcher = watchFile(desktopToyPath, { interval: 100, persistent: false }, () => update());
+  app.once('before-quit', () => {
+    configMonitor.close();
+    toyWatcher.stop();
+  });
+
+  try {
+    if (!globalShortcut.register(visibilityShortcut, toggleVisibility)) {
+      console.warn('Desktop pet shortcut unavailable:', visibilityShortcut);
+      log('Desktop pet shortcut unavailable', visibilityShortcut);
+    }
+  } catch (error) {
+    console.warn('Could not register desktop pet shortcut:', error);
+    log('Could not register desktop pet shortcut', error);
+  }
+
+  try {
+    writeJson(desktopPidPath, instance);
+    const quitTimer = setInterval(() => {
+      if (sameDesktopInstance(readJson(desktopQuitPath), instance)) app.quit();
+    }, 200).unref();
+    const cleanup = () => {
+      clearInterval(quitTimer);
+      clearDesktopRecord(desktopPidPath, instance);
+      clearDesktopRecord(desktopQuitPath, instance);
+    };
+    process.once('exit', cleanup);
+  } catch (error) {
+    log('Could not publish desktop pet status', error);
+  }
 }

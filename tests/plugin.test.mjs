@@ -1,20 +1,36 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createIdleCycle } from '../sidecars/gemini_chan/idle.mjs';
-import { createQuotePicker, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
-import { countRunning, emptyQuota, parseQuota, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
+import { runInNewContext } from 'node:vm';
+import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../scripts/context-display.mjs';
+import { createPoseScheduler, leasedWork, minPoseDwellMs, workLeaseMs, workToIdleHoldMs } from '../scripts/pose-scheduler.mjs';
+import { createCompactionTracker, createContextEngine, findAppDataDirs } from '../scripts/context-engine.mjs';
+import { createContextReader, parseContext } from '../sidecars/gemini_chan/context.mjs';
+import { createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
+import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
+import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
+import { clearDesktopRecord, createDesktopController, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
+  reportVisibleConversation, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, writeJson } from '../scripts/runtime-paths.mjs';
+import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
+import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
+import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
+import { countRunning, emptyQuota, parseQuota, quotaPool, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
-import { createActionPlayback } from '../desktop/action-playback.mjs';
+import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction } from '../desktop/action-playback.mjs';
+import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
-import { hitsInteractiveRegion, measureVisibleHitRegions } from '../desktop/hit-test.mjs';
+import { hitsInteractiveRegion, measureVisibleHitRegions, windowHitShape } from '../desktop/hit-test.mjs';
+import { bindRingPopover, contextRingReadout } from '../desktop/ring-popover.mjs';
+import { characterHitRegion, desktopWindowSize, petNearHorizontalEdge, placeDesktopWindow, positionForSideChange, sidebarWidth } from '../desktop/layout.mjs';
 import { createLogger } from '../desktop/logger.mjs';
-import { formatQuotaReport, primaryQuotaPool, trackQuotaStep } from '../desktop/quota.mjs';
+import { formatQuotaReport, trackQuotaStep } from '../desktop/quota.mjs';
 import { createQuoteThrottle, minDisplayMs } from '../desktop/quote-throttle.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -34,12 +50,521 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
 
   const sidecar = read('sidecars/gemini_chan/sidecar.json');
   assert.equal(sidecar.command, 'node');
-  assert.deepEqual(sidecar.args, ['main.mjs']);
+  assert.deepEqual(sidecar.args, ['--disable-warning=ExperimentalWarning', 'main.mjs']);
   assert.equal(sidecar.has_web_ui, true);
   assert.equal(sidecar.agent_permissions.allows_user_interactions, false);
   assert.deepEqual(sidecar.ui_config.views, [
     { path: '/', entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', title: 'Gemini-chan' }
   ]);
+});
+
+test('desktop compensates the character anchor in both directions at each window scale', () => {
+  const left = { x: -320, y: 75 };
+  for (const scale of [...desktopScales, 0.65]) {
+    const right = positionForSideChange(left, 'right', scale);
+    assert.equal(right.x, left.x + Math.round(250 * scale));
+    assert.equal(right.y, left.y);
+    assert.ok(Math.abs(right.x - (left.x + sidebarWidth * scale)) <= 0.5);
+    assert.deepEqual(positionForSideChange(right, 'left', scale), left);
+  }
+});
+
+test('all five desktop sizes appear in the drawer and size the window and its zoom together', () => {
+  assert.deepEqual(desktopScales, [0.6, 0.8, 1, 1.2, 1.4]);
+  const html = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
+  const picker = html.match(/<select id="pref-scale">([\s\S]*?)<\/select>/)[1];
+  const options = [...picker.matchAll(/<option value="([\d.]+)" data-text="([^"]+)"/g)];
+  assert.deepEqual(options.map(option => Number(option[1])), desktopScales);
+  const main = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
+  assert.match(main, /submenu: desktopScales\.map/);
+  for (const [index, [, scale, label]] of options.entries()) {
+    assert.ok(main.includes("'" + label + "'"));
+    for (const language of ['zh', 'ja']) assert.notEqual(translate(language, label), label);
+    assert.deepEqual(desktopWindowSize(Number(scale), { width: 1024, height: 768 }), {
+      scale: Number(scale), width: 336 + index * 112, height: 192 + index * 64
+    });
+  }
+  assert.deepEqual(desktopWindowSize(1.4, { width: 756, height: 400 }), {
+    scale: 1.25, width: 700, height: 400
+  });
+});
+
+function runSidecarTest(t, script, { scopedHost = false, controlledClock = false, simulateWindows = false } = {}) {
+  const runtime = mkdtempSync(join(tmpdir(), 'gemini-side-'));
+  t.after(() => rmSync(runtime, { recursive: true }));
+  let pluginDir = root;
+  if (process.platform === 'win32' || simulateWindows) {
+    // Startup can rewrite hooks.json on Windows. Run it against a fixture.
+    pluginDir = join(runtime, 'plugin');
+    mkdirSync(pluginDir);
+    for (const entry of ['assets', 'desktop', 'hooks.json', 'scripts', 'sidecars']) {
+      cpSync(join(root, entry), join(pluginDir, entry), {
+        recursive: true, filter: path => basename(path) !== 'node_modules'
+      });
+    }
+  }
+  // The Antigravity host provides the SDK. Capture route registrations here
+  // so the test invokes the production handlers with a temporary data directory.
+  const sdk = `
+    export class SidecarApp {
+      config = globalThis.sidecarConfig;
+      page() {}
+      api(path, handler, method = 'POST') { globalThis.routes.set(method + ' ' + path, handler); }
+      async run() {}
+    }
+    export const Response = globalThis.Response;
+  `;
+  // Keep route tests independent of any real Electron installation.
+  const desktopController = `
+    export function createDesktopController() {
+      let running = false;
+      globalThis.desktopOperations = [];
+      return {
+        status: () => ({ available: true, running }),
+        async ensureRunning() {
+          globalThis.beforeDesktopStart?.();
+          globalThis.desktopOperations.push('start');
+          running = true;
+          return { running };
+        },
+        async ensureStopped() { globalThis.desktopOperations.push('stop'); running = false; return { running }; }
+      };
+    }
+  `;
+  const loader = `
+    export function resolve(name, context, next) {
+      if (name === '../../scripts/desktop-pet.mjs' && context.parentURL &&
+          new URL(context.parentURL).pathname.endsWith('/sidecars/gemini_chan/main.mjs')) {
+        return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(desktopController))}, shortCircuit: true };
+      }
+      if (name !== 'sidecar_sdk') return next(name, context);
+      return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(sdk))}, shortCircuit: true };
+    }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { register } from 'node:module';
+    import { desktopSettingsPath, readJson, readQuotaSelection, setQuotaSelection, writeJson } from './scripts/runtime-paths.mjs';
+    register(${JSON.stringify('data:text/javascript,' + encodeURIComponent(loader))});
+    globalThis.routes = new Map();
+    globalThis.sidecarConfig = {};
+    globalThis.advanceClock = 0;
+    if (${controlledClock}) {
+      const clock = Date.now;
+      Date.now = () => clock() + globalThis.advanceClock;
+    }
+    if (${simulateWindows}) Object.defineProperty(process, 'platform', { value: 'win32' });
+    await import('./sidecars/gemini_chan/main.mjs');
+    ${script}
+  `], {
+    cwd: pluginDir,
+    env: { ...process.env, HOME: runtime, USERPROFILE: runtime,
+      GEMINI_CHAN_DATA_DIR: runtime, ANTIGRAVITY_LS_ADDRESS: '',
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: scopedHost ? join(runtime, 'host', 'sidecar_data', 'gemini-chan') : '' },
+    encoding: 'utf8',
+    timeout: 5000
+  });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+}
+
+test('sidecar records its Node path and migrates Windows hooks once', t => {
+  runSidecarTest(t, `
+    const { readFileSync, statSync, utimesSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const nodePath = join(process.env.GEMINI_CHAN_DATA_DIR, 'node-path');
+    assert.equal(readFileSync(nodePath, 'utf8'), process.execPath + '\\n');
+    const hooks = readFileSync('hooks.json', 'utf8');
+    assert.doesNotMatch(hooks, /run-hook\\.sh/);
+    assert.equal(hooks.split('node ./scripts/hook-bridge.mjs').length - 1, 6);
+    utimesSync('hooks.json', 1, 1);
+    const migratedAt = statSync('hooks.json').mtimeMs;
+    await import('./sidecars/gemini_chan/main.mjs?restart');
+    assert.equal(readFileSync('hooks.json', 'utf8'), hooks);
+    assert.equal(statSync('hooks.json').mtimeMs, migratedAt);
+  `, { simulateWindows: true });
+});
+
+test('sidecar and desktop share layout and quota settings and reject unknown choices', t => {
+  runSidecarTest(t, `
+    const state = routes.get('GET /api/state');
+    const setSide = routes.get('POST /api/desktop-pet/side');
+    const desktop = { side: 'left', position: { x: 100, y: 90 }, scale: 1.2, showQuotaRing: false, quotaWindow: '7d' };
+    writeJson(desktopSettingsPath, desktop);
+    assert.equal(state().desktopSide, 'left');
+    assert.equal(state().display.scale, 1.2);
+    assert.equal(setSide({ side: 'right' }).desktopSide, 'right');
+    assert.deepEqual(readJson(desktopSettingsPath), desktop);
+    for (const side of [undefined, null, 'RIGHT', 'center', true]) {
+      assert.equal(setSide({ side }).status, 400);
+      assert.equal(state().desktopSide, 'right');
+    }
+    writeJson(desktopSettingsPath, { ...desktop, positionSide: 'left', side: 'invalid' });
+    assert.equal(state().desktopSide, 'right');
+    const selectQuota = routes.get('POST /api/quota/selection');
+    assert.equal(state().quotaSelection, 'gemini:weekly');
+    assert.deepEqual(state().quota.groups.map(({ name, rows }) => [name, rows.map(row => row.id)]), [
+      ['Gemini Models', ['gemini:weekly', 'gemini:5h']],
+      ['Claude and GPT models', ['claude:weekly', 'claude:5h']]
+    ]);
+    const choices = ['gemini:weekly', 'gemini:5h', 'claude:weekly', 'claude:5h'];
+    for (const id of choices) {
+      assert.equal(selectQuota({ id }).quotaSelection, id);
+      assert.equal(readQuotaSelection(), id);
+    }
+    for (const id of [undefined, 'weekly', 'other:5h', true]) {
+      assert.equal(selectQuota({ id }).status, 400);
+      assert.equal(state().quotaSelection, 'claude:5h');
+    }
+    assert.equal(setQuotaSelection('claude:weekly'), true);
+    assert.equal(state().quotaSelection, 'claude:weekly');
+    writeJson(desktopSettingsPath, { ...desktop, quotaWindow: '5h', scale: 1 });
+    assert.equal(state().quotaSelection, 'claude:weekly');
+    const select = routes.get('POST /api/action');
+    assert.equal(state().state, 'idle');
+    assert.equal(select({ action: 'sleeping' }).settings.autoMode, false);
+    assert.equal(state().pinned, 'sleeping');
+    assert.equal(select({ action: 'idle' }).state, 'idle');
+    assert.equal(state().settings.autoMode, false);
+    assert.equal(select({ action: 'auto' }).settings.autoMode, true);
+  `);
+});
+
+test('sidebar arbitrates query, host config, foreground lease, hook and mtime in order', t => {
+  runSidecarTest(t, `
+    const { mkdirSync, utimesSync, writeFileSync } = await import('node:fs');
+    const { spawnSync } = await import('node:child_process');
+    const { dirname, join } = await import('node:path');
+    const { createAntigravityAdapter } = await import('./desktop/adapters/antigravity.mjs');
+    const runtime = process.env.GEMINI_CHAN_DATA_DIR;
+    const activeFile = join(runtime, 'active-conversation.json');
+    const appData = join(runtime, 'host');
+    // The desktop must discover this path from the lease when it has no SDK env.
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    function transcript(id, usedTokens, mtime) {
+      const path = join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: usedTokens }));
+      utimesSync(path, mtime, mtime);
+    }
+    transcript('current-chat', 61500, 100);
+    transcript('previous-chat', 186000, 200);
+    const state = routes.get('GET /api/state');
+    const visible = routes.get('POST /api/conversation/visible');
+    const setSide = routes.get('POST /api/desktop-pet/side');
+    const start = Date.now();
+    let advance = 0;
+    const desktop = createAntigravityAdapter({ actions: [], quotes: {} }, { clock: () => Date.now() + advance });
+    const usage = () => desktop.snapshot(false).context.usedTokens;
+    const report = (conversationId, time, extra = {}) => visible({
+      conversationId, activatedAt: start + time, ...extra
+    }).context;
+    function hook(hookEventName, conversation_id) {
+      const result = spawnSync(process.execPath, ['scripts/hook-bridge.mjs'], {
+        input: JSON.stringify({ hookEventName, conversation_id }), encoding: 'utf8'
+      });
+      assert.equal(result.status, 0, result.stderr);
+    }
+
+    assert.equal(state().context.usedTokens, 186000);
+    assert.equal(usage(), 186000); // A fresh snapshot can locate the host before the first lease.
+    assert.equal(readJson(activeFile), null);
+    assert.equal(visible({ activatedAt: start }).context.usedTokens, 186000);
+    assert.equal(visible({ conversationId: null, activatedAt: start }).context.usedTokens, 186000);
+    assert.equal(readJson(activeFile), null);
+    assert.equal(report('previous-chat', 100).usedTokens, 186000);
+    assert.equal(report('current-chat', 200).usedTokens, 61500);
+    const current = readJson(activeFile);
+    assert.equal(current.appDataDir, appData);
+    assert.equal(usage(), 61500);
+    globalThis.sidecarConfig.conversationId = 'previous-chat';
+    assert.equal(state().context.usedTokens, 186000);
+    assert.equal(state({ conversationId: 'current-chat' }).context.usedTokens, 61500);
+    assert.equal(state({ explicitEmpty: 'true' }).context.isEmpty, true);
+    delete globalThis.sidecarConfig.conversationId;
+
+    assert.equal(state().context.usedTokens, 61500);
+    assert.equal(state({ conversationId: '../previous-chat' }).context.usedTokens, 61500);
+    assert.equal(setSide({ side: 'left', conversationId: 'previous-chat' }).context.usedTokens, 186000);
+    assert.equal(report('previous-chat', 100).usedTokens, 186000);
+    assert.equal(usage(), 61500);
+    assert.deepEqual(readJson(activeFile), current);
+
+    const blank = report(null, 400, { explicitEmpty: true });
+    assert.deepEqual(blank.details, ['0 / 512k (0.0%)']);
+    assert.equal(blank.isEmpty, true);
+    assert.equal(usage(), 0);
+    assert.equal(state({ conversationId: 'current-chat' }).context.usedTokens, 61500);
+    assert.equal(report('current-chat', 200).usedTokens, 61500);
+    assert.equal(readJson(activeFile).conversationId, null);
+
+    advance = 5000;
+    assert.equal(usage(), 186000);
+    advance = 0;
+    hook('PreToolUse', 'previous-chat');
+    assert.equal(usage(), 0);
+    assert.equal(report('unsent-chat', 500).usedTokens, 0);
+    assert.equal(report('current-chat', 600, { observedAt: start - 600000 }).usedTokens, 61500);
+    assert.equal(usage(), 61500);
+    advance = 5000;
+    assert.equal(usage(), 186000);
+    hook('Stop', 'current-chat');
+    assert.equal(readJson(join(runtime, 'state.json')).sessions['current-chat'].contextActivity.conversationId, 'current-chat');
+    assert.equal(usage(), 61500);
+  `, { scopedHost: true });
+});
+
+test('foreground lease uses server time and expires at five seconds even for a blank selection', t => {
+  const { runtime } = bridge(t);
+  const path = join(runtime, 'active-conversation.json');
+  const now = 20_000;
+  const hook = { conversationId: 'hook-chat', updatedAt: 100 };
+  assert.equal(readActiveConversation(path, null, now), undefined);
+  assert.equal(reportVisibleConversation({ conversationId: null, activatedAt: 1000 }, path, now), false);
+  assert.equal(readJson(path), null);
+  const blank = { conversationId: null, explicitEmpty: true, activatedAt: 1000, observedAt: -10_000 };
+  assert.equal(reportVisibleConversation(blank, path, now), true);
+  assert.equal(readJson(path).updatedAt, now);
+  assert.equal(readActiveConversation(path, hook, now + 4999), null);
+  assert.equal(readActiveConversation(path, hook, now + 5000), 'hook-chat');
+  assert.equal(readActiveConversation(path, null, now + 5000), undefined);
+  // The same client heartbeat can re-establish a lease after waking.
+  assert.equal(reportVisibleConversation(blank, path, now + 3600_000), true);
+  assert.equal(readJson(path).updatedAt, now + 3600_000);
+  const idReport = { conversationId: 'visible-chat', activatedAt: 2000, observedAt: 9_000_000 };
+  assert.equal(reportVisibleConversation(idReport, path, now + 3600_001), true);
+  assert.equal(readActiveConversation(path, hook, now + 3600_001), 'visible-chat');
+  assert.equal(reportVisibleConversation(blank, path, now + 3600_002), false);
+  assert.equal(readActiveConversation(path, hook, now + 3605_001), 'hook-chat');
+});
+
+test('sidecar status selects actions in both modes and restores Auto with its own button', async () => {
+  const html = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
+  assert.match(html, /<button id="mode"[^>]+popovertarget="actions"/);
+  assert.match(html, /<button id="resume-auto"[^>]+hidden>/);
+  assert.match(html, /<script src="\/app\.js"><\/script>/);
+
+  function element() {
+    const events = new Map();
+    const classes = new Set();
+    return {
+      dataset: {}, style: {}, children: [], classList: {
+        toggle() {}, remove(...names) { names.forEach(name => classes.delete(name)); },
+        add(name) { classes.add(name); }, contains(name) { return classes.has(name); }
+      },
+      addEventListener(name, callback) { events.set(name, callback); },
+      removeEventListener(name) { events.delete(name); },
+      click() { return events.get('click')?.(); },
+      focus() {}, matches: () => false, setAttribute() {}, toggleAttribute() {}, removeAttribute() {},
+      pause() {}, async play() {},
+      append(...children) { this.children.push(...children); },
+      replaceChildren() {}, querySelectorAll: () => [], querySelector: element, cloneNode: element
+    };
+  }
+  const dom = new Map();
+  const get = id => {
+    if (!dom.has(id)) dom.set(id, element());
+    return dom.get(id);
+  };
+  const catalog = [
+    { id: 'coding', label: 'Coding', group: 'work', frames: [], video: '/assets/videos/coding.webm', playbackRate: 1.18 },
+    { id: 'sleeping', label: 'Napping', group: 'reaction', frames: [] }
+  ];
+  const requests = [];
+  const reports = [];
+  const toggles = [];
+  let width = 300;
+  let observation;
+  const panel = { offsetParent: {}, getBoundingClientRect: () => ({ width, height: 400 }) };
+  const videos = [];
+  const document = { ...element(), documentElement: {}, querySelector: () => panel, getElementById: get,
+    createElement(tag) {
+      const node = element();
+      if (tag === 'video') videos.push(node);
+      return node;
+    }, hidden: false };
+  const visibility = new EventTarget();
+  const windowEvents = new EventTarget();
+  document.hasFocus = () => true;
+  document.addEventListener = visibility.addEventListener.bind(visibility);
+  document.removeEventListener = visibility.removeEventListener.bind(visibility);
+  const firstId = '11111111-1111-4111-8111-111111111111';
+  const backgroundId = '22222222-2222-4222-8222-222222222222';
+  const secondId = '33333333-3333-4333-8333-333333333333';
+  const urlId = '44444444-4444-4444-8444-444444444444';
+  const location = { search: '' };
+  const sidecar = {};
+  const snapshot = {
+    state: 'coding', pinned: 'idle', hook: { relevant: true, tool: 'edit_file' },
+    settings: { autoMode: true, showBubble: true }, quota: emptyQuota,
+    display: { showPet: true, showContextRing: true }, desktopPet: { active: false }
+  };
+  const fetch = async (path, options) => {
+    requests.push(path);
+    if (path === '/api/conversation/visible') reports.push(JSON.parse(options.body));
+    if (path === '/api/desktop-pet/toggle') {
+      toggles.push(JSON.parse(options.body));
+      if (snapshot.desktopPet.active && !snapshot.display.showPet) snapshot.display.showPet = true;
+      else snapshot.desktopPet.active = !snapshot.desktopPet.active;
+    }
+    if (path === '/api/actions') return Response.json({ actions: catalog, ambient: [] });
+    if (path === '/assets/videos/coding.webm') return new Response('video');
+    if (path === '/api/action') {
+      const { action } = JSON.parse(options.body);
+      snapshot.settings.autoMode = action === 'auto';
+      snapshot.state = snapshot.settings.autoMode ? 'coding' : action;
+      if (!snapshot.settings.autoMode) snapshot.pinned = action;
+    }
+    return Response.json(snapshot);
+  };
+  const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8')
+    .replace(/^import .+;$/gm, '');
+  runInNewContext(browserScript, {
+    actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer,
+    contextReadouts, contextTokenCount, renderContextBreakdown,
+    document, window: { fetch, sidecar, addEventListener: windowEvents.addEventListener.bind(windowEvents) }, performance,
+    IntersectionObserverEntry: class { get isVisible() { return true; } },
+    IntersectionObserver: class {
+      constructor(callback, options) {
+        assert.equal(options.trackVisibility, true);
+        observation = callback;
+      }
+      observe(target) { assert.equal(target, panel); }
+    },
+    location, URLSearchParams, URL, Blob,
+    matchMedia: () => ({ ...element(), matches: true }),
+    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {}
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  const tick = () => visibility.dispatchEvent(new Event('visibilitychange'));
+  const show = (isIntersecting, isVisible = isIntersecting) =>
+    observation([{ isIntersecting, intersectionRatio: isIntersecting ? 1 : 0, isVisible }]);
+  assert.ok(requests.includes('/api/state'));
+  assert.equal(reports.length, 0);
+  show(true);
+  await flush();
+  assert.equal(requests.at(-1), '/api/state');
+  assert.equal(reports.length, 0);
+  sidecar.conversationId = '';
+  tick();
+  await flush();
+  assert.equal(requests.at(-1), '/api/state');
+  assert.equal(reports.length, 0);
+  sidecar.isNewConversation = true;
+  tick();
+  await flush();
+  assert.equal(reports.at(-1).explicitEmpty, true);
+  assert.equal(reports.at(-1).conversationId, null);
+  delete sidecar.isNewConversation;
+  sidecar.conversationId = firstId;
+  location.search = '?conversationId=' + urlId;
+  tick();
+  await flush();
+  assert.equal(reports.at(-1).conversationId, firstId);
+  assert.equal('observedAt' in reports.at(-1), false);
+  const firstActivation = reports.at(-1).activatedAt;
+  tick();
+  await flush();
+  assert.equal(reports.at(-1).activatedAt, firstActivation);
+
+  width = 0;
+  sidecar.conversationId = backgroundId;
+  tick();
+  await flush();
+  assert.equal(requests.at(-1), '/api/state?conversationId=' + backgroundId);
+  width = 300;
+  panel.offsetParent = null;
+  tick();
+  await flush();
+  assert.equal(requests.at(-1), '/api/state?conversationId=' + backgroundId);
+  panel.offsetParent = {};
+  show(true, false); // CSS-hidden iframe, document.hidden remains false.
+  await flush();
+  assert.equal(requests.at(-1), '/api/state?conversationId=' + backgroundId);
+  assert.equal(reports.length, 3);
+
+  sidecar.conversationId = '';
+  show(true);
+  await flush();
+  assert.equal(reports.at(-1).conversationId, null); // Ignore a stale URL ID.
+  assert.ok(reports.at(-1).activatedAt > firstActivation);
+  sidecar.conversationId = secondId;
+  tick();
+  await flush();
+  assert.equal(reports.at(-1).conversationId, secondId);
+  delete sidecar.conversationId;
+  tick();
+  await flush();
+  assert.equal(reports.at(-1).conversationId, urlId);
+  location.search = '';
+  tick();
+  await flush();
+  assert.equal(requests.at(-1), '/api/state');
+  assert.equal(reports.length, 6);
+  document.hidden = true;
+  tick();
+  await flush();
+  assert.equal(reports.length, 6);
+  assert.equal(get('activity').textContent, 'Auto · Coding · edit_file');
+  assert.equal(get('resume-auto').hidden, true);
+  assert.equal(get('desktop-status').textContent, 'Desktop Pet');
+  assert.equal(get('desktop-pet').title, 'Show the desktop overlay');
+  sidecar.conversationId = secondId;
+  document.hidden = false;
+  document.visibilityState = 'visible';
+  tick();
+  await flush();
+  const visibleReport = reports.at(-1);
+  assert.equal(visibleReport.conversationId, secondId);
+  windowEvents.dispatchEvent(new Event('focus'));
+  await flush();
+  const focusReport = reports.at(-1);
+  assert.equal(focusReport.conversationId, secondId);
+  assert.ok(focusReport.activatedAt > visibleReport.activatedAt);
+  get('desktop-pet').click();
+  await flush();
+  assert.equal(get('desktop-status').textContent, 'Desktop Pet');
+  assert.equal(get('desktop-pet').title, 'Hide the desktop overlay temporarily');
+  assert.equal(toggles.at(-1).conversationId, secondId);
+  assert.ok(toggles.at(-1).activatedAt > focusReport.activatedAt);
+  snapshot.display.showPet = false;
+  for (const [language, tooltip] of [
+    ['en', 'Show the desktop pet'], ['zh', '点击显示桌宠'], ['ja', 'クリックしてデスクトップペットを表示する']
+  ]) {
+    snapshot.language = language;
+    tick();
+    await flush();
+    assert.equal(get('desktop-pet').title, tooltip);
+  }
+  snapshot.language = 'en';
+  get('desktop-pet').click();
+  await flush();
+  assert.equal(get('desktop-pet').title, 'Hide the desktop overlay temporarily');
+  get('reaction').children[0].click();
+  await flush();
+  assert.equal(get('activity').textContent, 'Napping');
+  assert.equal(get('resume-auto').hidden, false);
+  const before = requests.length;
+  get('mode').click();
+  assert.equal(requests.length, before);
+  get('work').children[0].click();
+  await flush();
+  assert.equal(get('activity').textContent, 'Coding');
+  get('resume-auto').click();
+  await flush();
+  assert.equal(get('activity').textContent, 'Auto · Coding · edit_file');
+  assert.equal(get('resume-auto').hidden, true);
+  assert.equal(requests.filter(path => path === '/assets/videos/coding.webm').length, 1);
+  assert.ok(videos.length > 1 && videos.every(video => video.playbackRate === 1.18 && video.loop));
+  snapshot.notice = { id: 1, text: 'Hello', expiresAt: Date.now() + 10_000 };
+  tick();
+  await flush();
+  assert.equal(get('quote').hidden, false);
+  get('quote').click();
+  assert.equal(get('quote').hidden, true);
+  tick();
+  await flush();
+  assert.equal(get('quote').hidden, true);
 });
 
 test('all six lifecycle handlers use the documented flat and matcher formats', () => {
@@ -52,7 +577,7 @@ test('all six lifecycle handlers use the documented flat and matcher formats', (
     if (toolHook) assert.equal(handlers[0].matcher, '*');
     const [handler] = toolHook ? handlers[0].hooks : handlers;
     assert.equal(handler.type, 'command');
-    assert.equal(handler.command, 'node ./scripts/hook-bridge.mjs');
+    assert.equal(handler.command, './scripts/run-hook.sh');
     assert.ok(Number.isInteger(handler.timeout));
   }
 });
@@ -71,28 +596,44 @@ const additions = [
   ['proud', 'vibe', 'Smug SOTA', '★'],
   ['music', 'vibe', 'Vibing', '♪'],
   ['waiting', 'vibe', 'Waiting', '◔'],
-  ['magic', 'vibe', 'Starlight Cast', '✦']
+  ['magic', 'vibe', 'Starlight Cast', '✦'],
+  ['spin', 'vibe', '360° Spin', '↻'],
+  ['wave', 'vibe', 'Wave Hi', '✿'],
+  ['wrench', 'work', 'Wrench Work', '🔧'],
+  ['notes', 'work', 'Taking Notes', '✎'],
+  ['brainstorm', 'work', 'Bright Idea', '✦'],
+  ['dangling', 'reaction', 'Dangling', '↕'],
+  ['eat_tokens', 'reaction', 'Token Snack', '✧'],
+  ['edge_peek', 'vibe', 'Peekaboo', '👀'],
+  ['holo_desk', 'work', 'Holographic Desk', '⌨'],
+  ['holo_panels', 'work', 'Holographic Panels', '❖'],
+  ['pout_turn', 'reaction', 'Pout & Turn', '💢']
 ];
 const ids = [...originalIds, ...additions.map(([id]) => id)];
+const fallbacks = { wrench: 'coding', notes: 'reading', brainstorm: 'thinking',
+  dangling: 'sweat', eat_tokens: 'done', edge_peek: 'waiting',
+  holo_desk: 'coding', holo_panels: 'searching', pout_turn: 'sweat' };
 
-test('all 18 actions declare valid groups, frames and bubble styles', () => {
+test('all 29 actions declare valid groups, frames and bubble styles', () => {
   assert.deepEqual(actions.map(action => action.id), ids);
   const stateDir = join(root, 'assets/states');
   assert.deepEqual(readdirSync(stateDir).filter(file => file.endsWith('.png')).sort(),
-    actions.flatMap(action => action.frames).sort());
+    [...new Set(actions.flatMap(action => action.frames))].sort());
   assert.deepEqual(actions.slice(originalIds.length).map(({ id, group, label, icon }) => [id, group, label, icon]),
     additions);
   assert.deepEqual(actions.filter(action => action.idleAmbient).map(action => action.id),
-    ['coffee', 'proud', 'music', 'waiting', 'magic']);
+    ['reading', 'coffee', 'proud', 'music', 'waiting', 'magic', 'spin', 'wave', 'notes', 'edge_peek']);
+  assert.deepEqual(actions.filter(action => action.oneShot).map(action => action.id), ['spin', 'wave', 'eat_tokens', 'pout_turn']);
   const styles = {
     thinking: 'thought', sleeping: 'thought', error: 'burst', reset_hype: 'burst',
-    sweat: 'burst', proud: 'burst', magic: 'burst', petting: 'love'
+    sweat: 'burst', proud: 'burst', magic: 'burst', petting: 'love', wave: 'love', brainstorm: 'thought', dangling: 'burst', eat_tokens: 'love', pout_turn: 'burst'
   };
   for (const [index, action] of actions.entries()) {
     if (index < originalIds.length) assert.equal(action.group, index < 6 ? 'work' : 'reaction');
     assert.ok(action.label && action.icon);
     assert.equal(action.frameMs, 450);
-    assert.deepEqual(action.frames, [action.id + '_01.png', action.id + '_02.png']);
+    const fallbackId = fallbacks[action.id] ?? (action.oneShot ? 'idle' : action.id);
+    assert.deepEqual(action.frames, [fallbackId + '_01.png', fallbackId + '_02.png']);
     assert.equal(action.bubbleStyle, styles[action.id] || 'speech');
     for (const frame of action.frames) {
       const png = readFileSync(join(stateDir, frame));
@@ -105,18 +646,21 @@ test('all 18 actions declare valid groups, frames and bubble styles', () => {
   }
 });
 
-test('quotes.json provides eight short lines per state and twelve ambient lines', () => {
+test('quotes.json provides short lines for every action and twelve ambient lines', () => {
   assert.deepEqual(Object.keys(quotes.states), ids);
-  assert.ok(Object.values(quotes.states).every(lines => lines.length === 8));
+  for (const [id, lines] of Object.entries(quotes.states)) {
+    assert.equal(lines.length, ['holo_desk', 'holo_panels'].includes(id) ? 3 : id in fallbacks ? 1 : 8);
+  }
   assert.equal(quotes.ambient.length, 12);
   const all = [...Object.values(quotes.states).flat(), ...quotes.ambient];
-  assert.equal(new Set(all).size, 156);
+  assert.equal(new Set(all).size, all.length);
   assert.ok(all.every(line => typeof line === 'string' && line === line.trim() && line.length <= 80));
   assert.ok(all.every(line => !/\bsenpai\b/i.test(line)));
   const wordCount = line => (line.match(/[a-z]+(?:['’-][a-z]+)*/gi) ?? []).length;
   for (const [name, lines] of [...Object.entries(quotes.states), ['ambient', quotes.ambient]]) {
     const counts = lines.map(wordCount);
     assert.ok(counts.every(count => count >= 1 && count <= 8), name);
+    if (name in fallbacks) continue;
     assert.equal(counts.filter(count => count <= 4).length, name === 'ambient' ? 9 : 6, name);
   }
   assert.deepEqual(mergeQuotes(ids, quotes, null), quotes);
@@ -152,23 +696,23 @@ function quoteTimeline() {
   };
 }
 
-test('desktop quotes hold for 1.2 seconds and flush only the newest automatic message', () => {
-  assert.equal(minDisplayMs, 1200);
+test('desktop quotes hold for 5 seconds and flush only the newest automatic message', () => {
+  assert.equal(minDisplayMs, 5000);
   const { advance, offer, shown } = quoteTimeline();
   offer('idle');
   advance(200);
   offer('thinking');
   advance(800);
   offer('quota alert');
-  advance(1199);
+  advance(4999);
   assert.deepEqual(shown, [[0, 'idle']]);
-  advance(1200);
-  assert.deepEqual(shown, [[0, 'idle'], [1200, 'quota alert']]);
+  advance(5000);
+  assert.deepEqual(shown, [[0, 'idle'], [5000, 'quota alert']]);
   offer('ambient');
-  advance(2399);
+  advance(9999);
   assert.equal(shown.length, 2);
-  advance(2400);
-  assert.deepEqual(shown.at(-1), [2400, 'ambient']);
+  advance(10000);
+  assert.deepEqual(shown.at(-1), [10000, 'ambient']);
 });
 
 test('desktop quote clicks respond immediately, discard old pending quotes and restart the lock', () => {
@@ -178,20 +722,21 @@ test('desktop quote clicks respond immediately, discard old pending quotes and r
   offer('stale ambient');
   advance(300);
   offer('quota report', true);
-  advance(1200);
+  advance(5000);
   assert.deepEqual(shown, [[0, 'idle'], [300, 'quota report']]);
   offer('state change');
-  advance(1499);
+  advance(5299);
   assert.equal(shown.length, 2);
-  advance(1500);
-  assert.deepEqual(shown.at(-1), [1500, 'state change']);
+  advance(5300);
+  assert.equal(shown.at(-1)[0], 5300);
+  assert.equal(shown.at(-1)[1], 'state change');
   offer('queued alert');
-  advance(1600);
+  advance(5400);
   offer('headpat', true);
-  advance(1700);
+  advance(5500);
   offer('next quote', true);
-  advance(3000);
-  assert.deepEqual(shown.slice(3), [[1600, 'headpat'], [1700, 'next quote']]);
+  advance(11000);
+  assert.deepEqual(shown.slice(3), [[5400, 'headpat'], [5500, 'next quote']]);
 });
 
 test('hiding desktop quotes clears the pending message and releases the lock', () => {
@@ -249,13 +794,58 @@ test('ambient and idle bags avoid shared lines in consecutive draws', () => {
 test('Auto idle rotates briefly, naps at five minutes and wakes with activity', () => {
   const idle = createIdleCycle(actions, () => 0);
   const activity = 100;
-  assert.equal(idle(activity + 44_999, activity, true, false), 'idle');
-  assert.equal(idle(activity + 45_000, activity, true, false), 'coffee');
-  assert.equal(idle(activity + 53_000, activity, true, false), 'idle');
+  assert.equal(idle(activity + 5_999, activity, true, false), 'idle');
+  assert.equal(idle(activity + 6_000, activity, true, false), 'reading');
+  assert.equal(idle(activity + 14_000, activity, true, false), 'idle');
   assert.equal(idle(activity + 98_000, activity, false, false), 'idle');
   assert.equal(idle(activity + 299_999, activity, true, true), 'low_quota');
   assert.equal(idle(activity + 300_000, activity, false, false), 'sleeping');
   assert.equal(idle(activity + 300_001, activity + 300_001, true, false), 'idle');
+});
+
+test('sidecar idle one-shots end immediately on completion or after 5.5 seconds', () => {
+  for (const id of ['spin', 'wave']) {
+    const cycle = () => createIdleCycle(actions.filter(action => action.id === id), () => 0);
+    const idle = cycle();
+    assert.equal(idle(6_000, 0, true, false), id);
+    assert.equal(idle(6_000 + oneShotMs - 1, 0, true, false), id);
+    assert.equal(idle(6_000 + oneShotMs, 0, true, false), 'idle');
+    const ended = cycle();
+    assert.equal(ended(6_000, 0, true, false), id);
+    ended.finish(id, 7_000);
+    assert.equal(ended(7_000, 0, true, false), 'idle');
+    assert.equal(ended(12_999, 0, true, false), 'idle');
+    assert.equal(ended(13_000, 0, true, false), id);
+  }
+});
+
+test('sidecar publishes all 29 WebMs by action ID with their original PNG fallback', () => {
+  const videos = join(root, 'assets', 'videos');
+  for (const action of actions) {
+    const name = action.id + '.webm';
+    const file = resolveVideo(videos, name);
+    assert.ok(file, name);
+    assert.equal(readFileSync(file).subarray(0, 4).toString('hex'), '1a45dfa3', name);
+    assert.deepEqual(withVideo(videos, action), { ...action, video: '/assets/videos/' + name });
+  }
+});
+
+test('sidecar video resolver rejects traversal, directories and symlinks outside the video root', t => {
+  const { runtime } = bridge(t);
+  const videos = join(runtime, 'videos');
+  mkdirSync(videos);
+  mkdirSync(join(videos, 'directory.webm'));
+  const action = { id: 'idle', frames: ['idle_01.png', 'idle_02.png'] };
+  assert.deepEqual(withVideo(videos, { ...action, video: '../elsewhere.webm' }), action);
+  for (const file of ['../idle.webm', '..\\idle.webm', '/idle.webm', 'idle.mp4',
+    '%2e%2e%2fidle.webm', 'directory.webm', 'idle.webm\n', null]) {
+    assert.equal(resolveVideo(videos, file), undefined, String(file));
+  }
+  const external = join(runtime, 'idle.webm');
+  writeFileSync(external, '');
+  symlinkSync(external, join(videos, 'idle.webm'));
+  assert.equal(resolveVideo(videos, 'idle.webm'), undefined);
+  assert.deepEqual(withVideo(videos, action), action);
 });
 
 function bridge(t) {
@@ -274,7 +864,8 @@ function bridge(t) {
     assert.equal(result.status, 0);
     assert.equal(result.stdout, '');
     assert.equal(result.stderr, '');
-    return JSON.parse(readFileSync(path, 'utf8'));
+    const stored = readJson(path);
+    return stored?.sessions?.[stored.latestConversationId ?? ''] ?? stored;
   };
   hook.seed = state => writeFileSync(path, JSON.stringify(state));
   hook.runtime = runtime;
@@ -290,7 +881,7 @@ test('desktop character loader resolves the shared assets and merges custom quot
   }));
   const character = loadCharacter({ ...characterPack, customQuotesPath });
   assert.equal(character.logoPath, join(root, 'assets/logo.png'));
-  assert.equal(character.actions.length, 18);
+  assert.equal(character.actions.length, 29);
   assert.deepEqual(character.actions.flatMap(action => action.frames).map(fileURLToPath),
     actions.flatMap(action => action.frames.map(frame => join(root, 'assets/states', frame))));
   assert.deepEqual(character.quotes.states.idle, [...quotes.states.idle, 'A custom desktop line.']);
@@ -323,7 +914,7 @@ test('desktop hit testing aligns scoped clicks and bubble visibility with the zo
 
 test('desktop quota ring is hidden by default and only contributes a hit region when shown', () => {
   const html = readFileSync(join(root, 'desktop/index.html'), 'utf8');
-  assert.match(html, /<button id="quota-ring"[^>]*\bhidden>/);
+  assert.match(html, /<button[^>]+id="quota-ring"[^>]*\bhidden>/);
   const element = (left, top, width, height, hidden = false) => ({
     hidden,
     getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height })
@@ -334,7 +925,7 @@ test('desktop quota ring is hidden by default and only contributes a hit region 
   const ring = element(323, 210, 44, 44, true);
   const measure = () => measureVisibleHitRegions([character, bubble, ring]);
   assert.equal(measure().length, 2);
-  for (const scale of [0.8, 1, 1.2]) {
+  for (const scale of desktopScales) {
     const hit = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, scale, measure());
     const x = Math.floor(359 * scale);
     const y = Math.floor(232 * scale);
@@ -391,6 +982,44 @@ test('desktop character loader accepts legacy PNG frames and WebP or PNG sprite 
   assert.throws(() => load(sheet, { ...idle, frames: ['../idle_01.png'] }), /Invalid character frame/);
 });
 
+test('desktop discovers WebM assets, keeps PNG fallback and validates configured paths', t => {
+  const { runtime } = bridge(t);
+  const framesDir = join(runtime, 'frames');
+  const videosDir = join(runtime, 'videos');
+  mkdirSync(framesDir);
+  mkdirSync(videosDir);
+  const frame = join(framesDir, 'idle_01.png');
+  copyFileSync(join(root, 'assets/states/idle_01.png'), frame);
+  const actionsPath = join(runtime, 'actions.json');
+  const pack = { ...characterPack, framesDir, actionsPath, customQuotesPath: undefined };
+  const idle = { id: 'idle', frames: ['idle_01.png'], frameMs: 450 };
+  const load = (action, override) => {
+    writeFileSync(actionsPath, JSON.stringify([action]));
+    return loadCharacter({ ...pack, ...override }).actions[0];
+  };
+
+  assert.equal(load(idle).video, undefined);
+  writeFileSync(join(videosDir, 'idle.webm'), '');
+  assert.equal(fileURLToPath(load(idle).video), join(videosDir, 'idle.webm'));
+  assert.deepEqual(load(idle).frames.map(fileURLToPath), [frame]);
+
+  const customDir = join(runtime, 'custom-videos');
+  mkdirSync(customDir);
+  writeFileSync(join(customDir, 'Blink.WEBM'), '');
+  assert.equal(fileURLToPath(load({ ...idle, video: 'Blink.WEBM' }, { videosDir: customDir }).video),
+    join(customDir, 'Blink.WEBM'));
+  assert.equal(load({ ...idle, video: 'missing.webm' }).video, undefined);
+
+  for (const video of ['../idle.webm', '..\\idle.webm', '/idle.webm', 'idle.mp4', null]) {
+    assert.throws(() => load({ ...idle, video }), /Invalid character video/);
+  }
+  const external = join(runtime, 'external.webm');
+  writeFileSync(external, '');
+  symlinkSync(external, join(videosDir, 'escape.webm'));
+  assert.throws(() => load({ ...idle, video: 'escape.webm' }), /Invalid character video/);
+  assert.throws(() => load({ ...idle, id: 'escape' }), /Invalid character video/);
+});
+
 test('desktop log truncates at 512 KiB and retains the new entry', t => {
   const { runtime } = bridge(t);
   const path = join(runtime, 'desktop.log');
@@ -413,23 +1042,95 @@ test('desktop menu selections preview for twelve seconds and return to Auto', ()
   assert.equal(settings.pinned, null);
   assert.equal(playback.selected, 'music');
   now += 11_999;
-  assert.equal(playback.resolve(existingWork, 'petting'), 'music');
+  assert.equal(playback.resolve(existingWork), 'music');
   now++;
-  assert.equal(playback.resolve(existingWork, 'petting'), 'coding');
+  assert.equal(playback.resolve(existingWork), 'coding');
   assert.equal(playback.selected, null);
 });
 
-test('a headpat clears a preview at the end of the reaction', () => {
+test('idle mini-actions wait for uninterrupted idle, prefer video and expire or end once', () => {
+  let now = 0;
+  const settings = { lockAction: false, pinned: null };
+  const playback = createActionPlayback(settings, () => now, { random: () => 0, actions: [
+    { id: 'coffee', idleAmbient: true },
+    { id: 'wave', idleAmbient: true, oneShot: true, video: 'wave.webm' }
+  ] });
+  const resolve = (state = 'idle', canIdle = true, activityHookAt) =>
+    playback.resolve({ state, activityHookAt }, { canIdle });
+
+  assert.equal(resolve(), 'idle');
+  now = 5_999;
+  assert.equal(resolve(), 'idle');
+  now++;
+  assert.equal(resolve(), 'wave');
+  const first = playback.oneShotToken;
+  assert.equal(playback.selected, null);
+  now += 5_499;
+  assert.equal(resolve(), 'wave');
+  now++;
+  assert.equal(resolve(), 'idle');
+
+  now += 6_000;
+  assert.equal(resolve(), 'wave');
+  assert.equal(playback.finishOneShot(first), false);
+  assert.equal(playback.finishOneShot(playback.oneShotToken), true);
+  assert.equal(resolve(), 'idle');
+
+  now += 6_000;
+  assert.equal(resolve(), 'wave');
+  now++;
+  assert.equal(resolve('idle', true, now), 'idle');
+  now += 6_000;
+  assert.equal(resolve(), 'wave');
+  playback.interrupt();
+  assert.equal(resolve('idle', false), 'idle');
+  now += 22_000;
+  assert.equal(resolve('coding'), 'coding');
+  assert.equal(resolve(), 'idle');
+  now += 6_000;
+  assert.equal(resolve(), 'wave');
+  playback.headpat();
+  assert.equal(resolve(), 'idle');
+  playback.setLocked(true);
+  now += 30_000;
+  assert.equal(resolve(), 'idle');
+});
+
+test('idle mini-actions use PNG poses when no videos exist and menu one-shots can replay', () => {
+  let now = 0;
+  const settings = { lockAction: false, pinned: null };
+  const playback = createActionPlayback(settings, () => now, { random: () => 0.999, actions: [
+    { id: 'coffee', idleAmbient: true },
+    { id: 'spin', idleAmbient: true, oneShot: true }
+  ] });
+  const resolve = () => playback.resolve({ state: 'idle' });
+  assert.equal(resolve(), 'idle');
+  now = 10_994;
+  assert.equal(resolve(), 'idle');
+  now++;
+  assert.equal(resolve(), 'spin');
+  const ambient = playback.oneShotToken;
+
+  playback.setLocked(true);
+  playback.select('coffee');
+  playback.select('spin', { oneShot: true });
+  assert.equal(resolve(), 'spin');
+  const first = playback.oneShotToken;
+  assert.notEqual(ambient, first);
+  playback.select('spin', { oneShot: true });
+  assert.notEqual(first, playback.oneShotToken);
+  assert.equal(playback.finishOneShot(first), false);
+  assert.equal(playback.finishOneShot(playback.oneShotToken), true);
+  assert.equal(resolve(), 'coffee');
+});
+
+test('a headpat clears a temporary preview', () => {
   let now = 10_000;
   const playback = createActionPlayback({ lockAction: false, pinned: null }, () => now);
   const idle = { state: 'idle' };
   playback.select('music');
   playback.headpat();
-  now += 2_399;
-  assert.equal(playback.resolve(idle, 'petting'), 'petting');
-  assert.equal(playback.selected, 'music');
-  now++;
-  assert.equal(playback.resolve(idle, 'petting'), 'idle');
+  assert.equal(playback.resolve(idle), 'idle');
   assert.equal(playback.selected, null);
 });
 
@@ -442,21 +1143,19 @@ test('locked actions survive new hooks, elapsed time and headpats until Auto or 
   assert.deepEqual(settings, { lockAction: true, pinned: 'music' });
   now += 15_000;
   const work = { state: 'coding', activityHookAt: now };
-  assert.equal(playback.resolve(work, 'petting'), 'music');
+  assert.equal(playback.resolve(work), 'music');
   playback.headpat();
-  assert.equal(playback.resolve(work, 'petting'), 'petting');
-  now += 2_400;
-  assert.equal(playback.resolve(work, 'petting'), 'music');
+  assert.equal(playback.resolve(work), 'music');
   assert.equal(playback.selected, 'music');
 
   playback.select(null);
   assert.deepEqual(settings, { lockAction: true, pinned: null });
-  assert.equal(playback.resolve(work, 'petting'), 'coding');
+  assert.equal(playback.resolve(work), 'coding');
   playback.select('coffee');
   playback.setLocked(false);
   assert.deepEqual(settings, { lockAction: false, pinned: null });
   assert.equal(playback.selected, null);
-  assert.equal(playback.resolve(work, 'petting'), 'coding');
+  assert.equal(playback.resolve(work), 'coding');
 });
 
 test('only new work, done and error hooks interrupt a preview', t => {
@@ -467,8 +1166,9 @@ test('only new work, done and error hooks interrupt a preview', t => {
     clock: () => now
   });
   const playback = createActionPlayback({ lockAction: false, pinned: null }, () => now);
-  const selected = () => playback.resolve(desktop.snapshot(false), desktop.petAction);
-  for (const state of ['thinking', 'coding', 'reading', 'running', 'searching', 'sweat', 'done', 'error']) {
+  const selected = () => playback.resolve(desktop.snapshot(false));
+  for (const state of ['thinking', 'coding', 'reading', 'wrench', 'searching', 'sweat', 'done', 'proud', 'error']) {
+    now += minPoseDwellMs;
     playback.select('music');
     hook.seed({ state: 'idle', event: 'SessionStart', updatedAt: ++now });
     assert.equal(selected(), 'music');
@@ -511,8 +1211,8 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   writeQuota(0.125);
   const low = desktop.snapshot(false);
   assert.equal(low.state, 'low_quota');
-  assert.deepEqual(low.primaryPool, { name: 'Gemini 5h', fraction: 0.125, resetTime });
-  assert.equal(low.quotaAlert, 'Gemini 5h · 13%');
+  assert.deepEqual(low.primaryPool, { name: 'Gemini · 5h', fraction: 0.125, resetTime });
+  assert.equal(low.quotaAlert, 'Gemini · 5h · 13%');
   assert.equal(desktop.snapshot(false).quotaAlert, undefined);
   writeQuota(0.95, { resetUntil: now + 2000 });
   assert.equal(desktop.snapshot(false).state, 'reset_hype');
@@ -537,16 +1237,20 @@ test('desktop quota report lists only measured shared windows, with rounded perc
     claude5h: { fraction: 1, resetTime }
   });
   assert.deepEqual(formatQuotaReport(complete), [
-    ['Gemini 7d', '93%'], ['Gemini 5h', '96%'], ['Claude 7d', '64%']
+    ['Gemini · Weekly', '93%'], ['Gemini · 5h', '96%'], ['Claude / GPT · Weekly', '64%'], ['Claude / GPT · 5h', '100%']
   ]);
   assert.deepEqual(formatQuotaReport(quota({
     geminiWeekly: { fraction: NaN, resetTime }, claudeWeekly: { fraction: 0, resetTime }
-  })), [['Claude 7d', '0%']]);
+  })), [['Claude / GPT · Weekly', '0%']]);
   assert.deepEqual(formatQuotaReport(quota()), []);
   assert.deepEqual(formatQuotaReport(emptyQuota), []);
-  assert.deepEqual(primaryQuotaPool(complete), { name: 'Gemini 5h', fraction: 0.959, resetTime });
-  assert.equal(primaryQuotaPool(quota()), legacyGemini);
-  assert.equal(primaryQuotaPool(emptyQuota), undefined);
+  assert.deepEqual(quotaPool(complete, 'gemini:5h'), { name: 'Gemini · 5h', fraction: 0.959, resetTime });
+  assert.deepEqual(quotaPool(complete, 'gemini:weekly'), { name: 'Gemini · Weekly', fraction: 0.929, resetTime });
+  assert.deepEqual(quotaPool(complete, 'claude:weekly'), { name: 'Claude / GPT · Weekly', fraction: 0.639, resetTime });
+  assert.deepEqual(quotaPool(complete, 'claude:5h'), { name: 'Claude / GPT · 5h', fraction: 1, resetTime });
+  assert.equal(quotaPool(quota({ gemini5h: complete.windows.gemini5h }), 'gemini:weekly'), undefined);
+  assert.deepEqual(quotaPool(quota(), 'gemini:5h'), { ...legacyGemini, name: 'Gemini · 5h' });
+  assert.equal(quotaPool(emptyQuota, 'gemini:5h'), undefined);
 });
 
 test('desktop quota steps alert once per crossed bucket and rearm after a refill', () => {
@@ -581,10 +1285,10 @@ test('desktop quota steps alert once per crossed bucket and rearm after a refill
   assert.equal(sample(0.79), 'Gemini 5h · 79%');
 });
 
-test('installer copies native plugin files and excludes the desktop app', t => {
+test('installer copies plugin and desktop sources without Electron dependencies', t => {
   const { runtime } = bridge(t);
   const result = spawnSync(process.execPath, [join(root, 'scripts/install.mjs')], {
-    env: { ...process.env, HOME: runtime, USERPROFILE: runtime },
+    env: { ...process.env, HOME: runtime, USERPROFILE: runtime, GEMINI_CHAN_DATA_DIR: runtime },
     encoding: 'utf8', timeout: 5000
   });
   assert.ifError(result.error);
@@ -592,13 +1296,142 @@ test('installer copies native plugin files and excludes the desktop app', t => {
   const installed = join(runtime, '.gemini/config/plugins/gemini-chan');
   assert.ok(existsSync(join(installed, 'plugin.json')));
   assert.ok(existsSync(join(installed, 'assets/logo.png')));
-  assert.equal(existsSync(join(installed, 'desktop')), false);
+  assert.ok(existsSync(join(installed, 'desktop/main.mjs')));
+  assert.ok(existsSync(join(installed, 'scripts/context-engine.mjs')));
+  assert.ok(existsSync(join(installed, 'scripts/context-display.mjs')));
+  assert.equal(existsSync(join(installed, 'desktop/node_modules')), false);
+  assert.equal(readdirSync(join(installed, 'assets/videos')).length, 29);
+  const registration = readJson(join(runtime, 'desktop-launcher.json'));
+  assert.equal(registration.desktopDir, join(root, 'desktop'));
+  assert.ok(Number.isSafeInteger(registration.updatedAt));
+  assert.equal(readFileSync(join(runtime, 'node-path'), 'utf8').trim(), process.execPath);
+  if (process.platform !== 'win32') {
+    const bin = join(installed, 'fake-bin');
+    mkdirSync(bin);
+    const nvm = join(runtime, 'nvm');
+    const nvmBin = join(nvm, 'versions', 'node', process.version, 'bin');
+    mkdirSync(nvmBin, { recursive: true });
+    symlinkSync(process.execPath, join(nvmBin, 'node'));
+    for (const [path, version, savedNode, conversationId] of [
+      ['/nonexistent', '26', process.execPath, 'missing-node'],
+      [bin, '18', process.execPath, 'old-node'],
+      ['/nonexistent', '26', 'fake-bin/node', 'relative-node']
+    ]) {
+      writeFileSync(join(bin, 'node'), '#!/bin/sh\n[ "$1" = --version ] || exit 99\nprintf "v%s.0.0\\n" ' + version + '\n', { mode: 0o700 });
+      writeFileSync(join(runtime, 'node-path'), savedNode + '\n');
+      const hook = spawnSync(join(installed, 'scripts/run-hook.sh'), [], {
+        cwd: installed, env: { ...process.env, PATH: path, NVM_DIR: nvm, GEMINI_CHAN_DATA_DIR: runtime },
+        input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId }), encoding: 'utf8'
+      });
+      assert.ifError(hook.error);
+      assert.deepEqual([hook.status, hook.stdout, hook.stderr], [0, '', ''], conversationId);
+      assert.equal(readJson(join(runtime, 'state.json')).sessions[conversationId].state, 'thinking');
+    }
+  }
+
+  const nativeRuntime = join(runtime, 'native-only');
+  const native = spawnSync(process.execPath, [join(installed, 'scripts/install.mjs')], {
+    env: { ...process.env, HOME: runtime, USERPROFILE: runtime, GEMINI_CHAN_DATA_DIR: nativeRuntime },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.ifError(native.error);
+  assert.equal(native.status, 0, native.stderr);
+  assert.equal(existsSync(join(nativeRuntime, 'desktop-launcher.json')), false);
+});
+
+test('desktop toggle probes PID liveness, launches once and requests a clean quit', async t => {
+  const { runtime } = bridge(t);
+  const paths = {
+    launcherPath: join(runtime, 'desktop-launcher.json'),
+    pidPath: join(runtime, 'desktop-pet.pid'),
+    quitPath: join(runtime, 'desktop-pet-quit.json')
+  };
+  const desktop = join(runtime, 'desktop with spaces');
+  const modules = join(desktop, 'node_modules');
+  const electron = join(modules, 'electron');
+  mkdirSync(join(modules, '.bin'), { recursive: true });
+  mkdirSync(join(electron, 'dist'), { recursive: true });
+  const instance = { pid: 321, startedAt: 42 };
+  let running = false;
+  let launches = 0;
+  const signal = (pid, kind) => {
+    assert.equal(pid, instance.pid);
+    assert.equal(kind, 0);
+    if (!running) throw Object.assign(new Error('dead'), { code: 'ESRCH' });
+  };
+  const controller = createDesktopController(join(runtime, 'missing'), {
+    ...paths, platform: 'win32', signal,
+    async wait() {
+      assert.deepEqual(readJson(paths.quitPath), instance);
+      clearDesktopRecord(paths.pidPath, instance);
+      running = false;
+    },
+    launch(file, args, options) {
+      launches++;
+      assert.equal(file, join(electron, 'dist', 'electron.exe'));
+      assert.deepEqual(args, ['.']);
+      assert.equal(options.cwd, desktop);
+      assert.equal(options.detached, true);
+      assert.equal(options.stdio, 'ignore');
+      const child = new EventEmitter();
+      child.unref = () => {};
+      running = true;
+      writeJson(paths.pidPath, instance);
+      return child;
+    }
+  });
+  writeJson(paths.pidPath, instance);
+  assert.equal(liveDesktopInstance(paths.pidPath, signal), null);
+  assert.equal(existsSync(paths.pidPath), false);
+  writeJson(paths.pidPath, { ...instance, pid: -1 });
+  assert.equal(liveDesktopInstance(paths.pidPath, () => assert.fail('Invalid PID was probed')), null);
+  const missing = await controller.toggle();
+  assert.equal(missing.available, false);
+  assert.equal(missing.running, false);
+  assert.match(missing.setupCommand, /^node ".*setup-desktop\.mjs"$/);
+  writeJson(paths.launcherPath, { desktopDir: desktop });
+  writeJson(join(desktop, 'package.json'), {});
+  writeFileSync(join(modules, '.bin', 'electron.cmd'), '');
+  writeFileSync(join(electron, 'path.txt'), 'electron.exe');
+  assert.equal(electronExecutable(desktop, 'win32'), undefined);
+  writeFileSync(join(electron, 'dist', 'electron.exe'), '');
+  writeFileSync(join(modules, '.bin', 'electron'), '');
+  writeFileSync(join(electron, 'path.txt'), 'electron');
+  const linuxExecutable = join(electron, 'dist', 'electron');
+  writeFileSync(linuxExecutable, '');
+  chmodSync(linuxExecutable, 0o755);
+  assert.equal(electronExecutable(desktop, 'linux'), linuxExecutable);
+  writeFileSync(join(electron, 'path.txt'), 'electron.exe');
+  const starting = controller.toggle();
+  assert.equal(controller.toggle(), starting);
+  assert.deepEqual(await starting, { available: true, running: true });
+  assert.equal(launches, 1);
+  assert.deepEqual(controller.status(), { available: true, running: true });
+  clearDesktopRecord(paths.pidPath, { ...instance, startedAt: 43 });
+  assert.deepEqual(readJson(paths.pidPath), instance);
+  assert.deepEqual(await controller.toggle(), { available: true, running: false });
+  assert.equal(existsSync(paths.quitPath), false);
+  assert.equal(existsSync(paths.pidPath), false);
+  const transitions = await Promise.all([
+    controller.ensureRunning(), controller.ensureRunning(), controller.ensureStopped(), controller.ensureRunning()
+  ]);
+  assert.deepEqual(transitions.map(result => result.running), [true, true, false, true]);
+  assert.equal(launches, 3);
+});
+
+test('desktop menu and registration use the same global visibility shortcut', () => {
+  const main = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
+  assert.match(main, /const visibilityShortcut = 'CommandOrControl\+Shift\+G'/);
+  assert.match(main, /'Hide Desktop Window' : 'Show Desktop Window'\),\s*accelerator: visibilityShortcut, click: toggleVisibility/);
+  assert.match(main, /if \(!globalShortcut\.register\(visibilityShortcut, toggleVisibility\)\) \{\s*console\.warn/);
+  assert.match(main, /app\.on\('before-quit', \(\) => \{\s*exiting = true;\s*globalShortcut\.unregisterAll\(\)/);
+  assert.doesNotMatch(main, /setLoginItemSettings/);
 });
 
 test('hook lifecycle preserves work through the invocation and ends with six seconds of Done', t => {
   const hook = bridge(t);
   const welcome = hook('SessionStart');
-  assert.equal(welcome.state, 'idle');
+  assert.equal(welcome.state, 'wave');
   assert.equal(welcome.welcome, true);
   assert.equal(hook('PreInvocation').state, 'thinking');
   const call = { toolCall: { id: 'edit', name: 'edit_file', args: { text: 'private-file-content' } } };
@@ -618,11 +1451,11 @@ test('hook lifecycle preserves work through the invocation and ends with six sec
 test('tool groups include edits, reads, searches, shell, browser and subagents', t => {
   const hook = bridge(t);
   const examples = {
-    coding: ['write_file', 'edit_file', 'apply_edits', 'fast_apply_edits', 'CORTEX_STEP_TYPE_APPLY_PATCH'],
-    reading: ['read_file', 'view_file', 'quick_outline', 'read_slices', 'list_dir'],
-    searching: ['search_web', 'batch_search', 'grep_search', 'find_files', 'glob', 'webfetch', 'query_index'],
-    running: ['run_command', 'run_checks', 'invoke_subagent', 'browser_open'],
-    thinking: ['set_task_status']
+    coding: ['write_file', 'edit_file', 'apply_edits', 'fast_apply_edits', 'CORTEX_STEP_TYPE_APPLY_PATCH', 'replace_file_content', 'multi_replace_file_content', 'create_file', 'client:default_api:editor/write-file'],
+    reading: ['read_file', 'view_file', 'quick_outline', 'read_slices', 'list_dir', 'webfetch', 'browser_open', 'view_code_item', 'lookup_skills', 'get_skill_resources', 'mcp:team.example/alpha:cortex_step_type_read_file'],
+    searching: ['search_web', 'batch_search', 'grep_search', 'find_files', 'glob', 'query_index', 'call_mcp_tool', 'mcp:docs:default_api:search/index'],
+    wrench: ['run_command', 'run_checks', 'command_status', 'send_command_input', 'client:default_api:exec_command', 'shellCommand', 'terminalExec'],
+    thinking: ['invoke_subagent', 'generate_image', 'set_task_status', 'client:write file', 'write' + 'a'.repeat(156)]
   };
   for (const [state, tools] of Object.entries(examples)) {
     for (const name of tools) {
@@ -631,22 +1464,18 @@ test('tool groups include edits, reads, searches, shell, browser and subagents',
   }
 });
 
-test('four tool starts in fifteen seconds trigger Crunching without counting completion hooks', t => {
+test('rapid tool calls preserve their individual work poses', t => {
   const hook = bridge(t);
-  const fields = { toolCall: { name: 'search_index' } };
-  for (let index = 1; index <= 3; index++) {
-    assert.equal(hook('PreToolUse', fields).state, 'searching');
-    assert.equal(hook('PostToolUse', fields).recentTools.length, index);
+  for (const [name, state] of [['search_index', 'searching'], ['run_command', 'wrench'],
+    ['read_url', 'reading'], ['search_web', 'searching'], ['edit_file', 'coding']]) {
+    const fields = { toolCall: { name } };
+    assert.equal(hook('PreToolUse', fields).state, state);
+    assert.equal(hook('PostToolUse', fields).state, state);
   }
-  const crunching = hook('PreToolUse', fields);
-  assert.equal(crunching.state, 'sweat');
-  assert.equal(hook('PostToolUse', fields).state, 'sweat');
-  assert.equal(hook('PostInvocation').state, 'sweat');
-  assert.equal(hook('PostToolUse', { ...fields, exitCode: 1 }).state, 'error');
-  assert.equal(hook('Stop').state, 'done');
-  hook.seed({ ...crunching, recentTools: crunching.recentTools.map(at => at - 15_000) });
-  assert.equal(hook('PreToolUse', fields).state, 'searching');
-  assert.equal(hook('PreToolUse', { ...fields, conversationId: 'a-different-session' }).recentTools.length, 1);
+  const stopped = hook('Stop');
+  assert.equal(stopped.state, 'spin');
+  assert.equal(stopped.turnToolCount, 5);
+  assert.equal(stopped.turnId, null);
 });
 
 test('failed tools and canceled turns publish a bounded error reaction', t => {
@@ -654,18 +1483,22 @@ test('failed tools and canceled turns publish a bounded error reaction', t => {
   const toolCall = { name: 'run_command' };
   const failed = hook('PostToolUse', { toolCall, error: 'exit status 1 with private data' });
   assert.equal(failed.state, 'error');
-  assert.equal(failed.resumeState, 'running');
+  assert.equal(failed.resumeState, 'wrench');
   assert.equal(failed.errorTool, 'run_command');
   assert.equal(failed.errorUntil - failed.updatedAt, 3200);
   assert.doesNotMatch(JSON.stringify(failed), /private data/);
   assert.equal(hook('PreInvocation').errorUntil, failed.errorUntil);
   assert.equal(hook('PostToolUse', { toolCall, exitCode: 2 }).state, 'error');
-  assert.equal(hook('PostToolUse', { toolCall, exitCode: 0 }).state, 'running');
+  const retry = hook('PreToolUse', { toolCall });
+  assert.equal(retry.state, 'sweat');
+  assert.equal(retry.turnId, failed.turnId);
+  assert.equal(hook('PostToolUse', { toolCall, exitCode: 0 }).state, 'sweat');
   for (const terminationReason of ['USER_CANCELED', 'ERROR', 'MAX_INVOCATIONS']) {
     const stopped = hook('Stop', { terminationReason });
     assert.equal(stopped.state, 'error');
     assert.equal(stopped.resumeState, 'idle');
   }
+  assert.equal(hook('PreToolUse', { toolCall }).state, 'wrench');
 });
 
 const early = '2026-12-06T14:21:30.000Z';
@@ -682,15 +1515,13 @@ test('quota folds repeated models into families and keeps the limiting model res
   const quota = parseQuota(payload(
     quotaRow('Gemini Pro', 0.81), quotaRow('Gemini Flash', 0.24, late), quotaRow('Gemini Low', 0.5),
     quotaRow('Claude Opus', 0.98, late), quotaRow('Claude Sonnet', 0.98),
-    quotaRow('GPT OSS', 0.65), quotaRow('Other model A', 0.9), quotaRow('Other model B', 0.6)
+    quotaRow('GPT OSS', 0.65), quotaRow('Other model A', 0.24, late), quotaRow('Other model B', 0.6)
   ));
   assert.equal(quota.available, true);
   assert.equal(quota.plan, 'Ultra');
   assert.deepEqual(quota.pools, [
-    { name: 'Gemini', fraction: 0.24, resetTime: late },
-    { name: 'Claude', fraction: 0.98, resetTime: early },
-    { name: 'OpenAI', fraction: 0.65, resetTime: early },
-    { name: 'Other', fraction: 0.6, resetTime: early }
+    { id: 'gemini:5h', name: 'Gemini', fraction: 0.24, resetTime: late },
+    { id: 'claude:5h', name: 'Claude', fraction: 0.65, resetTime: early }
   ]);
 });
 
@@ -699,9 +1530,21 @@ test('quota handles zero, unavailable data and malformed fields', () => {
   assert.equal(parseQuota(payload(null, quotaRow('Gemini', 1.2), { label: 'Claude' })).available, false);
   const quota = parseQuota(payload(quotaRow('Gemini', undefined), quotaRow('Claude', 0, 'invalid')));
   assert.deepEqual(quota.pools, [
-    { name: 'Gemini', fraction: 0, resetTime: early },
-    { name: 'Claude', fraction: 0, resetTime: null }
+    { id: 'gemini:5h', name: 'Gemini', fraction: 0, resetTime: early },
+    { id: 'claude:5h', name: 'Claude', fraction: 0, resetTime: null }
   ]);
+});
+
+test('quota uses the current user tier before the legacy plan name', () => {
+  const status = payload(quotaRow('Gemini', 0.8));
+  status.userStatus.planStatus.planInfo.planName = 'Pro';
+  assert.equal(parseQuota(status).plan, 'Pro');
+  for (const [name, expected] of [
+    ['Google AI Ultra', 'Ultra'], ['Google AI Pro', 'Pro'], ['Workspace Enterprise', 'Workspace Enterprise']
+  ]) {
+    status.userStatus.userTier = { name };
+    assert.equal(parseQuota(status).plan, expected);
+  }
 });
 
 test('quota exposes a weekly pool only when the upstream model label identifies it', () => {
@@ -710,8 +1553,8 @@ test('quota exposes a weekly pool only when the upstream model label identifies 
     quotaRow('Gemini Weekly quota', 0.749, late)
   ));
   assert.deepEqual(quota.pools, [
-    { name: 'Weekly', fraction: 0.749, resetTime: late },
-    { name: 'Gemini', fraction: 0.959, resetTime: early }
+    { id: 'gemini:weekly', name: 'Gemini · Weekly', fraction: 0.749, resetTime: late },
+    { id: 'gemini:5h', name: 'Gemini', fraction: 0.959, resetTime: early }
   ]);
 });
 
@@ -719,7 +1562,7 @@ test('quota stores only the target shared buckets from the live quota summary sh
   const bucket = (bucketId, remainingFraction, resetTime = early) => ({ bucketId, remainingFraction, resetTime });
   const summary = { response: { groups: [
     { displayName: 'Gemini Models', buckets: [bucket('gemini-weekly', 0.929, late), bucket('gemini-5h', 0.959)] },
-    { displayName: 'Claude and GPT models', buckets: [bucket('3p-weekly', 0.639, late), bucket('3p-5h', 1)] },
+    { displayName: 'Claude and GPT models', buckets: [bucket('3p-weekly', 0.639, late), bucket('3p-5h', 1, null)] },
     { displayName: 'Gemini Argon', buckets: [bucket('gemini-argon-wtu-weekly', 0.12)] }
   ] } };
   const status = payload(quotaRow('Gemini Pro', 0.31));
@@ -730,11 +1573,18 @@ test('quota stores only the target shared buckets from the live quota summary sh
   assert.deepEqual(quota.windows, {
     geminiWeekly: { fraction: 0.929, resetTime: late },
     gemini5h: { fraction: 0.959, resetTime: early },
-    claudeWeekly: { fraction: 0.639, resetTime: late }
+    claudeWeekly: { fraction: 0.639, resetTime: late },
+    claude5h: { fraction: 1, resetTime: null }
   });
+  assert.equal(quotaPool(quota, 'gemini:5h').fraction, 0.959);
+  assert.equal(quotaPool(quota, 'gemini:weekly').fraction, 0.929);
+  assert.equal(quotaPool(quota, 'claude:5h').resetTime, null);
+  assert.equal(quotaPool(quota, 'claude:weekly').fraction, 0.639);
+  assert.equal(quotaPool(quota, 'other:5h'), undefined);
+  assert.equal(quotaPool({ ...quota, windows: { claude5h: quota.windows.claude5h } }, 'gemini:weekly'), undefined);
   assert.deepEqual(parseQuota(status, null), parseQuota(status));
   assert.deepEqual(parseQuota(null, { response: { groups: [{ buckets: [
-    bucket('gemini-weekly', undefined), bucket('gemini-5h', 0, 'invalid'), bucket('3p-weekly', -1)
+    bucket('gemini-weekly', undefined, null), bucket('gemini-5h', 0, 'invalid'), bucket('3p-weekly', -1)
   ] }] } }), {
     available: true, plan: null, pools: [], windows: { gemini5h: { fraction: 0, resetTime: null } }
   });
@@ -759,7 +1609,8 @@ test('countdown and percentage render readable thresholds', () => {
   assert.equal(formatCountdown(early, now), 'Resets in 4h 21m');
   assert.equal(formatCountdown('2026-12-06T10:00:01.000Z', now), 'Resets in <1m');
   assert.equal(formatCountdown('2026-12-06T10:00:00.000Z', now), 'Reset due');
-  assert.equal(formatCountdown(null, now), 'Reset time unavailable');
+  assert.equal(formatCountdown(null, now), null);
+  assert.equal(formatCountdown('2026-12-12T18:21:30.000Z', now), 'Resets in 6d 8h');
   assert.equal(formatPercent(0.988), '99%');
   assert.equal(formatPercent(0.145), '15%');
   assert.equal(formatPercent(1), '100%');
@@ -772,4 +1623,1473 @@ test('only running conversations count toward the active fallback', () => {
   ] }), 2);
   assert.equal(countRunning({ conversations: [] }), 0);
   assert.equal(countRunning(null), null);
+});
+
+
+const planner = (input, options = {}) => JSON.stringify({
+  type: 'PLANNER_RESPONSE', input_tokens: input, ...options
+});
+
+test('Context uses the latest model turn, ignores torn lines and formats all three warning levels', () => {
+  const compacted = parseContext([
+    planner(350_000, { model: 'gemini-4-neon-medium' }),
+    '{"type":"CHECKPOINT"}',
+    planner(800, { cache_read_tokens: 49_700, output_tokens: 300 }),
+    '{"type":"PLANNER_RESPONSE","input_tokens":'
+  ].join('\n'));
+  const { usedTokens, contextLimit, usedPct, tone, details, text, tooltip } = compacted;
+  assert.deepEqual({ usedTokens, contextLimit, usedPct, tone, details, text, tooltip }, {
+    usedTokens: 50_800, contextLimit: 512_000, usedPct: 9.921875, tone: 'cool',
+    details: ['50.8k / 512k (9.9%)', 'Input 50.5k · 98% cached'],
+    text: '50.8k', tooltip: 'Context: 50.8k / 512k (9.9%)'
+  });
+  const gemini = parseContext(planner(151_800, { model: 'gemini-4-neon-medium', context_limit: 1_000_000 }));
+  assert.equal(gemini.contextLimit, 1_000_000);
+  assert.equal(gemini.text, '152k');
+  assert.deepEqual(gemini.details, ['151.8k / 1M (15.2%)', 'gemini-4-neon-medium']);
+  assert.equal(gemini.tone, 'warm');
+  assert.equal(parseContext(planner(301_000, { model: 'gemini-4-neon-medium' })).tone, 'high');
+  assert.equal(parseContext(planner(71_000, { context_limit: 100_000 })).tone, 'high');
+  assert.equal(parseContext(planner(40_000, { context_limit: 100_000 })).tone, 'warm');
+  assert.equal(parseContext('null\n{}\n'), null);
+});
+
+test('Context reader selects by mtime and reuses the parsed snapshot until mtime or size changes', t => {
+  const { runtime } = bridge(t);
+  let now = 0;
+  function log(id, body) {
+    const path = join(runtime, id, '.system_generated/logs/transcript.jsonl');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, body);
+    return path;
+  }
+  const first = log('older', planner(3_000));
+  const latest = log('newer', planner(50_800) + '\n' + 'x'.repeat(68_000));
+  utimesSync(first, 1, 1);
+  utimesSync(latest, 2, 2);
+  const readContext = createContextReader({
+    directory: runtime, activeConversationFile: join(runtime, 'active-conversation.json'), clock: () => now
+  });
+  const initial = readContext();
+  assert.equal(initial.usedTokens, 50_800);
+  now = 2500;
+  assert.equal(readContext(), initial);
+  writeFileSync(latest, planner(152_000));
+  utimesSync(latest, 3, 3);
+  assert.equal(readContext(), initial);
+  now = 5000;
+  assert.equal(readContext().text, '152k');
+  writeFileSync(first, planner(9010, { context_limit: 1_000_000 }));
+  utimesSync(first, 4, 4);
+  now = 7500;
+  assert.equal(readContext().usedTokens, 9010);
+});
+
+test('Context merges a rewritten active ledger with full history and attributes measured and estimated usage', t => {
+  const { runtime } = bridge(t);
+  const appData = join(runtime, '.gemini', 'antigravity');
+  const logs = join(appData, 'brain', 'ledger', '.system_generated', 'logs');
+  const full = join(logs, 'transcript_full.jsonl');
+  const compact = join(logs, 'transcript.jsonl');
+  mkdirSync(logs, { recursive: true });
+  const config = join(runtime, '.gemini', 'config');
+  const skill = join(config, 'skills', 'example');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), '# Example');
+  writeJson(join(config, 'mcp_config.json'), { mcpServers: { enabled: {}, disabled: { disabled: true } } });
+  const ledger = (...steps) => steps.map(step => JSON.stringify(step)).join('\n');
+  const checkpoint = { type: 'CHECKPOINT', step_index: 4, output_tokens: 500 };
+  writeFileSync(full, ledger(
+    { type: 'USER_INPUT', step_index: 0, content: 'Hello' },
+    { type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 500, output_tokens: 50 },
+    { type: 'USER_INPUT', step_index: 2, content: 'Continue' },
+    { type: 'PLANNER_RESPONSE', step_index: 3, input_tokens: 70_000, cache_read_tokens: 30_000, output_tokens: 100 },
+    checkpoint,
+    { type: 'SYSTEM_MESSAGE', step_index: 5, content: 'Archived bookkeeping' }
+  ));
+  utimesSync(full, 10, 10);
+  const newPrompt = { type: 'USER_INPUT', step_index: 6, content: 'After compaction' };
+  writeFileSync(compact, ledger(checkpoint, newPrompt));
+  utimesSync(compact, 11, 11);
+
+  assert.deepEqual(findAppDataDirs({ home: runtime, dataDir: '' }), [appData]);
+  assert.deepEqual(findAppDataDirs({ home: runtime, dataDir: join(appData, 'sidecar_data', 'plugin') }), [appData]);
+  const engine = createContextEngine({ home: runtime, pollMs: 0 });
+  const target = engine.select('ledger', appData);
+  const pending = engine.read(target);
+  assert.ok(pending.usedTokens > 500 && pending.usedTokens < 2000);
+  assert.equal(pending.cacheReadTokens, 0);
+  assert.equal(pending.compactionCount, 1);
+  assert.ok(pending.compactionSavedTokens > 98_000);
+
+  writeFileSync(compact, ledger(checkpoint, newPrompt,
+    { type: 'PLANNER_RESPONSE', step_index: 7, input_tokens: 4000, cache_read_tokens: 6000, output_tokens: 300,
+      content: 'Here is the result'.repeat(10), tool_calls: [{ name: 'read_file', args: { Path: 'note.md' } }] },
+    { type: 'GENERIC', step_index: 8, content: 'data' }
+  ) + '\n{"type":');
+  utimesSync(compact, 11, 11); // Different size with the same mtime.
+  const context = engine.read(target);
+  assert.equal(context.usedTokens, 10_308);
+  assert.equal(context.compactionCount, 1);
+  assert.equal(context.compactionSavedTokens, 90_100);
+  assert.equal(context.cacheReadTokens, 6000);
+  assert.equal(context.cacheHitRate, 60);
+  assert.equal(context.sessionCacheRate, 36_000 / 110_500 * 100);
+  assert.equal(context.freeTokens, context.limitTokens - context.usedTokens);
+  assert.deepEqual(Object.keys(context.buckets), ['messages', 'replies', 'tools', 'system']);
+  for (const { tokens, pct } of Object.values(context.buckets)) {
+    assert.ok(tokens > 0);
+    assert.equal(pct, tokens / context.usedTokens * 100);
+  }
+  assert.equal(Object.values(context.buckets).reduce((sum, bucket) => sum + bucket.tokens, 0), context.usedTokens);
+  assert.deepEqual(context.topTools, [{ name: 'read_file', tokens: context.buckets.tools.tokens }]);
+  assert.equal(context.skillsCount, 1);
+  assert.equal(context.mcpCount, 1);
+  assert.equal(context.updatedAt, 11_000);
+  assert.notEqual(context.etag, pending.etag);
+  assert.equal(engine.read(target), context);
+
+  const estimated = parseContext(ledger({ type: 'USER_INPUT', content: 'First prompt' }));
+  assert.ok(estimated.usedTokens > 10_000);
+  assert.ok(estimated.buckets.messages.tokens > 0);
+  assert.equal(estimated.cacheHitRate, 0);
+});
+
+test('Context reads SQLite model and actual window, then falls back through a transient lock', t => {
+  const sqlite = process.getBuiltinModule?.('node:sqlite');
+  const Database = sqlite?.DatabaseSync ?? sqlite?.Database;
+  const { runtime } = bridge(t);
+  const appData = join(runtime, 'host');
+  const logs = join(appData, 'brain', 'ledger', '.system_generated', 'logs');
+  const dbPath = join(appData, 'conversations', 'ledger.db');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(dirname(dbPath), { recursive: true });
+  writeFileSync(join(logs, 'transcript.jsonl'), planner(25_000));
+  const engine = createContextEngine({ pollMs: 0 });
+  const target = engine.select('ledger', appData);
+  assert.equal(engine.read(target).contextLimit, 512_000);
+  writeFileSync(join(appData, 'antigravity_state.pbtxt'), 'last_selected_agent_model: MODEL_PLACEHOLDER_M525');
+  const fromState = engine.read(target);
+  assert.equal(fromState.model, 'gemini-4-hydrogen-high');
+  assert.equal(fromState.contextLimit, 256_000);
+  if (!Database) return;
+
+  function varint(value) {
+    const bytes = [];
+    while (value >= 128) {
+      bytes.push((value % 128) | 128);
+      value = Math.floor(value / 128);
+    }
+    return Buffer.from([...bytes, value]);
+  }
+  const field = (id, bytes) => Buffer.concat([varint(id * 8 + 2), varint(bytes.length), bytes]);
+  const integer = (id, value) => Buffer.concat([varint(id * 8), varint(value)]);
+  const db = new Database(dbPath);
+  try {
+    db.exec('CREATE TABLE steps (idx INTEGER, metadata BLOB); CREATE TABLE executor_metadata (data BLOB)');
+    db.prepare('INSERT INTO steps VALUES (1, ?)').run(field(24, field(12, Buffer.from('gemini-4-carbon-high'))));
+    db.prepare('INSERT INTO executor_metadata VALUES (?)').run(field(10, field(2, integer(5, 1_000_000))));
+    db.exec('BEGIN EXCLUSIVE');
+    assert.equal(engine.read(target).model, fromState.model);
+    assert.equal(engine.read(target).contextLimit, 256_000);
+    db.exec('ROLLBACK');
+    const fromDb = engine.read(target);
+    assert.equal(fromDb.model, 'gemini-4-carbon-high');
+    assert.equal(fromDb.contextLimit, 1_000_000);
+  } finally {
+    db.close();
+  }
+});
+
+test('sidebar publishes an atomic Context summary and desktop uses it only while fresh and in scope', t => {
+  runSidecarTest(t, `
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { spawnSync } = await import('node:child_process');
+    const { dirname, join } = await import('node:path');
+    const { readContextSnapshot } = await import('./scripts/runtime-paths.mjs');
+    const { createAntigravityAdapter } = await import('./desktop/adapters/antigravity.mjs');
+    const runtime = process.env.GEMINI_CHAN_DATA_DIR;
+    const appData = join(runtime, 'host');
+    const path = join(appData, 'brain', 'same-chat', '.system_generated', 'logs', 'transcript.jsonl');
+    const contextPath = join(runtime, 'context-snapshot.json');
+    mkdirSync(dirname(path), { recursive: true });
+    const planner = input_tokens => JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens });
+    writeFileSync(path, planner(12000));
+    const visible = routes.get('POST /api/conversation/visible');
+    const report = { conversationId: 'same-chat', activatedAt: Date.now() };
+    const side = visible(report).context;
+    assert.equal(side.usedTokens, 12000);
+    assert.deepEqual(readContextSnapshot(contextPath).context, side);
+    delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    const desktop = createAntigravityAdapter({ actions: [], quotes: {} });
+    assert.deepEqual(desktop.snapshot(false).context, side);
+    writeFileSync(path, planner(42000));
+    assert.equal(desktop.snapshot(false).context.usedTokens, 12000);
+    globalThis.advanceClock = 2500;
+    assert.equal(readContextSnapshot(contextPath), undefined);
+    assert.equal(desktop.snapshot(false).context.usedTokens, 42000);
+    const refreshed = visible(report).context;
+    assert.notEqual(refreshed.etag, side.etag);
+    assert.deepEqual(desktop.snapshot(false).context, refreshed);
+    assert.equal(routes.get('GET /api/state')({ conversationId: 'other-chat' }).context.isEmpty, true);
+    assert.deepEqual(desktop.snapshot(false).context, refreshed);
+
+    let activity;
+    for (const [index, hookEventName] of ['SessionStart', 'PreInvocation', 'PreToolUse',
+      'PostToolUse', 'PostInvocation', 'Stop'].entries()) {
+      const nextUsage = 50000 + index;
+      writeFileSync(path, planner(nextUsage));
+      assert.equal(spawnSync(process.execPath, ['scripts/hook-bridge.mjs'], {
+        input: JSON.stringify({ hookEventName, conversationId: 'same-chat' })
+      }).status, 0);
+      const next = readJson(join(runtime, 'state.json')).sessions['same-chat'].contextActivity;
+      assert.notEqual(next.eventId, activity);
+      activity = next.eventId;
+      assert.equal(desktop.snapshot(false).context.usedTokens, nextUsage);
+      const newContext = visible(report).context;
+      assert.equal(newContext.usedTokens, nextUsage);
+      assert.deepEqual(desktop.snapshot(false).context, newContext);
+    }
+  `, { scopedHost: true, controlledClock: true });
+});
+
+test('desktop startup uses the clicked pane before spawning and late background requests preserve it', t => {
+  runSidecarTest(t, `
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const { createAntigravityAdapter } = await import('./desktop/adapters/antigravity.mjs');
+    const { activeFile, contextFile, appData } = {
+      activeFile: join(process.env.GEMINI_CHAN_DATA_DIR, 'active-conversation.json'),
+      contextFile: join(process.env.GEMINI_CHAN_DATA_DIR, 'context-snapshot.json'),
+      appData: join(process.env.GEMINI_CHAN_DATA_DIR, 'host')
+    };
+    function transcript(id, input_tokens) {
+      const path = join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens }));
+    }
+    const state = routes.get('GET /api/state');
+    const visible = routes.get('POST /api/conversation/visible');
+    const toggle = routes.get('POST /api/desktop-pet/toggle');
+    const now = Date.now();
+    const other = { conversationId: 'other-chat', activatedAt: now - 100 };
+    const current = { conversationId: 'current-chat', activatedAt: now };
+    transcript('other-chat', 214000);
+    transcript('current-chat', 109000);
+    assert.equal(visible(other).context.usedTokens, 214000);
+    assert.equal(state(current).context.usedTokens, 109000);
+    assert.equal(readJson(contextFile).context.conversationId, 'other-chat');
+    transcript('current-chat', 110000);
+
+    const desktop = createAntigravityAdapter({ actions: [], quotes: {} });
+    globalThis.beforeDesktopStart = () => {
+      assert.equal(readJson(activeFile).conversationId, 'current-chat');
+      assert.equal(readJson(contextFile).context.usedTokens, 110000);
+      assert.equal(desktop.snapshot(false).context.usedTokens, 110000);
+    };
+    assert.equal(toggle(current).context.usedTokens, 110000);
+    assert.equal(state(other).context.usedTokens, 214000);
+    assert.equal(visible(other).context.usedTokens, 214000);
+    assert.equal(readJson(contextFile).context.conversationId, 'current-chat');
+    assert.equal(desktop.snapshot(false).context.conversationId, 'current-chat');
+
+    transcript('current-chat', 111000);
+    assert.equal(visible({ ...current, activatedAt: now + 100 }).context.usedTokens, 111000);
+    assert.equal(readJson(contextFile).context.usedTokens, 111000);
+    assert.equal(desktop.snapshot(false).context.usedTokens, 111000);
+  `, { scopedHost: true });
+});
+
+test('the third work tap plays a single pout and then restores live work', () => {
+  const pokes = createPetPokes();
+  assert.match(pokes.react('coding', 100).text, /coding/);
+  const sweat = pokes.resolve('coding', 100);
+  assert.equal(pokes.resolve('wrench', 1700).token, sweat.token);
+  assert.match(pokes.react('searching', 1800).text, /trail/);
+  assert.equal(pokes.resolve('searching', 1800).token, sweat.token);
+  assert.deepEqual(pokes.react('reading', 2500), { id: 'pout_turn', reason: 'work' });
+  const { token } = pokes.resolve('reading', 2500);
+  assert.equal(pokes.react('wrench', 2700), null);
+  assert.equal(pokes.resolve('wrench', 3000).token, token);
+  assert.equal(pokes.finish('old token'), false);
+  assert.equal(pokes.finish(token), true);
+  assert.equal(pokes.resolve('wrench', 3100), undefined);
+  assert.equal(pokes.react('wrench', 3200).id, 'sweat');
+});
+
+test('five idle taps fit a rolling six-second window and reset after the pout', () => {
+  const pokes = createPetPokes();
+  for (const time of [0, 1500, 3000, 4500]) assert.equal(pokes.react(null, time).id, 'petting');
+  assert.deepEqual(pokes.react(null, 6000), { id: 'pout_turn', reason: 'idle' });
+  assert.equal(pokes.resolve(null, 6000 + oneShotMs - 1).id, 'pout_turn');
+  assert.equal(pokes.resolve(null, 6000 + oneShotMs), undefined);
+  for (const time of [12_000, 13_500, 15_000, 16_500, 18_001]) {
+    assert.equal(pokes.react(null, time).id, 'petting');
+  }
+  assert.deepEqual(pokes.react(null, 19_000), { id: 'pout_turn', reason: 'idle' });
+  pokes.reset();
+  assert.equal(pokes.resolve(null, 19_001), undefined);
+  assert.equal(pokes.react('coding', 19_002).id, 'sweat');
+  assert.equal(pokes.react(null, 19_003).id, 'petting');
+});
+
+test('sidecar shows the contextual pout and resumes its pose after playback', t => {
+  runSidecarTest(t, `
+    const { hookStatePath, setUnifiedConfig } = await import('./scripts/runtime-paths.mjs');
+    const act = routes.get('POST /api/action');
+    const finish = routes.get('POST /api/action/finished');
+    setUnifiedConfig({ language: 'zh' });
+    for (let i = 0; i < 4; i++) {
+      assert.equal(act({ action: 'pet' }).state, 'petting');
+      globalThis.advanceClock += 1000;
+    }
+    const idle = act({ action: 'pet' });
+    assert.equal(idle.state, 'pout_turn');
+    assert.match(idle.notice.text, /发型/);
+    assert.equal(act({ action: 'pet' }).oneShotToken, idle.oneShotToken);
+    assert.equal(finish({ token: idle.oneShotToken }).state, 'idle');
+    writeJson(hookStatePath, { state: 'coding', event: 'PreToolUse', updatedAt: Date.now() });
+    for (let i = 0; i < 2; i++) {
+      assert.equal(act({ action: 'pet' }).state, 'sweat');
+      globalThis.advanceClock += 100;
+    }
+    const work = act({ action: 'pet' });
+    assert.equal(work.state, 'pout_turn');
+    assert.equal(work.work, 'coding');
+    assert.match(work.notice.text, /刚数到哪/);
+    assert.equal(finish({ token: work.oneShotToken }).state, 'coding');
+  `, { controlledClock: true });
+});
+
+test('ring buttons toggle independently and switch the shared report immediately', () => {
+  class Ring extends EventTarget {
+    hidden = false;
+    expanded = 'false';
+
+    setAttribute(name, value) {
+      assert.equal(name, 'aria-expanded');
+      this.expanded = value;
+    }
+
+    click() { this.dispatchEvent(new Event('click')); }
+  }
+  const quota = new Ring();
+  const context = new Ring();
+  const shown = [];
+  const popover = bindRingPopover({ quota, context }, kind => shown.push(kind));
+  quota.click();
+  assert.deepEqual([quota.expanded, context.expanded], ['true', 'false']);
+  quota.click();
+  context.click();
+  context.click();
+  context.click();
+  quota.click();
+  assert.deepEqual([quota.expanded, context.expanded], ['true', 'false']);
+  context.click();
+  assert.deepEqual([quota.expanded, context.expanded], ['false', 'true']);
+  context.hidden = true;
+  popover.refresh();
+  context.click();
+  assert.deepEqual(shown, ['quota', null, 'context', null, 'context', 'quota', 'context', null]);
+  assert.deepEqual([quota.expanded, context.expanded], ['false', 'false']);
+});
+
+test('desktop and sidecar share the same dark bubble palette across all variants', () => {
+  const shared = readFileSync(new URL('../sidecars/gemini_chan/styles.css', import.meta.url), 'utf8');
+  const desktop = readFileSync(new URL('../desktop/styles.css', import.meta.url), 'utf8');
+  const html = readFileSync(new URL('../desktop/index.html', import.meta.url), 'utf8');
+  assert.match(html, /href="\.\.\/sidecars\/gemini_chan\/styles\.css"/);
+  assert.match(html, /<button[^>]+id="context-ring"/);
+  assert.match(shared, /--bubble-fill: #171c27/);
+  assert.match(shared, /--bubble-sheen: #242d3d/);
+  assert.match(shared, /--bubble-edge: linear-gradient\(90deg, #6798ee, #9d9bea 27%, #d799c8 54%, #dfb66e 76%, #79bda4 100%\)/);
+  for (const property of ['fill', 'sheen', 'edge', 'text']) {
+    const declarations = new RegExp('--bubble-' + property + ':', 'g');
+    assert.equal((shared + desktop).match(declarations)?.length, 1);
+  }
+  assert.match(shared, /\[data-bubble-style="thought"\]::after/);
+  assert.match(shared, /\[data-bubble-style="love"\] \.bubble-heart/);
+  assert.match(desktop, /\[data-quota-report\] \.quote-line\s*\{[^}]*grid-template-columns/);
+});
+
+test('quiet task bubbles preserve new turns, completions, errors and quota alongside same-turn deduplication', () => {
+  const bubbles = createEventBubbles();
+  const call = (state, now, fields, options) => bubbles({ state, ...fields }, now, true, options);
+  assert.deepEqual(call('coding', 0, { turnId: 'one' }), { id: 'coding' });
+  assert.equal(call('searching', 400, { turnId: 'one' }), null);
+  assert.deepEqual(call('done', 700, { eventId: 'done' }), { id: 'done' });
+  assert.equal(call('done', 900, { eventId: 'done' }), null);
+  assert.deepEqual(call('thinking', 1000, { turnId: 'two' }), { id: 'thinking' });
+  assert.equal(call('reading', 1400, { turnId: 'two' }), null);
+  assert.equal(call('error', 1600, { eventId: 'err', quotaLow: true }, { ready: false }), null);
+  assert.deepEqual(call('error', 2400, { eventId: 'err', quotaLow: true }), { id: 'error' });
+  assert.deepEqual(call('error', 3600, { eventId: 'err', quotaLow: true }), { id: 'low_quota' });
+  assert.deepEqual(call('error', 4800, { eventId: 'err-again', quotaLow: true }), { id: 'error' });
+  assert.deepEqual(call('proud', 6000, { eventId: 'finish' }), { id: 'proud' });
+  assert.deepEqual(call('idle', 7200, { quotaAlert: '20%', quotaLow: true }), { id: 'low_quota', text: '20%' });
+  assert.equal(call('idle', 7400, { quotaAlert: '20%', quotaLow: true }), null);
+  assert.deepEqual(call('idle', 7600, { quotaAlert: '10%', quotaLow: true }), { id: 'low_quota', text: '10%' });
+});
+
+test('short turns leave ordered bubble events even when hooks overwrite the current pose between polls', t => {
+  const hook = bridge(t);
+  const start = hook('PreInvocation');
+  assert.equal(hook('PreToolUse', { toolCall: { name: 'read_file' } }).turnId, start.turnId);
+  hook('PostToolUse', { error: true });
+  hook('Stop', { terminationReason: 'NO_TOOL_CALL' });
+  const next = hook('PreInvocation');
+  const bubbles = createEventBubbles();
+  const call = () => bubbles({ ...next, state: 'reading' }, next.updatedAt);
+  assert.notEqual(next.turnId, start.turnId);
+  assert.deepEqual([call(), call(), call(), call(), call()],
+    [{ id: 'thinking' }, { id: 'error' }, { id: 'done' }, { id: 'thinking' }, null]);
+});
+
+test('idle chatter respects the quiet interval, recent activity and explicit automatic mute', () => {
+  const bubbles = createEventBubbles(() => 0.5);
+  const call = (state, now, activityAt, options) => bubbles({ state, activityAt }, now, true, options);
+  assert.equal(call('idle', 0, 0), null);
+  assert.equal(call('idle', 119_999, 0), null);
+  assert.deepEqual(call('idle', 120_000, 0), { id: 'idle', ambient: true });
+  assert.equal(call('idle', 120_100, 120_100), null);
+  assert.equal(call('idle', 240_099, 120_100), null);
+  assert.equal(call('idle', 240_100, 120_100, { enabled: false }), null);
+  assert.equal(call('thinking', 240_200, 240_200, { enabled: false }), null);
+  assert.equal(call('thinking', 240_300, 240_200), null);
+  assert.deepEqual(call('done', 240_400, 240_400), { id: 'done' });
+});
+
+test('toy selection gates chase, lets work interrupt it and throttles toy bubbles across changes', () => {
+  const toy = createToyPlay(() => 0);
+  assert.equal(toy.approach('idle', 0), null);
+  toy.select('feather');
+  assert.equal(toy.approach('coding', 5), null);
+  assert.deepEqual(toy.approach('idle', 10), { action: 'spin', text: 'Ooh! Catch it!' });
+  assert.equal(toy.resolve('idle', 20), 'spin');
+  assert.equal(toy.resolve('searching', 30), null);
+  assert.equal(toy.resolve('idle', 40), null);
+  assert.equal(toy.approach('idle', 1000), null);
+  toy.select('yarn');
+  assert.equal(toy.approach('idle', 2000).text, '');
+  assert.equal(toy.approach('idle', 2100, true), null);
+  assert.equal(toy.resolve('idle', 4000), 'running');
+  assert.equal(toy.approach('idle', 27_000).text, 'Nya~!');
+  toy.select(null);
+  assert.equal(toy.resolve('idle', 25_001), null);
+  assert.equal(toy.kind, null);
+});
+
+test('all 29 actions and interaction pools have English, Chinese and Japanese copy', () => {
+  const actions = read('sidecars/gemini_chan/actions.json');
+  const en = read('sidecars/gemini_chan/quotes.json');
+  const zh = read('sidecars/gemini_chan/quotes-zh.json');
+  const ja = read('sidecars/gemini_chan/quotes-ja.json');
+  const custom = {
+    states: { idle: ['Custom purr'] }, ambient: ['Custom whisper'],
+    languages: { ja: { states: { idle: ['追加の台詞'] } } }
+  };
+  const books = mergeLocalizedQuotes(actions.map(action => action.id), en, { zh, ja }, custom);
+  for (const [language, book] of Object.entries(books)) {
+    assert.equal(Object.keys(book.states).length, 29);
+    const script = { en: /[a-z]/i, zh: /\p{Script=Han}/u, ja: /\p{Script=Hiragana}/u }[language];
+    assert.ok(book.ambient.length >= 8);
+    assert.match(book.ambient.join(' '), script);
+    for (const action of actions) {
+      assert.ok(book.states[action.id].length >= (action.id in fallbacks ? 1 : 4));
+      assert.match(book.states[action.id].join(' '), script, action.id);
+      if (language !== 'en') assert.match(actionLabel(language, action), /[^\x00-\x7F]/);
+    }
+    const pokes = createPetPokes();
+    for (let i = 0; i < 8; i++) {
+      const work = ['coding', 'thinking', 'wrench', 'reading', 'searching', 'sweat', 'holo_desk', 'holo_panels'][i];
+      assert.match(pokes.react(work, i * 3000, language).text, script);
+    }
+    assert.match(book.pout.work, script);
+    assert.match(book.pout.idle, script);
+    assert.notEqual(book.pout.work, book.pout.idle);
+    const toy = createToyPlay(() => 0);
+    for (const kind of ['feather', 'yarn']) {
+      toy.select(kind);
+      assert.match(toy.approach('idle', 0, true, language).text, script);
+    }
+  }
+  assert.ok(books.en.states.idle.includes('Custom purr'));
+  assert.ok(books.en.ambient.includes('Custom whisper'));
+  assert.ok(books.ja.states.idle.includes('追加の台詞'));
+  assert.ok(!books.zh.states.idle.includes('Custom purr'));
+  assert.deepEqual(Object.keys(languages), ['en', 'zh', 'ja']);
+  assert.deepEqual(Object.keys(languages).map(lang => translate(lang, 'Desktop Pet')),
+    ['Desktop Pet', '桌宠', 'デスクトップペット']);
+  assert.equal(normalizeLanguage('EN'), 'en');
+});
+
+test('unified configuration migrates legacy files once and preserves all eight visibility masks', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-p1-config-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const path = join(directory, 'unified-config.json');
+  const oldPresentation = join(directory, 'presentation.json');
+  writeJson(oldPresentation, { showPet: false, showQuotaRing: true, showContextRing: false, language: 'zh' });
+  writeJson(join(directory, 'desktop-settings.json'), {
+    side: 'right', scale: 1.2, alwaysOnTop: false, showBubble: false, position: { x: 92, y: 73 }
+  });
+  writeJson(join(directory, 'settings.json'), { settings: { showQuota: false, quietBubbles: false, sfxEnabled: true } });
+  writeJson(join(directory, 'quota-selection.json'), { id: 'claude:weekly' });
+  assert.deepEqual(readUnifiedConfig(path), {
+    showPet: false, showQuotaRing: true, showContextRing: false, lastActiveDesktopMask: 2,
+    language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
+    side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
+    showSidecarContextCard: true, showSidecarQuotaCard: false, autoMode: true, pinned: null, revision: 1
+  });
+  assert.equal(readPresentation(oldPresentation).showPet, false);
+  writeJson(oldPresentation, { language: 'en' });
+  assert.equal(readPresentation(oldPresentation).language, 'zh');
+  assert.ok(setPresentation('language', 'ja', oldPresentation));
+  assert.equal(setPresentation('language', 'de', oldPresentation), false);
+  assert.equal(readJson(path).revision, 2);
+
+  const display = mask => Object.fromEntries(displayKeys.map((key, index) => [key, Boolean(mask & (1 << index))]));
+  for (let mask = 1; mask < 8; mask++) {
+    assert.ok(setUnifiedConfig(display(mask), path));
+    const active = readUnifiedConfig(path);
+    assert.equal(desktopMask(active), mask);
+    assert.equal(active.lastActiveDesktopMask, mask);
+    assert.ok(toggleDesktopMask(path));
+    const paused = readUnifiedConfig(path);
+    assert.equal(desktopMask(paused), 0);
+    assert.equal(paused.lastActiveDesktopMask, mask);
+    assert.equal(paused.revision, active.revision + 1);
+    assert.ok(toggleDesktopMask(path));
+    const restored = readUnifiedConfig(path);
+    assert.equal(desktopMask(restored), mask);
+    assert.equal(restored.revision, paused.revision + 1);
+    assert.ok(setUnifiedConfig(display(mask), path));
+    assert.equal(readUnifiedConfig(path).revision, restored.revision);
+  }
+  assert.equal(setUnifiedConfig({ revision: 0 }, path), false);
+  for (const scale of desktopScales) {
+    assert.equal(setUnifiedConfig({ scale }, path), true);
+    assert.equal(readUnifiedConfig(path).scale, scale);
+  }
+  for (const scale of [0.4, 0.7, 1.6, 2, '1.4']) assert.equal(setUnifiedConfig({ scale }, path), false);
+  assert.equal(setUnifiedConfig({ contextRingMode: 'other' }, path), false);
+});
+
+test('native sidecar serves a parseable import-free /app.js bundle', t => {
+  runSidecarTest(t, String.raw`
+    const response = routes.get('GET /app.js')();
+    assert.equal(response.status, 200);
+    const bundleText = await response.text();
+    assert.doesNotThrow(() => new Function(bundleText));
+    assert.match(bundleText, /function renderContextBreakdown/);
+    assert.match(bundleText, /bell: \[/);
+    assert.match(bundleText, /Desktop Pet/);
+    assert.doesNotMatch(bundleText, /Sidebar only/);
+    assert.doesNotMatch(bundleText, /^\s*(?:import|export)\s/m);
+  `);
+});
+
+test('sidecar cards and desktop rings sync independently in both directions', t => {
+  runSidecarTest(t, `
+    const { desktopToyPath, readUnifiedConfig, setUnifiedConfig, unifiedConfigPath } = await import('./scripts/runtime-paths.mjs');
+    const { spawnSync } = await import('node:child_process');
+    const state = routes.get('GET /api/state');
+    const setting = routes.get('POST /api/presentation');
+    const toggle = routes.get('POST /api/desktop-pet/toggle');
+    const ring = routes.get('POST /api/context/visibility');
+    const toy = routes.get('POST /api/desktop-pet/toy');
+    assert.equal(state().showContext, true);
+    assert.equal(state().desktopPet.active, false);
+    assert.equal(toggle().display.lastActiveDesktopMask, 7);
+    assert.equal(state().desktopPet.active, true);
+    assert.equal(ring({ visible: false }).showContext, true);
+    assert.equal(readUnifiedConfig().showContextRing, false);
+    const before = state().display.revision;
+    const changed = spawnSync(process.execPath, ['--input-type=module', '--eval',
+      "import { setUnifiedConfig } from './scripts/runtime-paths.mjs'; if (!setUnifiedConfig({ showContextRing: true, contextRingMode: 'tokens', side: 'right', alwaysOnTop: false, showBubble: false })) process.exit(1)"
+    ], { encoding: 'utf8' });
+    assert.equal(changed.status, 0, changed.stderr);
+    assert.equal(state().display.revision, before + 1);
+    assert.equal(state().display.contextRingMode, 'tokens');
+    assert.equal(state().desktopSide, 'right');
+    assert.equal(state().display.alwaysOnTop, false);
+    assert.equal(state().settings.showBubble, false);
+    assert.equal(setting({ key: 'showSidecarContextCard', value: false }).showContext, false);
+    assert.equal(setting({ key: 'showSidecarQuotaCard', value: false }).settings.showQuota, false);
+    assert.equal(state().display.showContextRing, true);
+    assert.equal(state().display.showQuotaRing, true);
+    assert.deepEqual(readJson(unifiedConfigPath), state().display);
+    assert.equal(toy({ kind: 'feather' }).display.showPet, true);
+    assert.equal(readJson(desktopToyPath).kind, 'feather');
+    assert.equal(toy({ kind: 'invalid' }).status, 400);
+    assert.equal(setting({ key: 'showPet', value: false }).display.lastActiveDesktopMask, 6);
+    assert.equal(toy({ kind: 'yarn' }).status, 400);
+    assert.equal(toggle().display.showPet, true);
+    assert.equal(state().display.lastActiveDesktopMask, 7);
+    assert.equal(toggle().display.showPet, false);
+    assert.equal(state().desktopPet.running, false);
+    assert.equal(toggle().display.showPet, true);
+    assert.equal(state().desktopPet.running, true);
+    assert.deepEqual(globalThis.desktopOperations, ['start', 'start', 'start', 'start', 'start', 'stop', 'start']);
+    assert.ok(setUnifiedConfig({ scale: 0.8, language: 'ja' }));
+    assert.equal(state().display.scale, 0.8);
+    assert.equal(state().language, 'ja');
+  `);
+});
+
+test('desktop config watcher sees atomic sidebar writes and can refresh from mtime on a tick', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-p1-watch-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const path = join(directory, 'unified-config.json');
+  const previous = readUnifiedConfig(path);
+  let received;
+  const notification = new Promise(resolve => { received = resolve; });
+  const monitor = watchUnifiedConfig(received, path);
+  t.after(() => monitor.close());
+  assert.equal(monitor.read().revision, previous.revision);
+  assert.ok(setUnifiedConfig({ scale: 1.2, contextRingMode: 'tokens', showContextRing: false }, path));
+  assert.equal(monitor.read().revision, previous.revision + 1);
+  const observed = await Promise.race([
+    notification,
+    new Promise((_, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Desktop did not receive the configuration update')), 350);
+      t.after(() => clearTimeout(timeout));
+    })
+  ]);
+  assert.equal(observed.scale, 1.2);
+  assert.equal(observed.contextRingMode, 'tokens');
+  assert.equal(observed.showContextRing, false);
+});
+
+test('CTX shows a visible zero origin, a minimum nonzero arc and two readings', () => {
+  const zero = { isEmpty: true, usedPct: 0, usedTokens: 0, contextLimit: 512000 };
+  assert.deepEqual(contextRingReadout(zero, 'percent'), {
+    primary: '0%', secondary: '0 · CTX', showOrigin: true, arc: 0
+  });
+  assert.deepEqual(contextRingReadout(zero, 'tokens'), {
+    primary: '0', secondary: '0%', showOrigin: true, arc: 0
+  });
+  assert.equal(contextRingReadout({ ...zero, usedTokens: 100, usedPct: 0.02 }, 'percent').arc, 3);
+  const context = { usedPct: 12.3046875, usedTokens: 63000, contextLimit: 512000 };
+  assert.deepEqual(contextReadouts(context), { usedPct: 12.3046875, percent: '12.3%', tokens: '63.0k / 512k' });
+  assert.deepEqual(contextRingReadout(context, 'percent'), {
+    primary: '12%', secondary: '63k · CTX', showOrigin: false, arc: 12.3046875
+  });
+  assert.deepEqual(contextRingReadout(context, 'tokens'), {
+    primary: '63k', secondary: '12%', showOrigin: false, arc: 12.3046875
+  });
+  assert.equal(contextRingReadout({ usedPct: 105, usedTokens: 540000 }, 'tokens').arc, 100);
+  assert.equal(contextRingReadout(null, 'percent').showOrigin, false);
+  const html = readFileSync(join(root, 'desktop/index.html'), 'utf8');
+  const styles = readFileSync(join(root, 'desktop/styles.css'), 'utf8');
+  assert.match(html, /id="context-ring"[\s\S]*?class="quota-track"[^>]*>[\s\S]*?class="context-origin" cx="20" cy="3\.5"/);
+  assert.match(styles, /#context-ring \.quota-track \{ stroke: #[a-f\d]+; \}/i);
+  assert.match(styles, /#context-ring \{[^}]*width: 56px/);
+});
+
+test('sidecar changes the same display and language preferences as the desktop and routes interaction cues', t => {
+  runSidecarTest(t, `
+    const state = routes.get('GET /api/state');
+    const display = routes.get('POST /api/presentation');
+    const act = routes.get('POST /api/action');
+    const { readPresentation, setPresentation } = await import('./scripts/runtime-paths.mjs');
+    assert.equal(state().language, 'en');
+    assert.ok(setPresentation('language', 'ja'));
+    assert.equal(state().language, 'ja');
+    assert.equal(display({ key: 'language', value: 'zh' }).language, 'zh');
+    assert.equal(readPresentation().language, 'zh');
+    assert.equal(display({ key: 'showPet', value: false }).display.showPet, false);
+    assert.equal(display({ key: 'showQuotaRing', value: false }).display.showQuotaRing, false);
+    assert.equal(display({ key: 'showContextRing', value: false }).display.showContextRing, false);
+    assert.equal(state().display.showContextRing, false);
+    assert.equal(display({ key: 'sfxEnabled', value: true }).settings.sfxEnabled, true);
+    assert.equal(act({ action: 'done' }).sfxCue, 'done');
+    assert.equal(act({ action: 'reset_hype' }).sfxCue, 'done');
+    assert.equal(act({ action: 'pet' }).sfxCue, 'pet');
+    act({ action: 'coding' });
+    const poke = act({ action: 'pet' });
+    assert.equal(poke.sfxCue, 'poke');
+    assert.match(poke.notice.text, /写代码/);
+    assert.equal(poke.notice.language, 'zh');
+  `);
+});
+
+test('rings-only hit regions exclude the hidden pet, transparent corners and gaps', () => {
+  const element = (left, top, width, height, hidden = false) => ({
+    hidden, getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height })
+  });
+  const pet = element(240, 0, 304, 296, true);
+  const quota = element(184, 240, 52, 52);
+  const context = element(124, 240, 52, 52);
+  const report = element(40, 120, 236, 96, true);
+  const shapes = new Map([[quota, { circle: true }], [context, { circle: true }], [report, { cornerRadius: 14 }]]);
+  const measure = () => measureVisibleHitRegions([pet, quota, context, report], shapes);
+  const hit = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 1, measure());
+  assert.ok(hit(210, 266));
+  assert.ok(hit(150, 266));
+  assert.equal(hit(185, 241), false);
+  assert.equal(hit(180, 266), false);
+  assert.equal(hit(320, 160), false);
+  assert.equal(hit(100, 160), false);
+  report.hidden = false;
+  assert.ok(hit(100, 160));
+  const shape = windowHitShape(measure(), 0.8);
+  assert.ok(shape.some(row => row.height === 1 && row.width >= 40));
+  assert.equal(hit(41, 121), false);
+  assert.ok(shape.some(row => row.height === 1 && row.x === 32 && row.width >= 180));
+});
+
+test('sound scenes schedule the chime, knock, arpeggio and two bell partials', async () => {
+  const oscillators = [];
+  const filters = [];
+  const parameter = () => ({
+    values: [],
+    setValueAtTime(value, time) { this.values.push([value, time]); },
+    exponentialRampToValueAtTime(value, time) { this.values.push([value, time]); }
+  });
+  const node = () => ({ connect: next => next, disconnect() {} });
+  class Audio {
+    state = 'running';
+    currentTime = 1;
+    destination = node();
+    createBiquadFilter() {
+      const filter = { ...node(), frequency: {}, Q: {} };
+      filters.push(filter);
+      return filter;
+    }
+    createGain() { return { ...node(), gain: parameter() }; }
+    createOscillator() {
+      const oscillator = { ...node(), frequency: parameter(), start() {}, stop() {} };
+      oscillators.push(oscillator);
+      return oscillator;
+    }
+  }
+  let enabled = false;
+  const player = createSoundPlayer(Audio, () => enabled);
+  await player.play('pet');
+  assert.equal(oscillators.length, 0);
+  enabled = true;
+  await player.play('pet');
+  await player.play('poke');
+  await player.play('done');
+  assert.equal(oscillators.length, 10);
+  assert.deepEqual(oscillators.filter((_, index) => index % 2 === 0)
+    .map(oscillator => oscillator.frequency.values[0][0]), [1046.5, 392, 523.25, 659.25, 783.99]);
+  assert.ok(oscillators[0].frequency.values[1][0] < 1046.5);
+  assert.ok(filters.every(filter => filter.type === 'lowpass'));
+  await player.play('bell');
+  assert.deepEqual(oscillators.slice(10).map(oscillator => oscillator.frequency.values[0][0]), [1760, 3520]);
+  await player.play('compaction');
+  await player.play('pop');
+  assert.deepEqual(oscillators.slice(12).filter((_, index) => index % 2 === 0)
+    .map(oscillator => oscillator.frequency.values[0][0]), [1174.66, 1567.98, 2093, 620]);
+  assert.equal(soundForAction('petting'), 'pet');
+  assert.equal(soundForAction('idle'), undefined);
+  assert.equal(completionCue('reset_hype', 42), 42);
+  assert.equal(completionCue('done', 'turn-1'), 'turn-1');
+  assert.equal(completionCue('coding', 'turn-2'), null);
+});
+
+test('long successful turns earn Proud and Stop errors retain priority over milestones', t => {
+  const hook = bridge(t);
+  const started = hook('PreInvocation');
+  assert.equal(started.turnStartedAt, started.updatedAt);
+  assert.equal(started.turnToolCount, 0);
+  const tool = hook('PreToolUse', { toolCall: { name: 'client:' + 'write' + 'a'.repeat(148) } });
+  assert.equal(tool.state, 'coding');
+  assert.equal(tool.turnToolCount, 1);
+  const result = hook('PostToolUse');
+  assert.equal(result.turnToolCount, 1);
+  hook.seed({ ...result, turnStartedAt: result.updatedAt - 20_000 });
+  assert.equal(hook('Stop').state, 'proud');
+
+  const next = hook('PreInvocation');
+  assert.notEqual(next.turnId, started.turnId);
+  assert.equal(next.turnStartedAt, next.updatedAt);
+  assert.equal(next.turnToolCount, 0);
+  hook.seed({ ...next, turnStartedAt: next.updatedAt - 20_000, turnToolCount: 4 });
+  assert.equal(hook('Stop', { terminationReason: 'ERROR' }).state, 'error');
+});
+
+test('parallel PreToolUse hooks preserve every tool call in the turn counter', async t => {
+  const hook = bridge(t);
+  const started = hook('PreInvocation');
+  await Promise.all(Array.from({ length: 6 }, (_, index) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(root, 'scripts/hook-bridge.mjs')], {
+      env: { ...process.env, GEMINI_CHAN_DATA_DIR: hook.runtime }
+    });
+    child.on('error', reject);
+    child.on('exit', code => code === 0 ? resolve() : reject(new Error('Hook exit ' + code)));
+    child.stdin.end(JSON.stringify({
+      conversationId: 'test-session', hookEventName: 'PreToolUse', toolCall: { name: 'exec_' + index }
+    }));
+  })));
+  const stopped = hook('Stop');
+  assert.equal(stopped.turnStartedAt, started.turnStartedAt);
+  assert.equal(stopped.turnToolCount, 6);
+  assert.equal(stopped.state, 'spin');
+});
+
+test('work phases rotate within their pools at both ends of the beat and exclude the current pose', () => {
+  const phases = {
+    thinking: ['brainstorm', 'notes', 'holo_panels'],
+    coding: ['holo_desk', 'holo_panels'],
+    wrench: ['holo_panels', 'coding', 'sweat'],
+    reading: ['notes', 'searching'],
+    searching: ['notes', 'reading', 'holo_panels']
+  };
+  for (const [phase, choices] of Object.entries(phases)) {
+    for (const [index, expected] of choices.entries()) {
+      const random = index === 0 ? 0 : index === choices.length - 1 ? 1 - Number.EPSILON : index / choices.length;
+      const beat = 4500 + random * 2000;
+      const schedule = createPoseScheduler(() => random);
+      assert.equal(schedule(phase, 0), phase);
+      assert.equal(schedule(phase, beat - 1), phase);
+      assert.equal(schedule(phase, beat), expected);
+      assert.notEqual(schedule(phase, beat * 2), expected);
+    }
+  }
+});
+
+test('pose gate commits the latest phase at 2.8s and suppresses brief idle gaps', () => {
+  assert.equal(minPoseDwellMs, 2800);
+  assert.equal(workToIdleHoldMs, 2200);
+  const schedule = createPoseScheduler(() => 0);
+  assert.equal(schedule('coding', 0), 'coding');
+  assert.equal(schedule('reading', 800), 'coding');
+  assert.equal(schedule('wrench', 1600), 'coding');
+  assert.equal(schedule('searching', 2799), 'coding');
+  assert.equal(schedule('searching', 2800), 'searching');
+  assert.equal(schedule('idle', 3000), 'searching');
+  assert.equal(schedule('searching', 4900), 'searching');
+  assert.equal(schedule('idle', 5000), 'searching');
+  assert.equal(schedule('idle', 7199), 'searching');
+  assert.equal(schedule('idle', 7200), 'idle');
+
+  assert.equal(schedule('coding', 7201), 'coding');
+  assert.equal(schedule('wrench', 7202), 'coding');
+  assert.equal(schedule('error', 7203), 'error');
+  assert.equal(schedule('sweat', 7204), 'sweat');
+  assert.equal(schedule('petting', 7205, { immediate: true }), 'petting');
+  assert.equal(schedule('coding', 7206), 'coding');
+  assert.equal(schedule('done', 7207), 'done');
+  assert.equal(schedule('reading', 7208), 'reading');
+  assert.equal(schedule('proud', 7209), 'proud');
+  assert.equal(schedule('reading', 7210), 'reading');
+  assert.equal(schedule('spin', 7211), 'spin');
+});
+
+test('desktop shares the 90s work lease and keeps logical work separate from silent rotation', t => {
+  assert.equal(workLeaseMs, 90_000);
+  const hook = bridge(t);
+  let now = Date.now();
+  const start = hook('PreInvocation');
+  const adapter = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(hook.runtime, 'state.json'), quotaFile: join(hook.runtime, 'quota-snapshot.json'),
+    clock: () => now, random: () => 0.5
+  });
+  const playback = createActionPlayback({}, () => now);
+  const announce = createEventBubbles();
+  const get = () => adapter.snapshot(false, 'gemini:5h', false);
+  now = start.updatedAt;
+  assert.equal(playback.resolve(get()), 'thinking');
+  assert.equal(announce(get(), now).id, 'thinking');
+  now += 5500;
+  const rotated = get();
+  assert.equal(playback.resolve(rotated), 'notes');
+  assert.equal(rotated.work, 'thinking');
+  assert.equal(announce(rotated, now), null);
+  for (const [language, thinkingLine] of [['en', /thinking/], ['zh', /思路/], ['ja', /考え中/]]) {
+    const reaction = createPetPokes().react(rotated.work, now, language);
+    assert.equal(reaction.id, 'sweat');
+    assert.match(reaction.text, thinkingLine);
+  }
+  now = start.updatedAt + 89_999;
+  assert.equal(leasedWork(start, now), 'thinking');
+  assert.equal(get().work, 'thinking');
+  const lastPose = get().pose;
+  now++;
+  assert.equal(leasedWork(start, now), null);
+  assert.equal(playback.resolve(get()), lastPose);
+  now += 2200;
+  assert.equal(playback.resolve(get()), 'idle');
+});
+
+test('character drag temporarily shows dangling and release restores the current pose', () => {
+  assert.equal(dragAction({ character: true, moving: false }, 'coding'), 'coding');
+  assert.equal(dragAction({ character: false, moving: true }, 'coding'), 'coding');
+  assert.equal(dragAction({ character: true, moving: true }, 'coding'), 'dangling');
+  assert.equal(dragAction(null, 'coding'), 'coding');
+});
+
+test('idle rotation favors edge peek only near the two horizontal edges', () => {
+  const area = { x: -1280, y: 0, width: 1280, height: 800 };
+  const config = { showPet: true, side: 'left', scale: 1 };
+  const near = x => {
+    const placed = placeDesktopWindow({ x, y: 200 }, area, config);
+    return petNearHorizontalEdge(placed, placed.side, placed.scale, config, area);
+  };
+  assert.equal(near(-2000), true);
+  assert.equal(near(-960), false);
+  assert.equal(near(-100), true);
+  for (const [nearEdge, expected] of [[false, 'reading'], [true, 'edge_peek']]) {
+    let now = 0;
+    const playback = createActionPlayback({}, () => now, { actions, random: () => 0 });
+    assert.equal(playback.resolve({ state: 'idle' }, { nearEdge }), 'idle');
+    now = 6_000;
+    assert.equal(playback.resolve({ state: 'idle' }, { nearEdge }), expected);
+  }
+});
+
+test('feeding is a localized one-shot and errors take priority', () => {
+  assert.equal(translate('zh', 'Feed Tokens'), '投喂 Token');
+  assert.equal(translate('ja', 'Feed Tokens'), 'トークンをあげる');
+  const playback = createActionPlayback({ lockAction: true, pinned: 'coding' }, () => 100);
+  const { oneShot } = actions.find(action => action.id === 'eat_tokens');
+  playback.select('eat_tokens', { oneShot });
+  assert.equal(playback.resolve({ state: 'idle' }), 'eat_tokens');
+  assert.ok(playback.finishOneShot(playback.oneShotToken));
+  assert.equal(playback.resolve({ state: 'idle' }), 'coding');
+  const auto = createActionPlayback({}, () => 100);
+  auto.select('eat_tokens', { oneShot });
+  assert.equal(auto.resolve({ state: 'error' }), 'error');
+  assert.equal(auto.oneShotToken, undefined);
+});
+
+test('token feedback fires once per successful turn at 15k tokens and ignores other sessions', t => {
+  const hook = bridge(t);
+  const started = hook('PreInvocation');
+  const stopped = hook('Stop');
+  assert.equal(stopped.completedTurnId, started.turnId);
+  const reaction = createTokenReward();
+  const sample = (hook, usedTokens, state = hook.state) => ({
+    ...hook, state, context: { conversationId: hook.conversationId, usedTokens }
+  });
+  assert.equal(reaction(sample(started, 10_000)), false);
+  assert.equal(reaction(sample(started, 30_000)), false);
+  assert.equal(reaction(sample(stopped, 24_999)), false);
+  assert.equal(reaction(sample(stopped, 30_000, 'error')), false);
+  assert.equal(reaction(sample(stopped, 25_000)), true);
+  assert.equal(reaction(sample(stopped, 35_000)), false);
+  assert.equal(reaction(sample(started, 10_000)), false);
+  assert.equal(reaction(sample({ ...stopped, conversationId: 'other' }, 35_000)), false);
+  assert.equal(reaction(sample(stopped, 35_000)), false);
+  hook('PreInvocation');
+  hook('PostToolUse', { toolCall: { name: 'run_command' }, exitCode: 1 });
+  const failed = hook('Stop');
+  assert.ok(failed.errorUntil > failed.updatedAt);
+  assert.equal(failed.completedTurnId, undefined);
+});
+
+test('sidebar rotates silently, gates rapid hooks and acknowledges welcome and milestone clips', t => {
+  runSidecarTest(t, `
+    const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const finish = routes.get('POST /api/action/finished');
+    const time = Date.now();
+    Date.now = () => time + globalThis.advanceClock;
+    const tool = (state, eventId) => writeJson(hookStatePath, {
+      event: 'PreToolUse', eventId, state, turnId: 'turn', updatedAt: Date.now()
+    });
+    writeJson(hookStatePath, { event: 'SessionStart', state: 'wave', eventId: 'welcome', updatedAt: time, until: time + 6000 });
+    const welcome = state();
+    assert.equal(welcome.state, 'wave');
+    assert.equal(finish({ token: welcome.oneShotToken }).state, 'idle');
+    tool('coding', 'edit');
+    const coding = state();
+    assert.equal(coding.state, 'coding');
+    globalThis.advanceClock = 6500;
+    const rotated = state();
+    assert.ok(['holo_desk', 'holo_panels'].includes(rotated.state));
+    assert.equal(rotated.work, 'coding');
+    assert.equal(rotated.notice, null);
+    tool('wrench', 'command');
+    assert.equal(state().state, rotated.state);
+    globalThis.advanceClock += 2800;
+    assert.equal(state().state, 'wrench');
+    assert.equal(state().work, 'wrench');
+    writeJson(hookStatePath, { event: 'Stop', state: 'spin', eventId: 'reward', updatedAt: Date.now(), until: Date.now() + 6000 });
+    const reward = state();
+    assert.equal(reward.state, 'spin');
+    assert.equal(finish({ token: welcome.oneShotToken }).state, 'spin');
+    assert.equal(finish({ token: reward.oneShotToken }).state, 'idle');
+  `, { controlledClock: true });
+});
+
+test('sidebar holds sweat, headpats and spin through polling, hook changes and late decoding', t => {
+  runSidecarTest(t, `
+    const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const act = routes.get('POST /api/action');
+    const finish = routes.get('POST /api/action/finished');
+    const tick = ms => { globalThis.advanceClock += ms; return state(); };
+    const hook = (state, eventId, extra = {}) => writeJson(hookStatePath, {
+      state, eventId, event: 'PreToolUse', updatedAt: Date.now(), ...extra
+    });
+    hook('coding', 'edit');
+    const sweat = act({ action: 'pet' });
+    assert.equal(sweat.state, 'sweat');
+    assert.ok(sweat.oneShotToken);
+    assert.equal(tick(1600).oneShotToken, sweat.oneShotToken);
+    assert.equal(act({ action: 'pet' }).oneShotToken, sweat.oneShotToken);
+    hook('reading', 'read');
+    assert.equal(tick(3900).oneShotToken, sweat.oneShotToken);
+    assert.notEqual(finish({ token: sweat.oneShotToken }).state, 'sweat');
+
+    hook('idle', 'stopped', { event: 'Stop' });
+    const pat = act({ action: 'pet' });
+    assert.equal(pat.state, 'petting');
+    assert.equal(tick(2400).oneShotToken, pat.oneShotToken);
+    assert.equal(tick(2600).oneShotToken, pat.oneShotToken);
+    hook('error', 'failed', { errorUntil: Date.now() + 3200 });
+    const error = state();
+    assert.equal(error.state, 'error');
+    assert.notEqual(error.oneShotToken, pat.oneShotToken);
+    assert.equal(finish({ token: pat.oneShotToken }).oneShotToken, error.oneShotToken);
+    assert.equal(tick(5000).oneShotToken, error.oneShotToken);
+    finish({ token: error.oneShotToken });
+
+    hook('spin', 'reward', { event: 'Stop', until: Date.now() + 6000 });
+    const spin = state();
+    assert.equal(spin.state, 'spin');
+    assert.equal(tick(1900).oneShotToken, spin.oneShotToken);
+    hook('thinking', 'next-turn');
+    assert.equal(tick(4200).oneShotToken, spin.oneShotToken);
+    assert.equal(finish({ token: spin.oneShotToken }).state, 'thinking');
+    assert.equal(state().state, 'thinking');
+  `, { controlledClock: true });
+});
+
+test('clip locks delay pose changes, consume stale sources and recover from a missing receipt', () => {
+  const clips = createClipPlayback();
+  const events = [];
+  const sweat = { id: 'sweat', key: 'tap', complete: now => events.push(now) };
+  const locked = clips.resolve(sweat, 0);
+  assert.equal(clips.resolve(undefined, 1600), locked);
+  assert.equal(clips.resolve(undefined, 9000), locked);
+  const pout = { id: 'pout_turn', key: 'streak' };
+  const escalated = clips.resolve(pout, 9100, { interrupt: true });
+  assert.deepEqual(events, [9100]);
+  assert.equal(clips.finish(locked.token, 9200), false);
+  assert.equal(clips.resolve(pout, 9100 + clipTimeoutMs), undefined);
+  assert.equal(clips.finish(escalated.token, 22_000), false);
+});
+
+test('finished hook clips stay consumed when two conversations alternate', () => {
+  const hooks = createHookOneShots();
+  for (const state of ['wave', 'spin', 'done', 'proud']) {
+    const first = { state, eventId: state + ':first', until: 6000 };
+    const second = { state, eventId: state + ':second', until: 6000 };
+    assert.equal(hooks.resolve(first, 100).token, first.eventId);
+    hooks.finish(first.eventId);
+    assert.equal(hooks.resolve(second, 200).token, second.eventId);
+    hooks.finish(second.eventId);
+    assert.deepEqual(hooks.resolve(first, 500), { state: 'idle' });
+    assert.deepEqual(hooks.resolve(second, 500), { state: 'idle' });
+  }
+});
+
+test('duplicate Stop hooks leave the same spin event and deadline in place', t => {
+  const hook = bridge(t);
+  hook('PreInvocation');
+  for (let i = 0; i < 4; i++) hook('PreToolUse', { toolCall: { name: 'run_command' } });
+  const spin = hook('Stop');
+  assert.equal(spin.state, 'spin');
+  assert.deepEqual(hook('Stop'), spin);
+});
+
+test('desktop acknowledges only the current hook one-shot token', t => {
+  const hook = bridge(t);
+  let now = Date.now();
+  const welcome = hook('SessionStart');
+  now = welcome.updatedAt;
+  const adapter = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(hook.runtime, 'state.json'), quotaFile: join(hook.runtime, 'quota-snapshot.json'),
+    clock: () => now
+  });
+  const playback = createActionPlayback({}, () => now);
+  const resolve = () => playback.resolve(adapter.snapshot(false, 'gemini:5h', false));
+  assert.equal(resolve(), 'wave');
+  assert.equal(playback.oneShotToken, welcome.eventId);
+  adapter.finishOneShot(welcome.eventId);
+  assert.equal(resolve(), 'idle');
+  hook.seed({ state: 'spin', event: 'Stop', eventId: 'reward', until: now + 6000, updatedAt: now });
+  assert.equal(resolve(), 'spin');
+  assert.equal(playback.oneShotToken, 'reward');
+  adapter.finishOneShot('reward');
+  assert.equal(resolve(), 'idle');
+});
+
+test('A/B video slots keep the old frame until the latest source decodes and apply action rates', () => {
+  const character = loadCharacter({ ...characterPack, customQuotesPath: undefined });
+  const byId = id => character.actions.find(action => action.id === id);
+  for (const id of ['spin', 'reset_hype', 'running', 'done']) {
+    assert.ok(actionPlaybackRate(byId(id)) >= 1.18 && actionPlaybackRate(byId(id)) <= 1.25);
+  }
+  assert.equal(actionPlaybackRate(byId('idle')), 1);
+  assert.equal(actionPlaybackRate({ playbackRate: -1 }), 1);
+  const media = () => {
+    const classList = new Set();
+    classList.remove = id => classList.delete(id);
+    return {
+      classList, readyState: 0, currentTime: 0, paused: true,
+      pause() { this.paused = true; },
+      async play() { this.paused = false; },
+      removeAttribute() { this.src = ''; },
+      load() { this.currentSrc = ''; this.readyState = 0; },
+      decode() { this.currentSrc = this.src; this.readyState = 2; this.onloadeddata(); }
+    };
+  };
+  const a = media(), b = media(), ended = [];
+  let fallback;
+  const video = createVideoSlots([a, b], {
+    showFallback: action => { fallback = action.id; }, hideFallback: () => { fallback = undefined; },
+    onEnded: token => ended.push(token)
+  });
+  const action = id => ({ ...byId(id), video: id + '.webm' });
+  video.sync(true, true);
+  video.load(action('idle'));
+  assert.equal(fallback, 'idle');
+  a.decode();
+  assert.ok(a.classList.has('current'));
+  video.load(action('running'));
+  const stale = b.onloadeddata;
+  video.load(action('spin'), 42);
+  stale();
+  assert.ok(a.classList.has('current') && !b.classList.has('current'));
+  b.decode();
+  assert.equal(b.playbackRate, 1.25);
+  assert.equal(b.loop, false);
+  assert.ok(b.classList.has('current') && !a.classList.has('current'));
+  assert.equal(fallback, undefined);
+  b.currentTime = 2;
+  video.load(action('spin'), 42);
+  video.sync(false, true);
+  video.sync(true, false);
+  video.sync(true, true);
+  assert.equal(b.currentTime, 2);
+  assert.ok(b.classList.has('current'));
+  b.onended(); // A queued event for a source that has since changed.
+  assert.deepEqual(ended, []);
+  b.ended = true;
+  b.onended();
+  b.onended();
+  assert.deepEqual(ended, [42]);
+  video.load(action('done'));
+  a.onerror();
+  assert.equal(fallback, 'done');
+  assert.equal(video.hasVideo, false);
+});
+
+test('feather wand separates grip and tail inertia and classifies distance, flicks and cooldown', () => {
+  const step = createWandPhysics();
+  const start = step({ x: 100, y: 90 }, 1, 0);
+  const firstCurve = start.string;
+  const next = step({ x: 200, y: 90 }, 1, 1 / 60);
+  assert.ok(next.handlePos.x > 100 && next.plumePos.x - 14 < next.handlePos.x);
+  assert.notEqual(next.string, firstCurve);
+  assert.match(next.string, /^M.*Q/);
+  for (let i = 0; i < 120; i++) step({ x: 200, y: 90 }, 1, 1 / 60);
+  assert.ok(Math.abs(next.plumePos.x - 214) < 0.1);
+
+  assert.deepEqual(featherGesture(221, 0, 1500), { inReach: false, pounce: false, tilt: 0 });
+  assert.equal(featherGesture(220, 0, 0).inReach, true);
+  assert.equal(featherGesture(94, 0, 0).pounce, true);
+  assert.deepEqual(featherGesture(-130, 0, 0), { inReach: true, pounce: false, tilt: -10 });
+  assert.equal(featherGesture(180, 0, 800).pounce, true);
+
+  assert.equal(toyCooldownMs, 3200);
+  const toy = createToyPlay(() => 0);
+  toy.select('feather');
+  assert.equal(toy.approach('idle', 0).action, 'spin');
+  assert.equal(toy.playbackToken, 'toy:1');
+  assert.equal(toy.finish('toy:1', 4000), true);
+  assert.equal(toy.approach('idle', 7199), null);
+  assert.equal(toy.approach('idle', 7200).action, 'magic');
+  assert.equal(toy.playbackToken, 'toy:2');
+  assert.equal(toy.finish('stale', 7200), false);
+  assert.equal(toy.resolve('idle', 7200 + oneShotMs - 1), 'magic');
+  assert.equal(toy.resolve('idle', 7200 + oneShotMs), null);
+});
+
+test('a yarn ball staying in range reports only one approach until it leaves', t => {
+  for (const [name, value] of [['innerWidth', 1200], ['innerHeight', 900]]) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else delete globalThis[name];
+    });
+  }
+  const button = new EventTarget();
+  button.querySelector = () => null;
+  button.style = { removeProperty() {} };
+  button.dataset = {};
+  const pet = { getBoundingClientRect: () => ({ left: 300, top: 400, width: 100, height: 150, bottom: 550 }) };
+  const approaches = [];
+  const renderer = createToyRenderer(button, pet, { matches: false }, manual => approaches.push(manual));
+  renderer.render('yarn');
+  renderer.draw(0); // Start outside the proximity threshold.
+  approaches.length = 0;
+  renderer.draw(Math.PI * 500);
+  renderer.draw(3 * Math.PI * 500);
+  renderer.draw(7 * Math.PI * 500);
+  assert.equal(approaches.length, 1);
+  renderer.draw(0);
+  renderer.draw(Math.PI * 500);
+  assert.equal(approaches.length, 2);
+  button.dispatchEvent(new Event('click'));
+  assert.deepEqual(approaches, [undefined, undefined, true]);
+});
+
+test('looping ambient actions and yarn bursts keep playing until their own deadlines', () => {
+  let now = 0;
+  const playback = createActionPlayback({ lockAction: false }, () => now, {
+    random: () => 0, actions: [actions.find(action => action.id === 'coffee')]
+  });
+  const resolve = () => playback.resolve({ state: 'idle' });
+  assert.equal(resolve(), 'idle');
+  now = 6_000;
+  assert.equal(resolve(), 'coffee');
+  assert.equal(playback.oneShotToken, undefined);
+  assert.equal(playback.finishOneShot('stale'), false);
+  now = 13_999;
+  assert.equal(resolve(), 'coffee');
+  now = 14_000;
+  assert.equal(resolve(), 'idle');
+
+  const toy = createToyPlay(() => .99);
+  toy.select('yarn');
+  assert.equal(toy.approach('idle', 0).action, 'spin');
+  assert.equal(toy.playbackToken, 'toy:1');
+  assert.equal(toy.resolve('idle', 4999), 'spin');
+  assert.equal(toy.finish('toy:1', 4000), true);
+  assert.equal(toy.resolve('idle', 5000), null);
+  assert.equal(toy.approach('idle', 7199), null);
+  assert.equal(toy.approach('idle', 7200).action, 'running');
+  assert.equal(toy.playbackToken, 'toy:2');
+  assert.equal(toy.resolve('idle', 7200 + oneShotMs - 1), 'running');
+  assert.equal(toy.resolve('idle', 7200 + oneShotMs), null);
+});
+
+test('desktop parent watchdog ignores standalone launches and exits only after ESRCH', () => {
+  for (const value of [undefined, '', '-1', '1', '3.5', String(process.pid)]) {
+    assert.equal(watchDesktopParent(value, () => {}, { schedule: () => assert.fail('Scheduled for invalid PID') }), undefined);
+  }
+  let check;
+  let error;
+  let quits = 0;
+  const stop = watchDesktopParent('185', () => { quits++; }, {
+    signal(pid, signal) {
+      assert.deepEqual([pid, signal], [185, 0]);
+      if (error) throw Object.assign(new Error(error), { code: error });
+    },
+    schedule(callback, milliseconds) {
+      assert.equal(milliseconds, 3000);
+      check = callback;
+      return { unref() {} };
+    }
+  });
+  check();
+  error = 'EPERM';
+  check();
+  assert.equal(quits, 0);
+  error = 'ESRCH';
+  check();
+  assert.equal(quits, 1);
+  stop();
+});
+
+test('dead or expired file locks are reclaimed while a fresh live lock stays intact', t => {
+  const { runtime } = bridge(t);
+  const config = join(runtime, 'unified-config.json');
+  const lock = config + '.lock';
+  const exited = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(exited.status, 0);
+  writeFileSync(lock, exited.pid + ':' + Date.now());
+  assert.equal(setUnifiedConfig({ side: 'right' }, config), true);
+  assert.equal(existsSync(lock), false);
+  writeFileSync(lock, process.pid + ':' + (Date.now() - 2100));
+  assert.equal(setUnifiedConfig({ side: 'left' }, config), true);
+  const held = process.pid + ':' + Date.now();
+  writeFileSync(lock, held);
+  assert.equal(setUnifiedConfig({ side: 'right' }, config), false);
+  assert.equal(readFileSync(lock, 'utf8'), held);
+  assert.equal(readUnifiedConfig(config).side, 'left');
+});
+
+test('hook state isolates live conversations, prunes old slots and migrates the flat format', t => {
+  const hook = bridge(t);
+  const path = join(hook.runtime, 'state.json');
+  const active = join(hook.runtime, 'active-conversation.json');
+  const start = Date.now();
+  hook.seed({ state: 'thinking', conversationId: 'old-chat', updatedAt: start - 60 * 60_000 });
+  assert.equal(readHookState(path, active, start), null);
+  hook.seed({ state: 'thinking', conversationId: 'flat-chat', updatedAt: start });
+  assert.equal(readHookState(path, active, start).state, 'thinking');
+  const parent = hook('PreInvocation', { conversationId: 'parent' });
+  hook('PreToolUse', { conversationId: 'child', toolCall: { name: 'exec_command' } });
+  const now = Date.now();
+  reportVisibleConversation({ conversationId: 'parent', activatedAt: now }, active, now);
+  assert.equal(readHookState(path, active, now).turnId, parent.turnId);
+  assert.equal(readHookState(path, active, now + 5000).conversationId, 'child');
+  assert.equal(readHookState(path, active, now, 'missing-chat'), null);
+  const adapter = createAntigravityAdapter({ actions: [], quotes: {} }, {
+    stateFile: path, quotaFile: join(hook.runtime, 'no-quotas'), activeConversationFile: active, clock: () => now
+  });
+  assert.equal(adapter.snapshot(false, undefined, false).work, 'thinking');
+  for (let index = 0; index < 9; index++) hook('PreInvocation', { conversationId: 'chat-' + index });
+  const stored = readJson(path);
+  assert.equal(stored.latestConversationId, 'chat-8');
+  assert.equal(Object.keys(stored.sessions).length, 8);
+  assert.equal(stored.sessions.parent, undefined);
+});
+
+test('visible sidebar session ignores a background tool and both clients share the action pin', t => {
+  runSidecarTest(t, `
+    const { hookStatePath, setUnifiedConfig, readUnifiedConfig } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const visible = routes.get('POST /api/conversation/visible');
+    const action = routes.get('POST /api/action');
+    const start = Date.now();
+    writeJson(hookStatePath, { latestConversationId: 'child', sessions: {
+      parent: { conversationId: 'parent', state: 'thinking', tool: 'parent-tool', updatedAt: start },
+      child: { conversationId: 'child', state: 'running', tool: 'child-tool', updatedAt: start }
+    } });
+    assert.equal(state().hook.tool, 'child-tool');
+    visible({ conversationId: 'parent', activatedAt: start });
+    assert.equal(state().hook.tool, 'parent-tool');
+    assert.equal(action({ action: 'music' }).state, 'music');
+    assert.equal(readUnifiedConfig().autoMode, false);
+    assert.equal(readUnifiedConfig().pinned, 'music');
+    assert.ok(setUnifiedConfig({ autoMode: false, pinned: 'coffee' }));
+    assert.equal(state().state, 'coffee');
+    assert.equal(setUnifiedConfig({ pinned: 'spin' }), false);
+    assert.ok(setUnifiedConfig({ autoMode: true, pinned: null }));
+    assert.equal(state().work, 'thinking');
+  `);
+});
+
+test('desktop stays flush against both edges and limits clicks to the rounded character silhouette', () => {
+  const area = { x: -1280, y: 28, width: 1280, height: 752 };
+  const config = { side: 'left', scale: 1, showPet: true, showQuotaRing: true, showContextRing: true };
+  const left = placeDesktopWindow({ x: -3000, y: 500 }, area, config);
+  assert.equal(left.side, 'right');
+  assert.equal(left.x + 27, area.x);
+  assert.ok(left.x < area.x);
+  const right = placeDesktopWindow({ x: 2000, y: 500 }, area, config);
+  assert.equal(right.side, 'left');
+  assert.equal(right.x + 533, area.x + area.width);
+  assert.ok(right.x + right.width > area.x + area.width);
+  assert.deepEqual(placeDesktopWindow(right, area, config, right.side, right.scale), right);
+  const middle = placeDesktopWindow({ x: -960, y: 140 }, area, config, 'right');
+  assert.equal(middle.side, 'left');
+  assert.equal(middle.x, -1210);
+  const hit = characterHitRegion({ x: 250, y: 10, width: 300, height: 290 });
+  const point = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 1, [hit]);
+  assert.equal(point(300, 100), false);
+  assert.equal(point(400, 40), false);
+  assert.equal(point(311, 52), false);
+  assert.equal(point(400, 100), true);
+});
+
+test('compaction announces only increases within one conversation and uses localized CTX', () => {
+  const track = createCompactionTracker();
+  const sample = (conversationId, compactionCount, compactionSavedTokens) =>
+    track({ available: true, conversationId, compactionCount, compactionSavedTokens });
+  assert.equal(sample('a', 1, 20_000), undefined);
+  assert.equal(sample('a', 1, 21_000), undefined);
+  assert.deepEqual(sample('a', 2, 113_000), { id: 'a', count: 2, savedTokens: 92_000 });
+  assert.equal(sample('a', 2, 113_300), undefined);
+  assert.equal(sample('b', 10, 540_000), undefined);
+  assert.equal(sample('a', 2, 113_300), undefined);
+  assert.equal(contextRingReadout({ available: true, usedPct: 50, usedTokens: 92_000 }, 'percent', 'zh').secondary, '92k · 上下文');
+  assert.equal(contextRingReadout({ available: true, usedPct: 50, usedTokens: 92_000 }, 'percent', 'ja').secondary, '92k · 文脈');
+});
+
+test('one sleeping tap keeps the nap, two quick taps wake and new work wakes independently', t => {
+  const taps = createSleepTaps();
+  assert.equal(taps.tap(1000), false);
+  assert.equal(taps.tap(1401), false);
+  assert.equal(taps.tap(1600), true);
+  assert.equal(taps.tap(1900), false);
+  taps.reset();
+  assert.equal(taps.tap(2000), false);
+  runSidecarTest(t, `
+    const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const act = routes.get('POST /api/action');
+    globalThis.advanceClock = 301_000;
+    assert.equal(state().state, 'sleeping');
+    const first = act({ action: 'pet' });
+    assert.equal(first.state, 'sleeping');
+    assert.equal(first.notice.action, 'sleeping');
+    assert.equal(first.sleepyTapCount, 1);
+    assert.equal(first.petCount, 0);
+    globalThis.advanceClock += 100;
+    const second = act({ action: 'pet' });
+    assert.equal(second.state, 'petting');
+    assert.equal(second.petCount, 1);
+    globalThis.advanceClock += 301_000;
+    assert.equal(state().state, 'sleeping');
+    act({ action: 'pet' });
+    writeJson(hookStatePath, { state: 'thinking', event: 'PreInvocation', updatedAt: Date.now() });
+    assert.equal(state().state, 'thinking');
+    assert.equal(state().notice?.dream, undefined);
+  `, { controlledClock: true });
+});
+
+test('desktop setup prepares an independent runtime and launches the installed plugin with its Electron', { skip: process.platform === 'win32' }, async t => {
+  const { runtime } = bridge(t);
+  const binaries = join(runtime, 'bin');
+  const npmRecord = join(runtime, 'npm-record');
+  mkdirSync(binaries);
+  writeFileSync(join(binaries, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" > "$GEMINI_CHAN_NPM_RECORD"\n', { mode: 0o755 });
+  const setup = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
+    env: { ...process.env, PATH: binaries, GEMINI_CHAN_NPM_RECORD: npmRecord, GEMINI_CHAN_DATA_DIR: runtime },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.ifError(setup.error);
+  assert.equal(setup.status, 0, setup.stderr);
+  const runtimeDir = join(runtime, 'desktop-runtime');
+  assert.deepEqual(readJson(join(runtimeDir, 'package.json')).dependencies, read('desktop/package.json').devDependencies);
+  const [npmDirectory, ...npmArgs] = readFileSync(npmRecord, 'utf8').trim().split('\n');
+  assert.equal(realpathSync(npmDirectory), realpathSync(runtimeDir));
+  assert.deepEqual(npmArgs, ['install', '--no-audit', '--no-fund']);
+
+  const sibling = join(runtime, 'installed', 'desktop');
+  const checkout = join(runtime, 'old-checkout', 'desktop');
+  const launcherPath = join(runtime, 'desktop-launcher.json');
+  const pidPath = join(runtime, 'desktop-pet.pid');
+  writeJson(join(sibling, 'package.json'), {});
+  writeJson(launcherPath, { desktopDir: checkout });
+  function mockElectron(directory) {
+    const bin = join(directory, 'node_modules', '.bin');
+    const electron = join(directory, 'node_modules', 'electron');
+    mkdirSync(bin, { recursive: true });
+    const executable = join(electron, 'dist', 'electron');
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(join(bin, 'electron'), '');
+    writeFileSync(join(electron, 'path.txt'), 'electron');
+    writeFileSync(executable, '', { mode: 0o755 });
+    return executable;
+  }
+  writeJson(join(checkout, 'package.json'), {});
+  mockElectron(checkout);
+  const executable = mockElectron(runtimeDir);
+  const hostPid = 7321;
+  const controller = createDesktopController(sibling, {
+    runtimeDir, launcherPath, pidPath, hostPid, quitPath: join(runtime, 'desktop-pet-quit.json'),
+    platform: 'linux', signal() {},
+    launch(file, args, options) {
+      assert.equal(file, executable);
+      assert.equal(options.cwd, sibling);
+      assert.equal(options.env.GEMINI_CHAN_HOST_PID, String(hostPid));
+      assert.deepEqual(args, ['.']);
+      writeJson(pidPath, { pid: 7216, startedAt: 1 });
+      const child = new EventEmitter();
+      child.unref = () => {};
+      return child;
+    }
+  });
+  assert.deepEqual(await controller.ensureRunning(), { available: true, running: true });
 });
