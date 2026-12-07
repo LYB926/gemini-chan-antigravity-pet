@@ -29,7 +29,7 @@ body[data-side="right"] {
   justify-items: end;
   gap: 6px;
   padding-top: 70px;
-  translate: calc(var(--toward-pet) * 55px) 0;
+  translate: calc(var(--toward-pet) * 78px) 0;
   z-index: 1;
   pointer-events: none;
 }
@@ -190,7 +190,7 @@ body[data-side="right"] .rings {
   justify-self: start;
   flex-direction: row;
 }
-body:has(#character:not([hidden])) .rings { translate: none; }
+body:has(#character:not([hidden])) .rings { translate: calc(var(--toward-pet) * 66px) 0; }
 .meter {
   --ring-accent: #8ab4f8;
   position: relative;
