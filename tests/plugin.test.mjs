@@ -3650,7 +3650,7 @@ test('Show Desktop Controls sidebar preference hides all desktop-only controls a
 
   const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8').replace(/^import .+;$/gm, '');
   runInNewContext(browserScript, {
-    actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer,
+    actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer, createQuoteThrottle,
     contextReadouts, contextTokenCount, renderContextBreakdown,
     document, window: { fetch, sidecar: {}, addEventListener() {} }, performance,
     IntersectionObserverEntry: class { get isVisible() { return true; } },
