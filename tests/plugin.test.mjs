@@ -46,7 +46,8 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
   assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
   assert.equal(plugin.name, 'gemini-chan');
   assert.equal(plugin.displayName, 'Gemini-chan');
-  assert.equal(plugin.version, '1.0.4');
+  assert.equal(plugin.version, '1.1.0');
+  assert.match(plugin.description, /English \/ 简体中文 \/ 繁體中文 \/ 日本語/);
   assert.equal(read('package.json').version, plugin.version);
   assert.equal(read('desktop/package.json').version, plugin.version);
   assert.equal(read('desktop/package-lock.json').version, plugin.version);
@@ -64,6 +65,7 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
 
   const sidecar = read('sidecars/gemini_chan/sidecar.json');
   assert.equal(sidecar.command, 'node');
+  assert.match(sidecar.description, /English \/ 简体中文 \/ 繁體中文 \/ 日本語/);
   assert.deepEqual(sidecar.args, ['--disable-warning=ExperimentalWarning', 'main.mjs']);
   assert.equal(sidecar.has_web_ui, true);
   assert.equal(sidecar.agent_permissions.allows_user_interactions, false);
@@ -4304,11 +4306,11 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     assert.equal(state().update, null);
     assert.equal(setting({ key: 'checkUpdates', value: 'true' }).status, 400);
     globalThis.mockRelease = {
-      tag_name: 'v1.0.5',
-      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.0.5',
+      tag_name: 'v1.1.1',
+      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.1.1',
       draft: false, prerelease: false
     };
-    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.0.5' });
+    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.1.1' });
     assert.equal(state().update, null);
     assert.equal(releaseRequests.length, 1);
     const [{ url, options }] = releaseRequests;
@@ -4321,11 +4323,11 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     const enabled = setting({ key: 'checkUpdates', value: true });
     assert.equal(readJson(configPath).checkUpdates, true);
     assert.deepEqual(enabled.update, {
-      version: '1.0.5', releaseUrl: mockRelease.html_url,
+      version: '1.1.1', releaseUrl: mockRelease.html_url,
       command: 'git pull; if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install.ps1 }'
     });
     assert.equal(releaseRequests.length, 1);
-    assert.equal(dismiss({ version: '1.0.5' }).update, null);
+    assert.equal(dismiss({ version: '1.1.1' }).update, null);
     assert.equal(state().update, null);
     globalThis.releaseStatus = 302;
     assert.deepEqual(await (await check()).json(), { status: 'failed' });

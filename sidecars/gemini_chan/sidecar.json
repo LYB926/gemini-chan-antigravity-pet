@@ -3,7 +3,7 @@
   "args": ["--disable-warning=ExperimentalWarning", "main.mjs"],
   "restart_policy": "always",
   "display_name": "Gemini-chan",
-  "description": "Interactive Gemini-chan companion with live agent animations, floating desktop pet, Model Quota & Context (CTX) dual rings, and EN/中文/日本語 support.",
+  "description": "Interactive Gemini-chan companion with live agent animations, floating desktop pet, Model Quota & Context (CTX) dual rings, and English / 简体中文 / 繁體中文 / 日本語 support.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false
