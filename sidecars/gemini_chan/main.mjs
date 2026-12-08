@@ -162,7 +162,12 @@ function refreshConversations(stored = readJson(hookStatePath)) {
 function publishQuotaSnapshot() {
   if (!quotaChecked) return;
   try {
-    writeJson(quotaSnapshotPath, { quota, quotaUpdatedAt, activeCount, lastBusy, resetUntil, updatedAt: Date.now() });
+    const snapshot = { quota, quotaUpdatedAt, activeCount, lastBusy, resetUntil };
+    if (!desktopPet.status().running) {
+      const { updatedAt, ...previous } = readJson(quotaSnapshotPath) ?? {};
+      if (JSON.stringify(previous) === JSON.stringify(snapshot)) return;
+    }
+    writeJson(quotaSnapshotPath, { ...snapshot, updatedAt: Date.now() });
   } catch {
     // A storage failure should not interrupt the native pane.
   }

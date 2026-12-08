@@ -498,6 +498,7 @@ function renderUpdateFeedback() {
   const keys = {
     checking: 'Checking for updates…',
     latest: 'You’re up to date.',
+    skipped: 'You’re up to date.',
     available: 'New version {version}',
     failed: 'Update check failed.'
   };

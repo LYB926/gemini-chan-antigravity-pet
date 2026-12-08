@@ -43,7 +43,7 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
   assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
   assert.equal(plugin.name, 'gemini-chan');
   assert.equal(plugin.displayName, 'Gemini-chan');
-  assert.equal(plugin.version, '1.0.3');
+  assert.equal(plugin.version, '1.0.4');
   assert.equal(read('package.json').version, plugin.version);
   assert.equal(read('desktop/package.json').version, plugin.version);
   assert.equal(read('desktop/package-lock.json').version, plugin.version);
@@ -1490,6 +1490,12 @@ test('installer copies plugin and desktop sources without Electron dependencies'
 
 test('desktop toggle probes PID liveness, launches once and requests a clean quit', async t => {
   const { runtime } = bridge(t);
+  const previousNodeOptions = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = '--no-warnings';
+  t.after(() => {
+    if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previousNodeOptions;
+  });
   const paths = {
     launcherPath: join(runtime, 'desktop-launcher.json'),
     pidPath: join(runtime, 'desktop-pet.pid'),
@@ -1522,6 +1528,8 @@ test('desktop toggle probes PID liveness, launches once and requests a clean qui
       assert.equal(options.cwd, desktop);
       assert.equal(options.detached, true);
       assert.equal(options.stdio, 'ignore');
+      assert.equal(options.env.NODE_OPTIONS, undefined);
+      assert.equal(process.env.NODE_OPTIONS, '--no-warnings');
       const child = new EventEmitter();
       child.unref = () => {};
       running = true;
@@ -1829,6 +1837,66 @@ test('sidecar hydrates cached quota, retains fresh readings on transient CLI fai
   });
 });
 
+test('quota snapshots write changes while stopped and keep heartbeats while Electron runs', t => {
+  runSidecarTest(t, `
+    const { hookStatePath, quotaSnapshotPath } = await import('./scripts/runtime-paths.mjs');
+    const refresh = routes.get('POST /api/quota/refresh');
+    const toggle = routes.get('POST /api/desktop-pet/toggle');
+    const state = routes.get('GET /api/state');
+    const snapshot = () => readJson(quotaSnapshotPath);
+    const tick = () => { globalThis.advanceClock += 5000; conversationHeartbeat(); };
+    await refresh({});
+    const initial = snapshot();
+    assert.equal(state().desktopPet.running, false);
+    tick();
+    await refresh({});
+    assert.deepEqual(snapshot(), initial);
+
+    writeJson(hookStatePath, { state: 'wrench', event: 'PreToolUse', updatedAt: Date.now() });
+    tick();
+    assert.equal(snapshot().activeCount, 1);
+    writeJson(hookStatePath, { state: 'done', event: 'Stop', updatedAt: Date.now() });
+    tick();
+    const stopped = snapshot();
+    assert.equal(stopped.activeCount, 0);
+    assert.ok(stopped.lastBusy > initial.lastBusy);
+    tick();
+    assert.deepEqual(snapshot(), stopped);
+
+    globalThis.mockQuota = { available: true, windows: { gemini5h: { fraction: 0.20, resetTime: null } } };
+    await refresh({});
+    const low = snapshot();
+    assert.ok(low.quotaUpdatedAt > initial.quotaUpdatedAt);
+    assert.equal(low.quota.windows.gemini5h.fraction, 0.20);
+    globalThis.advanceClock += 1000;
+    globalThis.mockQuota = { available: true, windows: { gemini5h: { fraction: 0.95, resetTime: null } } };
+    await refresh({});
+    const reset = snapshot();
+    assert.ok(reset.resetUntil > Date.now());
+    tick();
+    assert.deepEqual(snapshot(), reset);
+
+    toggle({});
+    assert.equal(state().desktopPet.running, true);
+    tick();
+    assert.ok(snapshot().updatedAt > reset.updatedAt);
+    const heartbeat = snapshot();
+    tick();
+    assert.ok(snapshot().updatedAt > heartbeat.updatedAt);
+    assert.deepEqual({ ...snapshot(), updatedAt: heartbeat.updatedAt }, heartbeat);
+  `, {
+    controlledClock: true,
+    beforeImport: `
+      let conversationHeartbeat;
+      const schedule = globalThis.setInterval;
+      globalThis.setInterval = (callback, interval, ...args) => {
+        if (interval === 5000) conversationHeartbeat = callback;
+        return schedule(callback, interval, ...args);
+      };
+    `
+  });
+});
+
 test('fetchAgyQuota resolves POSIX and Windows agy executables, invokes usage --json, and handles errors and timeouts', async t => {
   const { runtime } = bridge(t);
   const binDir = join(runtime, 'bin');
@@ -1889,7 +1957,9 @@ test('agy prefers the official install, rejects relative candidates, and receive
   const official = join(officialDir, name);
   assert.equal(resolveAgyExecutable({ env: { PATH: path }, home: runtime }), official);
   assert.equal(resolveAgyExecutable({ env: { PATH: customDir }, home: 'relative' }), join(customDir, name));
-  assert.equal(resolveAgyExecutable({ env: { PATH: 'scripts', LOCALAPPDATA: 'relative' }, home: 'relative' }), undefined);
+  assert.equal(resolveAgyExecutable({
+    env: { PATH: 'scripts', LOCALAPPDATA: 'relative' }, home: 'relative', platform: windows ? 'win32' : 'freebsd'
+  }), undefined);
 
   const allowed = {
     HOME: runtime, USERPROFILE: runtime, SystemRoot: 'system',
@@ -1905,12 +1975,60 @@ test('agy prefers the official install, rejects relative candidates, and receive
     calls++;
     assert.equal(command, official);
     assert.deepEqual(args, ['usage', '--json']);
-    assert.deepEqual(options.env, { ...allowed, PATH: customDir });
+    assert.deepEqual(options.env, { ...allowed, PATH: [customDir, officialDir].join(separator) });
     return { stdout: JSON.stringify(usagePayload({ buckets: [usageBucket('gemini-5h', 0.75)] })) };
   };
   assert.equal((await fetchAgyQuota({ env, home: runtime, runFile })).available, true);
   assert.deepEqual(await fetchAgyQuota({ executable: name, env, runFile }), emptyQuota);
   assert.equal(calls, 1);
+});
+
+test('GUI quota lookup tries fixed POSIX fallbacks after absolute PATH entries', { skip: process.platform === 'win32' }, () => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', String.raw`
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const candidates = [];
+    let installed = '/usr/local/bin/agy';
+    fs.statSync = path => {
+      candidates.push(path);
+      return { isFile: () => path === installed };
+    };
+    fs.accessSync = path => assert.equal(path, installed);
+    syncBuiltinESMExports();
+    const { resolveAgyExecutable } = await import('./sidecars/gemini_chan/quota-client.mjs');
+    const env = { PATH: '/usr/bin:.:relative:/bin' };
+    const options = { env, home: '/example/home' };
+    assert.equal(resolveAgyExecutable({ ...options, platform: 'darwin' }), installed);
+    assert.deepEqual(candidates.splice(0), [
+      '/example/home/.local/bin/agy', '/usr/bin/agy', '/bin/agy', '/opt/homebrew/bin/agy', '/usr/local/bin/agy'
+    ]);
+    assert.equal(resolveAgyExecutable({ ...options, platform: 'linux' }), installed);
+    assert.deepEqual(candidates.splice(0), [
+      '/example/home/.local/bin/agy', '/usr/bin/agy', '/bin/agy', '/usr/local/bin/agy'
+    ]);
+    installed = '/opt/homebrew/bin/agy';
+    assert.equal(resolveAgyExecutable({ ...options, platform: 'darwin' }), installed);
+    assert.equal(candidates.at(-1), installed);
+  `], { cwd: root, encoding: 'utf8', timeout: 2000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('a GUI-launched agy wrapper finds Node beside itself with a minimal PATH', { skip: process.platform === 'win32' }, async t => {
+  const { runtime } = bridge(t);
+  const bin = join(runtime, '.local', 'bin');
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, 'node'));
+  const payload = usagePayload({ buckets: [usageBucket('gemini-5h', 0.75)] });
+  writeFileSync(join(bin, 'agy'), '#!/usr/bin/env node\nconsole.log(' + JSON.stringify(JSON.stringify(payload)) + ');\n', { mode: 0o755 });
+  const quota = await fetchAgyQuota({ env: { PATH: '/usr/bin:/bin:relative' }, home: runtime });
+  assert.equal(quota.windows.gemini5h?.fraction, 0.75);
+  const runFile = async (file, args, { env }) => {
+    assert.equal(env.PATH, bin);
+    return { stdout: JSON.stringify(payload) };
+  };
+  assert.equal((await fetchAgyQuota({ env: { PATH: bin }, home: runtime, runFile })).available, true);
 });
 
 test('quota alarms fire below 25% and only matching pools can trigger a refill', () => {
@@ -3357,6 +3475,62 @@ test('dead or expired file locks are reclaimed while a fresh live lock stays int
   assert.equal(readUnifiedConfig(config).side, 'left');
 });
 
+test('Windows file locks retry transient opens and deletes, close before unlink, and surface unexpected errors', t => {
+  const { runtime } = bridge(t);
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', String.raw`
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const path = join(process.argv[1], 'config.json');
+    const lock = path + '.lock';
+    const { openSync, closeSync, unlinkSync } = fs;
+    const failure = code => Object.assign(new Error(code), { code });
+    const contention = ['EACCES', 'EPERM', 'EBUSY'];
+    const attempts = [];
+    let openErrors = [...contention];
+    let deleteErrors = [...contention];
+    let heldFd;
+    fs.openSync = (file, flags, ...args) => {
+      if (file !== lock || flags !== 'wx') return openSync(file, flags, ...args);
+      if (openErrors.length) throw failure(openErrors.shift());
+      heldFd = openSync(file, flags, ...args);
+      return heldFd;
+    };
+    fs.closeSync = fd => {
+      if (fd === heldFd) {
+        attempts.push('close');
+        heldFd = undefined;
+      }
+      closeSync(fd);
+    };
+    fs.unlinkSync = file => {
+      if (file === lock) {
+        attempts.push('unlink');
+        if (heldFd !== undefined) throw failure('EPERM');
+        if (deleteErrors.length) throw failure(deleteErrors.shift());
+      }
+      unlinkSync(file);
+    };
+    syncBuiltinESMExports();
+    const { withFileLock } = await import('./scripts/runtime-paths.mjs');
+    fs.writeFileSync(lock, process.pid + ':' + (Date.now() - 3000));
+    assert.equal(withFileLock(path, () => 'updated'), 'updated');
+    assert.deepEqual(openErrors, []);
+    assert.deepEqual(deleteErrors, []);
+    assert.deepEqual(attempts, ['unlink', 'unlink', 'unlink', 'unlink', 'close', 'unlink']);
+    assert.equal(fs.existsSync(lock), false);
+    openErrors = ['EIO'];
+    assert.throws(() => withFileLock(path, () => assert.fail()), { code: 'EIO' });
+    fs.writeFileSync(lock, process.pid + ':' + (Date.now() - 3000));
+    deleteErrors = ['EIO'];
+    assert.throws(() => withFileLock(path, () => assert.fail()), { code: 'EIO' });
+  `, runtime], { cwd: root, encoding: 'utf8', timeout: 3000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('hook state isolates live conversations, prunes old slots and migrates the flat format', t => {
   const hook = bridge(t);
   const path = join(hook.runtime, 'state.json');
@@ -3377,11 +3551,35 @@ test('hook state isolates live conversations, prunes old slots and migrates the 
     stateFile: path, quotaFile: join(hook.runtime, 'no-quotas'), activeConversationFile: active, clock: () => now
   });
   assert.equal(adapter.snapshot(false, undefined, false).work, 'thinking');
-  for (let index = 0; index < 9; index++) hook('PreInvocation', { conversationId: 'chat-' + index });
-  const stored = readJson(path);
-  assert.equal(stored.latestConversationId, 'chat-8');
-  assert.equal(Object.keys(stored.sessions).length, 8);
-  assert.equal(stored.sessions.parent, undefined);
+});
+
+test('rapid Stop events retain active terminal leases until their 180-second expiry', t => {
+  runSidecarTest(t, `
+    const { hookStatePath, countRunningHookSessions, updateHookState } = await import('./scripts/runtime-paths.mjs');
+    const { leasedWork } = await import('./scripts/pose-scheduler.mjs');
+    const start = Date.now();
+    const shell = { state: 'wrench', turnId: 'turn', event: 'PreToolUse', updatedAt: start };
+    const coding = { ...shell, state: 'coding' };
+    updateHookState('terminal', () => shell, start);
+    updateHookState('editor', () => coding, start);
+    for (let index = 0; index < 25; index++) {
+      const now = start + 100_000 + index;
+      updateHookState('child-' + index, () => ({ state: 'done', event: 'Stop', updatedAt: now }), now);
+    }
+    const retained = readJson(hookStatePath);
+    assert.equal(retained.latestConversationId, 'child-24');
+    assert.equal(Object.keys(retained.sessions).length, 20);
+    assert.equal(retained.sessions.editor, undefined);
+    assert.equal(retained.sessions['child-0'], undefined);
+    assert.deepEqual(retained.sessions.terminal, shell);
+    assert.equal(countRunningHookSessions(retained, start + 179_999), 1);
+    assert.equal(countRunningHookSessions(retained, start + 180_000), 0);
+    assert.equal(leasedWork(coding, start + 89_999), 'coding');
+    assert.equal(leasedWork(coding, start + 90_000), null);
+    assert.equal(leasedWork({ ...shell, event: 'Stop' }, start + 1), null);
+    updateHookState('after-expiry', () => ({ state: 'done', event: 'Stop', updatedAt: start + 180_000 }), start + 180_000);
+    assert.equal(readJson(hookStatePath).sessions.terminal, undefined);
+  `);
 });
 
 test('visible sidebar session ignores a background tool and both clients share the action pin', t => {
@@ -3866,6 +4064,7 @@ test('sidebar renders desktop control and update preferences and wires their act
       for (const [result, expected] of [
         [{ status: 'available', version: update.version }, available[index]],
         [{ status: 'latest' }, latest[index]],
+        [{ status: 'skipped' }, latest[index]],
         [{ status: 'failed' }, failure[index]]
       ]) {
         manualResult = result;
@@ -3990,17 +4189,23 @@ test('update check failures and unstable releases preserve the last known stable
   assert.equal(checker.available(true), null);
   assert.deepEqual(await checker.check(), { status: 'skipped' });
   assert.equal(requests, 1);
+  const unstable = [
+    { ...releaseFixture('v4.0.0'), draft: true },
+    { ...releaseFixture('v4.0.0'), prerelease: true },
+    releaseFixture('v4.0.0-rc.1')
+  ];
+  for (const ignored of unstable) {
+    release = ignored;
+    assert.deepEqual(await checker.check(true), { status: 'latest' });
+    assert.equal(checker.available(true), null);
+  }
   release = releaseFixture('1.0.3');
   assert.deepEqual(await checker.check(true), { status: 'latest' });
   release = releaseFixture('1.0.5');
   assert.equal((await checker.check(true)).status, 'available');
-  for (const ignored of [
-    { ...releaseFixture('v4.0.0'), draft: true },
-    { ...releaseFixture('v4.0.0'), prerelease: true },
-    releaseFixture('v4.0.0-rc.1')
-  ]) {
+  for (const ignored of unstable) {
     release = ignored;
-    assert.deepEqual(await checker.check(true), { status: 'skipped' });
+    assert.deepEqual(await checker.check(true), { status: 'available', version: '1.0.5' });
   }
   for (const invalid of [
     undefined,
@@ -4024,11 +4229,11 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     assert.equal(state().update, null);
     assert.equal(setting({ key: 'checkUpdates', value: 'true' }).status, 400);
     globalThis.mockRelease = {
-      tag_name: 'v1.0.4',
-      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.0.4',
+      tag_name: 'v1.0.5',
+      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.0.5',
       draft: false, prerelease: false
     };
-    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.0.4' });
+    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.0.5' });
     assert.equal(state().update, null);
     assert.equal(releaseRequests.length, 1);
     const [{ url, options }] = releaseRequests;
@@ -4041,10 +4246,11 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     const enabled = setting({ key: 'checkUpdates', value: true });
     assert.equal(readJson(configPath).checkUpdates, true);
     assert.deepEqual(enabled.update, {
-      version: '1.0.4', releaseUrl: mockRelease.html_url, command: 'git pull; .\\scripts\\install.ps1'
+      version: '1.0.5', releaseUrl: mockRelease.html_url,
+      command: 'git pull; if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install.ps1 }'
     });
     assert.equal(releaseRequests.length, 1);
-    assert.equal(dismiss({ version: '1.0.4' }).update, null);
+    assert.equal(dismiss({ version: '1.0.5' }).update, null);
     assert.equal(state().update, null);
     globalThis.releaseStatus = 302;
     assert.deepEqual(await (await check()).json(), { status: 'failed' });

@@ -132,6 +132,7 @@ export function createDesktopController(sibling, {
     try {
       const env = { ...process.env };
       delete env.ELECTRON_RUN_AS_NODE;
+      delete env.NODE_OPTIONS;
       delete env.GEMINI_CHAN_HOST_PID;
       if (validHostPid(hostPid)) env.GEMINI_CHAN_HOST_PID = String(hostPid);
       child = launch(installed.executable, ['.'], {

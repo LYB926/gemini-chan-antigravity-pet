@@ -1,6 +1,7 @@
 export const minPoseDwellMs = 2800;
 export const workToIdleHoldMs = 2200;
 export const workLeaseMs = 90_000;
+const terminalWorkLeaseMs = 180_000;
 export const workPoseMs = 5000;
 
 const immediatePoses = new Set(['error', 'done', 'proud', 'spin', 'wave', 'reset_hype']);
@@ -37,7 +38,7 @@ export function leasedWork(hook, now) {
   const phase = hookWorkPhase(hook);
   // Older state files may predate turn tracking.
   if (hook?.event !== 'Stop' && hook?.turnId !== null && phase &&
-      now - hook.updatedAt < workLeaseMs) return phase;
+      now - hook.updatedAt < (phase === 'wrench' ? terminalWorkLeaseMs : workLeaseMs)) return phase;
   return null;
 }
 

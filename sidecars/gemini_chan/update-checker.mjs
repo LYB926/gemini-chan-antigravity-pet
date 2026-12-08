@@ -80,7 +80,8 @@ export function createUpdateChecker({
   now = Date.now
 } = {}) {
   const installed = parseVersion(currentVersion);
-  const command = process.platform === 'win32' ? 'git pull; .\\scripts\\install.ps1'
+  const command = process.platform === 'win32'
+    ? 'git pull; if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install.ps1 }'
     : 'agy plugin install https://github.com/' + repository;
   let pending;
 
@@ -123,7 +124,9 @@ export function createUpdateChecker({
         const release = await fetchRelease();
         const latest = parseVersion(release?.tag_name);
         if (release?.draft === true || release?.prerelease === true || latest?.prerelease.length) {
-          return { status: 'skipped' };
+          const { latestVersion } = readCache();
+          return compareVersions(latestVersion, currentVersion) === 1
+            ? { status: 'available', version: latestVersion } : { status: 'latest' };
         }
         if (!latest || !validReleaseUrl(release.html_url, latest.normalized)) return { status: 'failed' };
         const latestVersion = latest.normalized;

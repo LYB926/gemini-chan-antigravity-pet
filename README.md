@@ -32,7 +32,7 @@
 
 ## Quick Install
 
-Use the **Antigravity desktop app** with sidecar support, **Node.js 22 or later**, and a signed-in **[Antigravity CLI](https://antigravity.google/docs/cli-plugins) (`v1.5.22` or later, for `agy usage` quota checks)** on your PATH. Windows users: Use Option 3 (`.\scripts\install.ps1`) below — `agy plugin install` keeps the POSIX `./scripts/run-hook.sh` hook runner, whereas the Windows installer configures `hooks.json` for node.
+Use the **Antigravity desktop app** with sidecar support, **Node.js 22.12 or later**, and a signed-in **[Antigravity CLI](https://antigravity.google/docs/cli-plugins) (`v1.5.22` or later, for `agy usage` quota checks)** on your PATH. Windows users: Use Option 3 (`.\scripts\install.ps1`) below — `agy plugin install` keeps the POSIX `./scripts/run-hook.sh` hook runner, whereas the Windows installer configures `hooks.json` for node.
 
 ### 1. Install with the CLI · macOS and Linux
 

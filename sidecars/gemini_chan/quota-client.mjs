@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, parse } from 'node:path';
+import { dirname, isAbsolute, join, parse } from 'node:path';
 import { promisify } from 'node:util';
 import { emptyQuota, parseQuota } from './quota.mjs';
 
@@ -42,7 +42,9 @@ export function resolveAgyExecutable({
       isAbsolutePath(home) && join(home, 'AppData', 'Local', 'agy', 'bin')
     ].filter(Boolean)
     : isAbsolutePath(home) ? [join(home, '.local', 'bin')] : [];
-  for (const directory of new Set([...defaults, ...pathDirs])) {
+  const fallbacks = platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin']
+    : platform === 'linux' ? ['/usr/local/bin'] : [];
+  for (const directory of new Set([...defaults, ...pathDirs, ...fallbacks])) {
     const candidate = join(directory, name);
     try {
       if (statSync(candidate).isFile()) {
@@ -63,7 +65,9 @@ export async function fetchAgyQuota({
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
     childEnvKeys.has(windows ? key.toUpperCase() : key)));
   const pathDirs = absolutePathEntries(env.PATH ?? (windows ? env.Path : undefined), separator);
-  if (pathDirs.length) childEnv.PATH = pathDirs.join(separator);
+  const commandDir = dirname(command);
+  if (isAbsolutePath(commandDir) && !pathDirs.includes(commandDir)) pathDirs.push(commandDir);
+  childEnv.PATH = pathDirs.join(separator);
   try {
     const { stdout } = await runFile(command, ['usage', '--json'], {
       env: childEnv, timeout: timeoutMs, maxBuffer: 256 * 1024, windowsHide: true

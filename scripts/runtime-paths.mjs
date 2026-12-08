@@ -34,7 +34,7 @@ export function readJson(path) {
 }
 
 const sessionExpiryMs = 30 * 60_000;
-const sessionLimit = 8;
+const sessionLimit = 20;
 
 function activeSessions(stored, now) {
   const entries = stored?.sessions ? Object.entries(stored.sessions)
@@ -69,7 +69,9 @@ export function updateHookState(conversationId, update, now = Date.now()) {
     if (!state) return;
     entries.delete(id);
     const { lastStopEvent, ...session } = state;
-    const recent = [[id, session], ...[...entries].slice(0, sessionLimit - 1)];
+    const recent = [[id, session], ...entries]
+      .sort(([, a], [, b]) => Number(Boolean(leasedWork(b, now))) - Number(Boolean(leasedWork(a, now))))
+      .slice(0, sessionLimit);
     writeJson(hookStatePath, {
       lastStopEvent: lastStopEvent ?? stored?.lastStopEvent,
       latestConversationId: id || recent.find(([key]) => key)?.[0] || null,
@@ -155,6 +157,10 @@ function sameLock(lock, owner) {
   return current?.ino === owner.ino && current.dev === owner.dev;
 }
 
+function isWindowsLockContention(error) {
+  return process.platform === 'win32' && ['EACCES', 'EPERM', 'EBUSY'].includes(error.code);
+}
+
 function reclaimLock(lock) {
   try {
     const owner = statSync(lock);
@@ -166,7 +172,7 @@ function reclaimLock(lock) {
     }
     if (stale && sameLock(lock, owner)) unlinkSync(lock);
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (error.code !== 'ENOENT' && !isWindowsLockContention(error)) throw error;
   }
 }
 
@@ -180,7 +186,7 @@ export function withFileLock(path, write) {
       fd = openSync(lock, 'wx', 0o600);
       break;
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if (error.code !== 'EEXIST' && !isWindowsLockContention(error)) throw error;
       const waited = Date.now() - start;
       if (waited > 50) reclaimLock(lock);
       if (waited > 150) return false;
@@ -192,11 +198,12 @@ export function withFileLock(path, write) {
     writeFileSync(fd, process.pid + ':' + Date.now());
     return write();
   } finally {
+    closeSync(fd);
     try {
       if (sameLock(lock, owner)) unlinkSync(lock);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-    } finally { closeSync(fd); }
+    }
   }
 }
 
