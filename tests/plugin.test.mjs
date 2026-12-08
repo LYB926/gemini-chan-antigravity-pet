@@ -15,7 +15,7 @@ import { createContextReader, parseContext } from '../sidecars/gemini_chan/conte
 import { createConversationBubbles, createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
-import { clearDesktopRecord, createDesktopController, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { clearDesktopRecord, createDesktopController, electronArgs, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
   reportVisibleConversation, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, writeJson } from '../scripts/runtime-paths.mjs';
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
@@ -28,7 +28,8 @@ import { characterPack, createAntigravityAdapter } from '../desktop/adapters/ant
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
-import { hitsInteractiveRegion, measureVisibleHitRegions, windowHitShape } from '../desktop/hit-test.mjs';
+import { hitsInteractiveRegion, measureVisibleHitRegions, usesWindowShape, windowHitShape, windowVisualShape } from '../desktop/hit-test.mjs';
+import { connectX11InputShape, encodeQueryExtension, encodeResetInputShape, encodeSetupRequest, encodeShapeInputRectangles, parseX11Display, parseXauthority, selectXauthority } from '../desktop/x11-input-shape.mjs';
 import { bindRingPopover, contextRingReadout } from '../desktop/ring-popover.mjs';
 import { characterHitRegion, desktopWindowSize, petNearHorizontalEdge, placeDesktopWindow, positionForSideChange, sidebarWidth } from '../desktop/layout.mjs';
 import { createLogger } from '../desktop/logger.mjs';
@@ -3765,7 +3766,7 @@ test('desktop setup prepares an independent runtime and launches the installed p
       assert.equal(file, executable);
       assert.equal(options.cwd, sibling);
       assert.equal(options.env.GEMINI_CHAN_HOST_PID, String(hostPid));
-      assert.deepEqual(args, ['.']);
+      assert.deepEqual(args, ['--ozone-platform=x11', '.']);
       writeJson(pidPath, { pid: 7216, startedAt: 1 });
       const child = new EventEmitter();
       child.unref = () => {};
@@ -4267,4 +4268,185 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
       AbortSignal.timeout = delay => { timeoutMs = delay; return originalTimeout(delay); };
     `
   });
+});
+
+test('desktop setup runs Electron 45 install.js when npm install omits the binary', { skip: process.platform === 'win32' }, t => {
+  const { runtime } = bridge(t);
+  const binaries = join(runtime, 'bin');
+  const marker = join(runtime, 'installer-ran');
+  mkdirSync(binaries);
+  const fakeNpm = `#!${process.execPath}
+const { mkdirSync, writeFileSync } = require('node:fs');
+mkdirSync('node_modules/.bin', { recursive: true });
+mkdirSync('node_modules/electron', { recursive: true });
+writeFileSync('node_modules/.bin/electron', '');
+writeFileSync('node_modules/electron/install.js', [
+  "const { mkdirSync, writeFileSync } = require('node:fs');",
+  "const { join } = require('node:path');",
+  "writeFileSync(process.env.GEMINI_CHAN_INSTALLER_MARKER, 'ran');",
+  "if (process.env.GEMINI_CHAN_INSTALLER_FAIL === '1') process.exit(1);",
+  "mkdirSync(join(__dirname, 'dist'), { recursive: true });",
+  "writeFileSync(join(__dirname, 'path.txt'), 'electron');",
+  "writeFileSync(join(__dirname, 'dist', 'electron'), '', { mode: 0o755 });"
+].join('\\n'));
+`;
+  writeFileSync(join(binaries, 'npm'), fakeNpm, { mode: 0o755 });
+
+  const ok = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
+    env: { ...process.env, PATH: binaries, GEMINI_CHAN_DATA_DIR: runtime, GEMINI_CHAN_INSTALLER_MARKER: marker },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.ifError(ok.error);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(readFileSync(marker, 'utf8'), 'ran');
+  const runtimeDir = join(runtime, 'desktop-runtime');
+  assert.equal(electronExecutable(runtimeDir, 'linux'), join(runtimeDir, 'node_modules', 'electron', 'dist', 'electron'));
+
+  const runtimeFail = bridge(t).runtime;
+  const failBins = join(runtimeFail, 'bin');
+  const failMarker = join(runtimeFail, 'installer-ran');
+  mkdirSync(failBins);
+  writeFileSync(join(failBins, 'npm'), fakeNpm, { mode: 0o755 });
+  const failed = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
+    env: {
+      ...process.env, PATH: failBins, GEMINI_CHAN_DATA_DIR: runtimeFail,
+      GEMINI_CHAN_INSTALLER_MARKER: failMarker, GEMINI_CHAN_INSTALLER_FAIL: '1'
+    },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Download Electron by running node/);
+});
+
+test('Linux desktop launches pass --ozone-platform=x11 and Wayland sessions use padded window shapes', () => {
+  assert.deepEqual(electronArgs('linux'), ['--ozone-platform=x11', '.']);
+  assert.deepEqual(electronArgs('darwin'), ['.']);
+  assert.deepEqual(electronArgs('win32'), ['.']);
+
+  assert.equal(usesWindowShape('linux', { WAYLAND_DISPLAY: 'wayland-1' }), true);
+  assert.equal(usesWindowShape('linux', { XDG_SESSION_TYPE: 'wayland' }), true);
+  assert.equal(usesWindowShape('linux', { DISPLAY: ':0', XDG_SESSION_TYPE: 'x11' }), false);
+  assert.equal(usesWindowShape('darwin', { WAYLAND_DISPLAY: 'wayland-1' }), false);
+  assert.equal(usesWindowShape('win32', { XDG_SESSION_TYPE: 'wayland' }), false);
+
+  const shape = windowVisualShape([
+    { x: 184, y: 240, width: 52, height: 52, circle: true },
+    { x: 320, y: 50, width: 228, height: 254, cornerRadius: 48 },
+    { x: 10, y: 20, width: 220, height: 80, cornerRadius: 14 }
+  ], 0.8, { width: 512, height: 256 });
+  assert.equal(shape.length, 3);
+  for (const rect of shape) {
+    assert.ok(Number.isInteger(rect.x) && Number.isInteger(rect.y));
+    assert.ok(Number.isInteger(rect.width) && Number.isInteger(rect.height));
+    assert.ok(rect.x >= 0 && rect.y >= 0);
+    assert.ok(rect.x + rect.width <= 512 && rect.y + rect.height <= 256);
+    assert.ok(rect.width > 0 && rect.height > 0);
+  }
+  assert.ok(shape[1].width > Math.ceil(228 * 0.8));
+  assert.equal(shape[2].x, 0);
+  assert.equal(shape[2].y, 1);
+});
+
+test('X11 input shape client parses display and Xauthority and encodes SHAPE ShapeInput requests', async () => {
+  assert.deepEqual(parseX11Display(':0'), { socketPath: '/tmp/.X11-unix/X0', host: '', displayNumber: '0' });
+  assert.deepEqual(parseX11Display('unix:2.1'), { socketPath: '/tmp/.X11-unix/X2', host: '', displayNumber: '2' });
+  assert.deepEqual(parseX11Display('127.0.0.1:10.0'), { host: '127.0.0.1', port: 6010, displayNumber: '10' });
+  assert.equal(parseX11Display('invalid'), null);
+
+  function authEntry(family, address, number, name, data) {
+    const parts = [address, number, name].map(text => Buffer.from(text, 'utf8'));
+    parts.push(Buffer.from(data));
+    const total = 2 + parts.reduce((sum, part) => sum + 2 + part.length, 0);
+    const buffer = Buffer.alloc(total);
+    buffer.writeUInt16BE(family, 0);
+    let offset = 2;
+    for (const part of parts) {
+      buffer.writeUInt16BE(part.length, offset);
+      part.copy(buffer, offset + 2);
+      offset += 2 + part.length;
+    }
+    return buffer;
+  }
+  const cookieA = Buffer.from([1, 2, 3, 4]);
+  const cookieB = Buffer.from([5, 6, 7, 8]);
+  const rawAuth = Buffer.concat([
+    authEntry(65535, '', '0', 'MIT-MAGIC-COOKIE-1', cookieA),
+    authEntry(256, 'workstation', '0', 'MIT-MAGIC-COOKIE-1', cookieB)
+  ]);
+  const parsedAuth = parseXauthority(rawAuth);
+  assert.equal(parsedAuth.length, 2);
+  assert.deepEqual(selectXauthority(parsedAuth, parseX11Display(':0'), 'workstation').data, cookieB);
+  assert.deepEqual(selectXauthority(parsedAuth, parseX11Display(':0'), 'other-host').data, cookieA);
+
+  const setup = encodeSetupRequest({ name: 'MIT-MAGIC-COOKIE-1', data: cookieB });
+  assert.equal(setup[0], 0x6c);
+  assert.equal(setup.readUInt16LE(2), 11);
+  assert.equal(setup.readUInt16LE(6), 18);
+  assert.equal(setup.readUInt16LE(8), 4);
+  assert.equal(setup.length % 4, 0);
+
+  const query = encodeQueryExtension('SHAPE');
+  assert.equal(query[0], 98);
+  assert.equal(query.readUInt16LE(4), 5);
+  assert.equal(query.subarray(8, 13).toString('ascii'), 'SHAPE');
+
+  const rectPacket = encodeShapeInputRectangles(129, 0x2000003, [{ x: 10, y: 20, width: 30, height: 40 }]);
+  assert.equal(rectPacket[0], 129);
+  assert.equal(rectPacket[1], 1);
+  assert.equal(rectPacket.readUInt16LE(2), 6);
+  assert.equal(rectPacket[4], 0); // ShapeSet
+  assert.equal(rectPacket[5], 2); // ShapeInput
+  assert.equal(rectPacket.readUInt32LE(8), 0x2000003);
+  assert.deepEqual([
+    rectPacket.readInt16LE(16), rectPacket.readInt16LE(18),
+    rectPacket.readUInt16LE(20), rectPacket.readUInt16LE(22)
+  ], [10, 20, 30, 40]);
+
+  const resetPacket = encodeResetInputShape(129, 0x2000003);
+  assert.equal(resetPacket[0], 129);
+  assert.equal(resetPacket[1], 2); // X_ShapeMask
+  assert.equal(resetPacket[5], 2); // ShapeInput
+  assert.equal(resetPacket.readUInt32LE(16), 0); // None
+
+  // Handshake against a mock X11 socket
+  const writes = [];
+  const socket = new EventEmitter();
+  socket.write = data => {
+    writes.push(Buffer.from(data));
+    if (writes.length === 1) {
+      const header = Buffer.alloc(8);
+      header[0] = 1;
+      header.writeUInt16LE(5, 6); // 20-byte body
+      const body = Buffer.alloc(20);
+      body.writeUInt16LE(1024, 18); // maxRequestWords
+      socket.emit('data', Buffer.concat([header, body]));
+    } else if (writes.length === 2) {
+      const reply = Buffer.alloc(32);
+      reply[0] = 1;
+      reply[8] = 1; // SHAPE present
+      reply[9] = 131; // major opcode
+      socket.emit('data', reply);
+    }
+  };
+  socket.end = () => socket.emit('close');
+  socket.destroy = () => socket.emit('close');
+  const pending = connectX11InputShape({
+    env: { DISPLAY: ':0' },
+    connect() {
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    }
+  });
+  const client = await pending;
+  assert.ok(client);
+  assert.equal(client.maxRects, 510);
+  assert.equal(client.setRectangles(0x2000003, [{ x: 1, y: 2, width: 3, height: 4 }]), true);
+  assert.equal(writes[2][0], 131);
+  assert.equal(writes[2][1], 1);
+  assert.equal(writes[2][5], 2);
+  assert.equal(client.setRectangles(0x2000003, null), true);
+  assert.equal(writes[3][0], 131);
+  assert.equal(writes[3][1], 2);
+  client.close();
+  assert.equal(client.setRectangles(0x2000003, null), false);
 });

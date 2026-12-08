@@ -11,7 +11,8 @@ import { createCompactionTracker } from '../scripts/context-engine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
 import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
-import { hitsInteractiveRegion } from './hit-test.mjs';
+import { hitsInteractiveRegion, usesWindowShape, windowHitShape, windowVisualShape } from './hit-test.mjs';
+import { connectX11InputShape } from './x11-input-shape.mjs';
 import { baseSize, desktopAnchorPoint, petNearHorizontalEdge, placeDesktopWindow, sidebarWidth } from './layout.mjs';
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
@@ -27,6 +28,7 @@ const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
+const shapedInput = usesWindowShape(process.platform, process.env);
 const visibilityShortcut = 'CommandOrControl+Shift+G';
 const sides = [['Left', 'left'], ['Right', 'right']];
 const sizeLabels = ['Small (60%)', 'Compact (80%)', 'Normal (100%)', 'Large (120%)', 'Extra Large (140%)'];
@@ -108,7 +110,11 @@ async function start() {
   let exiting = false;
   let rects = [];
   let windowScale;
+  let displayScaleFactor = 1;
+  let windowSize = baseSize;
   let ignoringMouse;
+  let appliedShapeKey;
+  const inputShape = shapedInput ? await connectX11InputShape() : null;
 
   const window = new BrowserWindow({
     ...baseSize, title: character.name, icon: character.logoPath,
@@ -138,7 +144,7 @@ async function start() {
     window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   }
   setAlwaysOnTop();
-  setMouseIgnored(true);
+  if (!shapedInput) setMouseIgnored(true);
 
   function setAlwaysOnTop() {
     if (settings.alwaysOnTop) window.setAlwaysOnTop(true, 'screen-saver', 1);
@@ -152,8 +158,35 @@ async function start() {
     ignoringMouse = value;
   }
 
+  function syncShape() {
+    if (window.isDestroyed() || !shapedInput) return;
+    const full = drag || current?.toy === 'feather' || !rects.length || !windowScale;
+    if (inputShape) {
+      const handle = window.getNativeWindowHandle();
+      const xid = handle.length >= 4 ? handle.readUInt32LE(0) : 0;
+      const shape = full ? null : windowHitShape(rects, windowScale * displayScaleFactor);
+      const key = shape === null ? 'x11:full' : 'x11:' + JSON.stringify(shape);
+      if (key === appliedShapeKey) return;
+      if (inputShape.setRectangles(xid, shape)) appliedShapeKey = key;
+      return;
+    }
+    if (typeof window.setShape !== 'function') return;
+    const shape = full
+      ? [{ x: 0, y: 0, width: windowSize.width, height: windowSize.height }]
+      : windowVisualShape(rects, windowScale, windowSize);
+    const key = 'win:' + JSON.stringify(shape);
+    if (key === appliedShapeKey) return;
+    appliedShapeKey = key;
+    window.setShape(shape);
+  }
+
   function syncInput(cursor) {
-    if (!window.isDestroyed() && !drag && window.isVisible() && position) {
+    if (window.isDestroyed() || !window.isVisible() || !position) return;
+    if (shapedInput) {
+      syncShape();
+      return;
+    }
+    if (!drag) {
       setMouseIgnored(!hitsInteractiveRegion(cursor ?? screen.getCursorScreenPoint(), position, windowScale, rects));
     }
   }
@@ -169,8 +202,9 @@ async function start() {
 
   function pollInput() {
     if (window.isDestroyed() || !window.isVisible() || drag) return;
+    if (shapedInput && current?.toy !== 'feather') return;
     const cursor = screen.getCursorScreenPoint();
-    syncInput(cursor);
+    if (!shapedInput) syncInput(cursor);
     if (current?.toy === 'feather') pushCursor(cursor);
   }
 
@@ -179,6 +213,8 @@ async function start() {
       ? screen.getDisplayNearestPoint(desktopAnchorPoint(target, fromSide, fromScale ?? settings.scale, presentation))
       : screen.getPrimaryDisplay();
     const { x, y, scale, width, height, side } = placeDesktopWindow(target, display.workArea, presentation, fromSide, fromScale);
+    windowSize = { width, height };
+    displayScaleFactor = display.scaleFactor || 1;
     window.setBounds({ x, y, width, height });
     const changedSide = layoutSide !== side;
     layoutSide = side;
@@ -342,8 +378,10 @@ async function start() {
       toy: showPet && !drag && (toyEligible || playingToy && !error) ? toy.kind : null,
       toyBurst: toy.burst };
     if (!current || Object.keys(next).some(key => current[key] !== next[key])) {
+      const toyChanged = current?.toy !== next.toy;
       page.send('pet:update', next);
       current = next;
+      if (shapedInput && toyChanged) syncShape();
     }
     const completion = completionCue(snapshot.state, snapshot.state === 'reset_hype'
       ? snapshot.resetUntil : snapshot.eventId, !!snapshot.hookOneShotToken);
@@ -607,7 +645,8 @@ async function start() {
     const [x, y] = window.getPosition();
     drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false,
       side: layoutSide, scale: windowScale, character: character === true, before: current?.action.id };
-    setMouseIgnored(false);
+    if (shapedInput) syncShape();
+    else setMouseIgnored(false);
   });
   listen('pet:drag-move', moveDrag);
   listen('pet:drag-cancel', endDrag);
@@ -630,6 +669,7 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
     stopWatchdog?.();
+    inputShape?.close();
     save();
   });
   window.on('close', event => {
@@ -641,10 +681,13 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
   });
-  window.on('show', () => syncInput());
+  window.on('show', () => {
+    appliedShapeKey = undefined;
+    syncInput();
+  });
   window.on('hide', () => {
     endDrag();
-    setMouseIgnored(true);
+    if (!shapedInput) setMouseIgnored(true);
   });
 
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {

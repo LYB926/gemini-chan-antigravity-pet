@@ -65,6 +65,12 @@ export function electronExecutable(directory, platform = process.platform) {
   }
 }
 
+export function electronArgs(platform = process.platform) {
+  // Pass --ozone-platform=x11 before Electron initializes Ozone so the browser
+  // and GPU processes agree on X11/XWayland on Linux Wayland sessions.
+  return platform === 'linux' ? ['--ozone-platform=x11', '.'] : ['.'];
+}
+
 export function createDesktopController(sibling, {
   launcherPath = desktopLauncherPath, pidPath = desktopPidPath, quitPath = desktopQuitPath,
   runtimeDir = desktopRuntimeDir, hostPid, signal = process.kill, launch = spawn, wait = delay, platform = process.platform
@@ -135,7 +141,7 @@ export function createDesktopController(sibling, {
       delete env.NODE_OPTIONS;
       delete env.GEMINI_CHAN_HOST_PID;
       if (validHostPid(hostPid)) env.GEMINI_CHAN_HOST_PID = String(hostPid);
-      child = launch(installed.executable, ['.'], {
+      child = launch(installed.executable, electronArgs(platform), {
         cwd: installed.directory, env, detached: true, stdio: 'ignore', windowsHide: true
       });
       child.once('error', () => { exited = true; });
