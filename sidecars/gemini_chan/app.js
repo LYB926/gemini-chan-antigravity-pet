@@ -19,8 +19,8 @@ let pickers;
 const label = (key, values) => t(language, key, values);
 const sound = createSoundPlayer(window.AudioContext, () => Boolean(data?.settings.sfxEnabled));
 const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
-const settingSwitches = [...displaySwitches, 'alwaysOnTop', 'showSidecarContextCard', 'showSidecarQuotaCard',
-  'showBubble', 'quietBubbles', 'sfxEnabled'];
+const settingSwitches = [...displaySwitches, 'alwaysOnTop', 'showSidecarDesktopControls', 'showSidecarContextCard',
+  'showSidecarQuotaCard', 'showBubble', 'quietBubbles', 'sfxEnabled'];
 const settingChoices = ['side', 'scale', 'contextRingMode', 'quotaSelection', 'language'];
 let contextKey;
 let quoteTimer;
@@ -37,6 +37,7 @@ let quoteFadeTimer;
 let visibleNotice;
 let copyReset;
 let lastQuota;
+let quotaInteractive;
 
 async function request(path, body) {
   const fetcher = window.sidecar?.fetch?.bind(window.sidecar) || window.fetch.bind(window);
@@ -299,7 +300,10 @@ function setText(id, value) {
   if (element.textContent !== value) element.textContent = value;
 }
 
-function buildQuotaGroups(groups) {
+function buildQuotaGroups(groups, interactive) {
+  quotaRows.clear();
+  quotaInteractive = interactive;
+  const sections = [];
   for (const [index, group] of groups.entries()) {
     const section = document.createElement('section');
     section.className = 'quota-group';
@@ -309,20 +313,29 @@ function buildQuotaGroups(groups) {
     section.setAttribute('aria-labelledby', heading.id);
     section.append(heading);
     for (const { id, period } of group.rows) {
-      const row = $('quota-row').content.firstElementChild.cloneNode(true);
+      const template = $('quota-row').content.firstElementChild.cloneNode(true);
+      let row = template;
+      if (!interactive) {
+        row = document.createElement('div');
+        row.className = 'pool';
+        row.append(...template.children);
+        row.querySelector('.pool-ring').remove();
+      } else {
+        row.addEventListener('click', () => {
+          void update('/api/quota/selection', { id }, 'Could not change the desktop ring. Try again.');
+        });
+      }
       row.querySelector('.pool-period').textContent = label(period);
-      row.addEventListener('click', () => {
-        void update('/api/quota/selection', { id }, 'Could not change the desktop ring. Try again.');
-      });
       quotaRows.set(id, row);
       section.append(row);
     }
-    $('pools').append(section);
+    sections.push(section);
   }
+  $('pools').replaceChildren(...sections);
 }
 
-function updateQuota(quota, selection) {
-  const serialized = JSON.stringify([quota, selection, language]);
+function updateQuota(quota, selection, interactive) {
+  const serialized = JSON.stringify([quota, interactive ? selection : null, interactive, language]);
   if (serialized === lastQuota) return;
   lastQuota = serialized;
   const plan = $('plan');
@@ -331,19 +344,21 @@ function updateQuota(quota, selection) {
   $('quota-message').hidden = quota.available;
   setText('quota-message', label('Quota unavailable'));
 
-  if (!quotaRows.size) buildQuotaGroups(quota.groups);
+  if (!quotaRows.size || quotaInteractive !== interactive) buildQuotaGroups(quota.groups, interactive);
   for (const [index, { name, rows }] of quota.groups.entries()) {
     setText('quota-group-' + index, label(name));
     for (const pool of rows) {
       const row = quotaRows.get(pool.id);
-      row.setAttribute('aria-pressed', pool.id === selection);
-      row.setAttribute('aria-label', [
-        label(name), label(pool.period), pool.fraction === null ? label('Quota unavailable')
-          : label('{percent} remaining', { percent: pool.percentage }),
-        pool.countdown
-      ].filter(Boolean).join(', '));
+      if (interactive) {
+        row.setAttribute('aria-pressed', pool.id === selection);
+        row.setAttribute('aria-label', [
+          label(name), label(pool.period), pool.fraction === null ? label('Quota unavailable')
+            : label('{percent} remaining', { percent: pool.percentage }),
+          pool.countdown
+        ].filter(Boolean).join(', '));
+        row.querySelector('.pool-ring').textContent = label('Ring');
+      }
       row.querySelector('.pool-period').textContent = label(pool.period);
-      row.querySelector('.pool-ring').textContent = label('Ring');
       row.querySelector('.pool-value').textContent = pool.percentage;
       const countdown = row.querySelector('.reset');
       countdown.hidden = !pool.countdown;
@@ -438,7 +453,7 @@ function render(snapshot) {
   setText('desktop-notice', desktopHint ? label(desktopHint) : '');
   $('desktop-setup').hidden = !snapshot.desktopPet?.setupCommand;
   if ($('desktop-setup').hidden) $('desktop-command').hidden = true;
-  updateQuota(quota, snapshot.quotaSelection);
+  updateQuota(quota, snapshot.quotaSelection, snapshot.display?.showSidecarDesktopControls !== false);
 }
 
 $('desktop-setup').addEventListener('click', async () => {
@@ -463,6 +478,7 @@ $('desktop-setup').addEventListener('click', async () => {
 function renderSettings(config) {
   for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
   for (const key of settingChoices) $('pref-' + key).value = String(config[key] ?? '');
+  document.documentElement.dataset.desktopControls = String(config.showSidecarDesktopControls !== false);
   const active = data?.desktopPet?.active === true;
   const visible = active && displaySwitches.some(key => config[key]);
   const desktop = $('desktop-pet');

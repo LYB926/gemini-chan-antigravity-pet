@@ -12,7 +12,7 @@
     <header class="panel-header">
       <h1><span aria-hidden="true">✦</span> Gemini-chan</h1>
       <div class="panel-controls">
-        <button id="desktop-pet" class="small-button" type="button" aria-pressed="false" title="Show the desktop overlay">
+        <button id="desktop-pet" class="small-button" type="button" aria-pressed="false" title="Show the desktop overlay" data-desktop-control>
           <span aria-hidden="true">▣</span> <span id="desktop-status" data-text="Desktop Pet">Desktop Pet</span>
         </button>
         <button id="actions-button" class="small-button" type="button" popovertarget="actions" aria-controls="actions">
@@ -24,9 +24,9 @@
       </div>
     </header>
     <p id="notice" role="status" hidden></p>
-    <p id="desktop-notice" role="status" hidden></p>
-    <button id="desktop-setup" class="small-button" type="button" data-text="Copy desktop install command" hidden>Copy desktop install command</button>
-    <input id="desktop-command" type="text" readonly data-label="Desktop install command" aria-label="Desktop install command" hidden>
+    <p id="desktop-notice" role="status" data-desktop-control hidden></p>
+    <button id="desktop-setup" class="small-button" type="button" data-text="Copy desktop install command" data-desktop-control hidden>Copy desktop install command</button>
+    <input id="desktop-command" type="text" readonly data-label="Desktop install command" aria-label="Desktop install command" data-desktop-control hidden>
 
     <section class="studio surface" data-label="Companion" aria-label="Companion">
       <div id="quote" class="bubble" data-bubble-style="speech" role="button" tabindex="0" aria-live="polite" data-title="Pop speech bubble" title="Pop speech bubble" hidden>
@@ -65,7 +65,7 @@
       <header class="context-header">
         <h2 id="context-heading" data-text="Context">Context</h2>
         <span id="context-model" class="model-badge" hidden></span>
-        <button id="context-link" class="small-button" type="button" aria-pressed="false"
+        <button id="context-link" class="small-button" type="button" aria-pressed="false" data-desktop-control
           data-label="Show Context Ring" data-title="Show Context Ring"><span aria-hidden="true">▣</span> CTX</button>
         <div class="context-reading">
           <strong id="context-percent">—</strong>
@@ -121,7 +121,7 @@
     <div id="vibe" class="menu-group" role="group" aria-labelledby="vibe-title">
       <h2 id="vibe-title" data-text="Chill &amp; Vibes">Chill &amp; Vibes</h2>
     </div>
-    <div class="menu-group" role="group" aria-labelledby="toys-title">
+    <div class="menu-group" role="group" aria-labelledby="toys-title" data-desktop-control>
       <h2 id="toys-title" data-text="Play Toy">Play Toy</h2>
       <button id="toy-feather" class="menu-button" type="button" data-text="Feather Wand">Feather Wand</button>
       <button id="toy-yarn" class="menu-button" type="button" data-text="Yarn Ball">Yarn Ball</button>
@@ -136,7 +136,7 @@
         <button class="icon-button" type="submit" data-label="Close" aria-label="Close">×</button>
       </form>
     </header>
-    <fieldset><legend data-text="Desktop Display">Desktop Display</legend>
+    <fieldset data-desktop-control><legend data-text="Desktop Display">Desktop Display</legend>
       <label><span data-text="Show Pet">Show Pet</span><input type="checkbox" id="pref-showPet"></label>
       <label><span data-text="Show Quota Ring">Show Quota Ring</span><input type="checkbox" id="pref-showQuotaRing"></label>
       <label><span data-text="Show Context Ring">Show Context Ring</span><input type="checkbox" id="pref-showContextRing"></label>
@@ -172,6 +172,7 @@
       </label>
     </fieldset>
     <fieldset><legend data-text="Sidebar">Sidebar</legend>
+      <label><span data-text="Show Desktop Controls">Show Desktop Controls</span><input type="checkbox" id="pref-showSidecarDesktopControls"></label>
       <label><span data-text="Show Context Card">Show Context Card</span><input type="checkbox" id="pref-showSidecarContextCard"></label>
       <label><span data-text="Show Quota Card">Show Quota Card</span><input type="checkbox" id="pref-showSidecarQuotaCard"></label>
     </fieldset>

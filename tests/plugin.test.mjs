@@ -416,7 +416,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   let observation;
   const panel = { offsetParent: {}, getBoundingClientRect: () => ({ width, height: 400 }) };
   const videos = [];
-  const document = { ...element(), documentElement: {}, querySelector: () => panel, getElementById: get,
+  const document = { ...element(), documentElement: { dataset: {} }, querySelector: () => panel, getElementById: get,
     createElement(tag) {
       const node = element();
       if (tag === 'video') videos.push(node);
@@ -435,7 +435,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   const sidecar = {};
   const snapshot = {
     state: 'coding', pinned: 'idle', hook: { relevant: true, tool: 'edit_file' },
-    settings: { autoMode: true, showBubble: true }, quota: emptyQuota,
+    settings: { autoMode: true, showBubble: true }, quota: { available: false, plan: null, groups: [] },
     display: { showPet: true, showContextRing: true }, desktopPet: { active: false }
   };
   let uiTime = 0;
@@ -2277,7 +2277,8 @@ test('unified configuration migrates legacy files once and preserves all eight v
     showPet: false, showQuotaRing: true, showContextRing: false, lastActiveDesktopMask: 2,
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
     side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
-    showSidecarContextCard: true, showSidecarQuotaCard: false, autoMode: true, pinned: null, revision: 1
+    showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
+    autoMode: true, pinned: null, revision: 1
   });
   assert.equal(readPresentation(oldPresentation).showPet, false);
   writeJson(oldPresentation, { language: 'en' });
@@ -3351,4 +3352,244 @@ test('desktop setup prepares an independent runtime and launches the installed p
     }
   });
   assert.deepEqual(await controller.ensureRunning(), { available: true, running: true });
+});
+
+test('Show Desktop Controls sidebar preference hides all desktop-only controls and disables quota ring selection', async t => {
+  assert.deepEqual(Object.keys(languages).map(lang => translate(lang, 'Show Desktop Controls')), [
+    'Show Desktop Controls', '显示桌宠控件', 'デスクトップ操作を表示'
+  ]);
+  const html = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
+  assert.match(html, /id="pref-showSidecarDesktopControls"/);
+  assert.equal([...html.matchAll(/\bdata-desktop-control\b/g)].length, 7);
+  for (const pattern of [
+    /<button id="desktop-pet"[^>]*\bdata-desktop-control\b/,
+    /<p id="desktop-notice"[^>]*\bdata-desktop-control\b/,
+    /<button id="desktop-setup"[^>]*\bdata-desktop-control\b/,
+    /<input id="desktop-command"[^>]*\bdata-desktop-control\b/,
+    /<button id="context-link"[^>]*\bdata-desktop-control\b/,
+    /<div class="menu-group"[^>]*aria-labelledby="toys-title"[^>]*\bdata-desktop-control\b/,
+    /<fieldset data-desktop-control><legend data-text="Desktop Display">/
+  ]) {
+    assert.match(html, pattern);
+  }
+
+  const { runtime } = bridge(t);
+  const configPath = join(runtime, 'unified-config.json');
+  assert.equal(readUnifiedConfig(configPath).showSidecarDesktopControls, true);
+  assert.equal(setUnifiedConfig({ showSidecarDesktopControls: 'no' }, configPath), false);
+  assert.equal(setUnifiedConfig({ showSidecarDesktopControls: false }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).showSidecarDesktopControls, false);
+
+  function node(tag = 'div') {
+    const events = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const item = {
+      tagName: tag.toUpperCase(),
+      parent: null,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      textContent: '',
+      title: '',
+      dataset: {},
+      style: { setProperty() {} },
+      children: [],
+      classList: {
+        toggle(name, force) {
+          if (force === undefined ? !classes.has(name) : force) classes.add(name);
+          else classes.delete(name);
+        },
+        remove(...names) { names.forEach(name => classes.delete(name)); },
+        add(name) { classes.add(name); },
+        contains(name) { return classes.has(name); }
+      },
+      addEventListener(name, callback) { events.set(name, callback); },
+      removeEventListener(name) { events.delete(name); },
+      dispatch(name) { return events.get(name)?.(); },
+      click() { return events.get('click')?.(); },
+      focus() {},
+      select() {},
+      matches: () => false,
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      removeAttribute(name) { attrs.delete(name); },
+      toggleAttribute() {},
+      pause() {},
+      async play() {},
+      remove() {
+        if (!item.parent) return;
+        const index = item.parent.children.indexOf(item);
+        if (index !== -1) item.parent.children.splice(index, 1);
+        item.parent = null;
+      },
+      append(...items) {
+        for (const child of items) {
+          child.remove();
+          child.parent = item;
+          item.children.push(child);
+        }
+      },
+      replaceChildren(...items) {
+        for (const child of item.children) child.parent = null;
+        item.children = [];
+        item.append(...items);
+      },
+      querySelectorAll: () => [],
+      querySelector(selector) {
+        const key = selector.replace(/^\./, '');
+        return item.children.find(child => child.className === key) ??
+          item.children.map(child => child.querySelector?.(selector)).find(Boolean) ?? null;
+      },
+      cloneNode() {
+        const copy = node(tag);
+        copy.className = item.className;
+        copy.append(...item.children.map(child => child.cloneNode()));
+        return copy;
+      }
+    };
+    return item;
+  }
+
+  function makeQuotaTemplate() {
+    const button = node('button');
+    button.className = 'pool';
+    const top = node('span');
+    top.className = 'pool-top';
+    for (const cls of ['pool-period', 'pool-ring', 'pool-value']) {
+      const span = node('span');
+      span.className = cls;
+      top.append(span);
+    }
+    const track = node('span');
+    track.className = 'track';
+    const fill = node('span');
+    fill.className = 'fill';
+    track.append(fill);
+    const reset = node('span');
+    reset.className = 'reset';
+    button.append(top, track, reset);
+    return { content: { firstElementChild: button } };
+  }
+
+  const sprite = node('span');
+  const placeholder = node('svg');
+  placeholder.className = 'placeholder';
+  sprite.append(placeholder);
+  const dom = new Map([['quota-row', makeQuotaTemplate()], ['sprite', sprite]]);
+  const get = id => {
+    if (!dom.has(id)) dom.set(id, node());
+    return dom.get(id);
+  };
+  const panel = { offsetParent: {}, getBoundingClientRect: () => ({ width: 320, height: 600 }) };
+  const visibility = new EventTarget();
+  const document = {
+    ...node(),
+    documentElement: { dataset: {} },
+    hidden: false,
+    hasFocus: () => true,
+    querySelector: () => panel,
+    getElementById: get,
+    createElement: tag => node(tag),
+    addEventListener: visibility.addEventListener.bind(visibility),
+    removeEventListener: visibility.removeEventListener.bind(visibility)
+  };
+
+  const selections = [];
+  const presentations = [];
+  const snapshot = {
+    state: 'idle',
+    pinned: null,
+    petCount: 0,
+    language: 'en',
+    quotaSelection: 'gemini:5h',
+    settings: { autoMode: true, showBubble: true, quietBubbles: true, sfxEnabled: false, showQuota: true },
+    display: {
+      showPet: true, showQuotaRing: true, showContextRing: true, alwaysOnTop: true,
+      showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true,
+      showBubble: true, quietBubbles: true, sfxEnabled: false,
+      side: 'left', scale: 1, contextRingMode: 'percent', quotaSelection: 'gemini:5h', language: 'en'
+    },
+    desktopPet: { active: false, hint: 'Could not start the desktop pet. Try again.', setupCommand: 'node setup-desktop.mjs' },
+    quota: {
+      plan: 'Ultra',
+      available: true,
+      groups: [{
+        name: 'Gemini Models',
+        rows: [
+          { id: 'gemini:weekly', period: 'Weekly limit', fraction: 0.9, percentage: '90%', countdown: 'Resets in 6d' },
+          { id: 'gemini:5h', period: '5h limit', fraction: 0.8, percentage: '80%', countdown: 'Resets in 4h' }
+        ]
+      }]
+    }
+  };
+
+  const fetch = async (path, options) => {
+    if (path === '/api/actions') return Response.json({ actions: [{ id: 'idle', label: 'Idle', group: 'work', frames: [] }], quoteBooks: {} });
+    if (path === '/api/quota/selection') {
+      const { id } = JSON.parse(options.body);
+      selections.push(id);
+      snapshot.quotaSelection = id;
+    }
+    if (path === '/api/presentation') {
+      const payload = JSON.parse(options.body);
+      presentations.push(payload);
+      snapshot.display[payload.key] = payload.value;
+    }
+    return Response.json(snapshot);
+  };
+
+  const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8').replace(/^import .+;$/gm, '');
+  runInNewContext(browserScript, {
+    actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer,
+    contextReadouts, contextTokenCount, renderContextBreakdown,
+    document, window: { fetch, sidecar: {}, addEventListener() {} }, performance,
+    IntersectionObserverEntry: class { get isVisible() { return true; } },
+    IntersectionObserver: class { observe() {} },
+    location: { search: '' }, URLSearchParams, URL, Blob,
+    matchMedia: () => ({ ...node(), matches: true }),
+    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {}
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+
+  const toggle = get('pref-showSidecarDesktopControls');
+  assert.equal(toggle.checked, true);
+  assert.equal(document.documentElement.dataset.desktopControls, 'true');
+  let rows = get('pools').children[0].children.slice(1);
+  assert.equal(rows[0].tagName, 'BUTTON');
+  assert.notEqual(rows[0].querySelector('.pool-ring'), null);
+  assert.equal(rows[1].getAttribute('aria-pressed'), 'true');
+  rows[0].click();
+  await flush();
+  assert.deepEqual(selections, ['gemini:weekly']);
+  assert.equal(rows[0].getAttribute('aria-pressed'), 'true');
+
+  // Uncheck #pref-showSidecarDesktopControls via its change listener -> POST /api/presentation
+  toggle.checked = false;
+  toggle.dispatch('change');
+  await flush();
+  assert.deepEqual(presentations.at(-1), { key: 'showSidecarDesktopControls', value: false });
+  assert.equal(document.documentElement.dataset.desktopControls, 'false');
+  rows = get('pools').children[0].children.slice(1);
+  assert.equal(rows[0].tagName, 'DIV');
+  assert.equal(rows[0].getAttribute('aria-pressed'), null);
+  assert.equal(rows[0].querySelector('.pool-ring'), null);
+  rows[1].click();
+  await flush();
+  assert.deepEqual(selections, ['gemini:weekly']);
+
+  // Re-check #pref-showSidecarDesktopControls via its change listener -> restores interactive buttons
+  toggle.checked = true;
+  toggle.dispatch('change');
+  await flush();
+  assert.deepEqual(presentations.at(-1), { key: 'showSidecarDesktopControls', value: true });
+  assert.equal(document.documentElement.dataset.desktopControls, 'true');
+  rows = get('pools').children[0].children.slice(1);
+  assert.equal(rows[1].tagName, 'BUTTON');
+  assert.notEqual(rows[1].querySelector('.pool-ring'), null);
+  rows[1].click();
+  await flush();
+  assert.deepEqual(selections, ['gemini:weekly', 'gemini:5h']);
 });
