@@ -127,15 +127,12 @@ html:is([lang="zh"], [lang="zh-TW"], [lang="ja"]) #quote.bubble { font-size: 18p
 }
 #ring-report[data-context-report] {
   width: 244px;
-  padding: 10px 12px;
-  border: 1px solid #9ebce950;
-  background: #171e2ce8;
-  backdrop-filter: blur(14px);
+  padding: 12px 15px;
   --context-track: #edf4ff23;
   --context-meta: #d1dcec;
   --context-value: #f1f5f9;
 }
-#ring-report[data-context-report]::before,
+#ring-report[data-context-report]::before { clip-path: none; }
 #ring-report[data-context-report] .bubble-tail { display: none; }
 #context-report-value { margin-bottom: 5px; font-size: 16px; }
 #context-report-bar { height: 6px; }
@@ -398,7 +395,7 @@ body:is([data-role="quota"], [data-role="context"]) #ring-report {
   overflow: auto;
   overscroll-behavior: contain;
 }
-body[data-role="quota"] #ring-report::before { clip-path: none; }
+body:is([data-role="quota"], [data-role="context"]) #ring-report::before { clip-path: none; }
 body:is([data-role="quota"], [data-role="context"]) #ring-report .bubble-tail {
   display: none;
 }
