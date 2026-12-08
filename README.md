@@ -77,6 +77,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 The scripts copy the native plugin to `~/.gemini/config/plugins/gemini-chan/` on macOS and Linux, or `%USERPROFILE%\.gemini\config\plugins\gemini-chan\` on Windows. To update, pull the latest changes and rerun the installer. Restart Antigravity after installing or updating.
 
+### Update reminders
+
+Gemini-chan checks the public GitHub Releases API for a newer stable version. This read-only request uses zero credentials, and the shared local cache limits automatic checks to once every 24 hours. Use **Settings → Sidebar → Check for updates** to turn off automatic checks and hide the banner. **Check now** bypasses the cache, including when automatic checks are off.
+
+The banner lets you copy the update command, open the release notes, or ignore the displayed version until a higher version is released. On Windows, run the copied command in PowerShell from the original repository checkout.
+
 ## Desktop Floating Pet (Electron)
 
 Use **Copy desktop install command** in the sidebar when Electron is missing. Paste the command into a terminal to install Electron in `~/.antigravity-gemini-chan/desktop-runtime/`. For a source checkout, run this from the repository root with Node.js 22.12 or later and npm.

@@ -71,6 +71,30 @@ h1 span { color: var(--accent); }
 .icon-button { display: grid; width: 28px; height: 28px; place-content: center; font-size: 17px; }
 .small-button:hover, .icon-button:hover { border-color: var(--accent); }
 
+#update-banner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 6px;
+  margin-bottom: 8px;
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+#update-version { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+#update-dismiss { grid-area: 1 / 2; width: 24px; height: 24px; }
+.update-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.update-actions .small-button { min-width: 0; overflow-wrap: anywhere; text-align: center; line-height: 1.25; }
+.update-check { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.update-actions, #update-command { grid-column: 1 / -1; }
+.update-actions .small-button, .update-check .small-button { padding: 3px 6px; white-space: normal; }
+#update-release { color: inherit; text-decoration: none; }
+#update-release:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+#update-command { width: 100%; min-width: 0; color: inherit; background: var(--paper); border: 1px solid var(--line); }
+.update-check { margin-block: 3px 4px; }
+#update-status { font-size: 11px; color: var(--gc-muted); overflow-wrap: anywhere; }
+
 .surface {
   border: 1px solid var(--surface-line);
   border-radius: 16px;

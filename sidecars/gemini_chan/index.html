@@ -23,6 +23,15 @@
         </button>
       </div>
     </header>
+    <section id="update-banner" aria-labelledby="update-version" hidden>
+      <p id="update-version" role="status"></p>
+      <div class="update-actions">
+        <button id="update-copy" class="small-button" type="button" data-text="Copy command" data-label="Copy update command">Copy command</button>
+        <a id="update-release" class="small-button" target="_blank" rel="noopener noreferrer" data-text="Release notes">Release notes</a>
+      </div>
+      <button id="update-dismiss" class="icon-button" type="button" data-label="Ignore this version" data-title="Ignore this version" aria-label="Ignore this version">×</button>
+      <input id="update-command" type="text" readonly data-label="Update command" aria-label="Update command" hidden>
+    </section>
     <p id="notice" role="status" hidden></p>
     <p id="desktop-notice" role="status" data-desktop-control hidden></p>
     <button id="desktop-setup" class="small-button" type="button" data-text="Copy desktop install command" data-desktop-control hidden>Copy desktop install command</button>
@@ -175,6 +184,11 @@
       <label><span data-text="Show Desktop Controls">Show Desktop Controls</span><input type="checkbox" id="pref-showSidecarDesktopControls"></label>
       <label><span data-text="Show Context Card">Show Context Card</span><input type="checkbox" id="pref-showSidecarContextCard"></label>
       <label><span data-text="Show Quota Card">Show Quota Card</span><input type="checkbox" id="pref-showSidecarQuotaCard"></label>
+      <label><span data-text="Check for updates">Check for updates</span><input type="checkbox" id="pref-checkUpdates"></label>
+      <div class="update-check">
+        <button id="update-now" class="small-button" type="button" data-text="Check now">Check now</button>
+        <p id="update-status" role="status"></p>
+      </div>
     </fieldset>
     <fieldset><legend data-text="General">General</legend>
       <label><span data-text="Automatic Bubbles">Automatic Bubbles</span><input type="checkbox" id="pref-showBubble"></label>

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { compareVersions, createUpdateChecker, updateCacheMs } from '../sidecars/gemini_chan/update-checker.mjs';
 import { runInNewContext } from 'node:vm';
 import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../scripts/context-display.mjs';
 import { createPoseScheduler, leasedWork, minPoseDwellMs, workLeaseMs, workPoseMs, workToIdleHoldMs } from '../scripts/pose-scheduler.mjs';
@@ -42,7 +43,11 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
   assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
   assert.equal(plugin.name, 'gemini-chan');
   assert.equal(plugin.displayName, 'Gemini-chan');
-  assert.equal(plugin.version, '1.0.2');
+  assert.equal(plugin.version, '1.0.3');
+  assert.equal(read('package.json').version, plugin.version);
+  assert.equal(read('desktop/package.json').version, plugin.version);
+  assert.equal(read('desktop/package-lock.json').version, plugin.version);
+  assert.equal(read('desktop/package-lock.json').packages[''].version, plugin.version);
   assert.equal(read('package.json').version, plugin.version);
   assert.equal(read('desktop/package.json').version, plugin.version);
   const desktopLock = read('desktop/package-lock.json');
@@ -103,7 +108,7 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
     // Startup can rewrite hooks.json on Windows. Run it against a fixture.
     pluginDir = join(runtime, 'plugin');
     mkdirSync(pluginDir);
-    for (const entry of ['assets', 'desktop', 'hooks.json', 'scripts', 'sidecars']) {
+    for (const entry of ['assets', 'desktop', 'hooks.json', 'plugin.json', 'scripts', 'sidecars']) {
       cpSync(join(root, entry), join(pluginDir, entry), {
         recursive: true, filter: path => basename(path) !== 'node_modules'
       });
@@ -161,8 +166,26 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
     import assert from 'node:assert/strict';
     import { register } from 'node:module';
+    import https from 'node:https';
+    import { EventEmitter } from 'node:events';
+    import { Readable } from 'node:stream';
     import { desktopSettingsPath, readJson, readQuotaSelection, setQuotaSelection, writeJson } from './scripts/runtime-paths.mjs';
     register(${JSON.stringify('data:text/javascript,' + encodeURIComponent(loader))});
+    globalThis.releaseRequests = [];
+    https.get = (url, options, respond) => {
+      releaseRequests.push({ url, options });
+      const request = new EventEmitter();
+      queueMicrotask(() => {
+        if (globalThis.mockRelease === undefined) {
+          request.emit('error', new Error('Simulated offline GitHub'));
+          return;
+        }
+        const response = Readable.from([JSON.stringify(globalThis.mockRelease)]);
+        response.statusCode = globalThis.releaseStatus ?? 200;
+        respond(response);
+      });
+      return request;
+    };
     globalThis.routes = new Map();
     globalThis.sidecarConfig = {};
     globalThis.advanceClock = 0;
@@ -2478,7 +2501,7 @@ test('unified configuration migrates legacy files once and preserves all eight v
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
     side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
     showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
-    autoMode: true, pinned: null, revision: 1
+    checkUpdates: true, autoMode: true, pinned: null, revision: 1
   });
   assert.equal(readPresentation(oldPresentation).showPet, false);
   writeJson(oldPresentation, { language: 'en' });
@@ -3554,7 +3577,7 @@ test('desktop setup prepares an independent runtime and launches the installed p
   assert.deepEqual(await controller.ensureRunning(), { available: true, running: true });
 });
 
-test('Show Desktop Controls sidebar preference hides all desktop-only controls and disables quota ring selection', async t => {
+test('sidebar renders desktop control and update preferences and wires their actions', async t => {
   assert.deepEqual(Object.keys(languages).map(lang => translate(lang, 'Show Desktop Controls')), [
     'Show Desktop Controls', '显示桌宠控件', 'デスクトップ操作を表示'
   ]);
@@ -3698,16 +3721,25 @@ test('Show Desktop Controls sidebar preference hides all desktop-only controls a
 
   const selections = [];
   const presentations = [];
+  const copies = [];
+  const updateRequests = [];
+  let manualResult = { status: 'available', version: '1.0.4' };
+  let clipboardWorks = true;
+  const update = {
+    version: '1.0.4', releaseUrl: releaseFixture('v1.0.4').html_url,
+    command: 'agy plugin install https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet'
+  };
   const snapshot = {
     state: 'idle',
     pinned: null,
     petCount: 0,
     language: 'en',
+    update,
     quotaSelection: 'gemini:5h',
     settings: { autoMode: true, showBubble: true, quietBubbles: true, sfxEnabled: false, showQuota: true },
     display: {
       showPet: true, showQuotaRing: true, showContextRing: true, alwaysOnTop: true,
-      showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true,
+      showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true,
       showBubble: true, quietBubbles: true, sfxEnabled: false,
       side: 'left', scale: 1, contextRingMode: 'percent', quotaSelection: 'gemini:5h', language: 'en'
     },
@@ -3736,6 +3768,15 @@ test('Show Desktop Controls sidebar preference hides all desktop-only controls a
       const payload = JSON.parse(options.body);
       presentations.push(payload);
       snapshot.display[payload.key] = payload.value;
+      snapshot.language = snapshot.display.language;
+    }
+    if (path === '/api/updates/check') {
+      updateRequests.push(path);
+      return Response.json(manualResult);
+    }
+    if (path === '/api/updates/dismiss') {
+      updateRequests.push(JSON.parse(options.body));
+      snapshot.update = null;
     }
     return Response.json(snapshot);
   };
@@ -3745,6 +3786,10 @@ test('Show Desktop Controls sidebar preference hides all desktop-only controls a
     actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer, createQuoteThrottle,
     contextReadouts, contextTokenCount, renderContextBreakdown,
     document, window: { fetch, sidecar: {}, addEventListener() {} }, performance,
+    navigator: { clipboard: { async writeText(value) {
+      if (!clipboardWorks) throw new Error('Clipboard unavailable');
+      copies.push(value);
+    } } },
     IntersectionObserverEntry: class { get isVisible() { return true; } },
     IntersectionObserver: class { observe() {} },
     location: { search: '' }, URLSearchParams, URL, Blob,
@@ -3792,4 +3837,228 @@ test('Show Desktop Controls sidebar preference hides all desktop-only controls a
   rows[1].click();
   await flush();
   assert.deepEqual(selections, ['gemini:weekly', 'gemini:5h']);
+
+  await t.test('update banner, actions, and manual status render in three languages', async () => {
+    assert.match(html, /<section id="update-banner"[^>]+hidden>/);
+    assert.match(html, /id="update-release"[^>]+target="_blank"[^>]+rel="noopener noreferrer"/);
+    assert.match(html, /<legend data-text="Sidebar">[\s\S]*?id="pref-checkUpdates"[\s\S]*?id="update-now"/);
+    assert.equal(get('update-banner').hidden, false);
+    assert.equal(get('update-release').getAttribute('href'), update.releaseUrl);
+    await get('update-copy').click();
+    assert.deepEqual(copies, [update.command]);
+    clipboardWorks = false;
+    await get('update-copy').click();
+    assert.equal(get('update-command').hidden, false);
+    assert.equal(get('update-command').value, update.command);
+
+    const switchLabel = ['Check for updates', '检查新版本', 'アップデート確認'];
+    const manualLabel = ['Check now', '立即检查', '今すぐ確認'];
+    const available = ['New version 1.0.4', '发现新版本 1.0.4', '新バージョン 1.0.4'];
+    const latest = ['You’re up to date.', '已是最新版本。', '最新版です。'];
+    const failure = ['Update check failed.', '检查失败。', 'アップデートを確認できませんでした。'];
+    for (const [index, lang] of Object.keys(languages).entries()) {
+      get('pref-language').value = lang;
+      get('pref-language').dispatch('change');
+      await flush();
+      assert.equal(translate(lang, 'Check for updates'), switchLabel[index]);
+      assert.equal(translate(lang, 'Check now'), manualLabel[index]);
+      assert.equal(get('update-version').textContent, available[index]);
+      for (const [result, expected] of [
+        [{ status: 'available', version: update.version }, available[index]],
+        [{ status: 'latest' }, latest[index]],
+        [{ status: 'failed' }, failure[index]]
+      ]) {
+        manualResult = result;
+        await get('update-now').click();
+        assert.equal(get('update-status').textContent, expected);
+      }
+    }
+
+    const checkToggle = get('pref-checkUpdates');
+    assert.equal(checkToggle.checked, true);
+    checkToggle.checked = false;
+    checkToggle.dispatch('change');
+    await flush();
+    assert.deepEqual(presentations.at(-1), { key: 'checkUpdates', value: false });
+    assert.equal(get('update-banner').hidden, true);
+    assert.equal(get('update-release').getAttribute('href'), null);
+    await get('update-now').click();
+    assert.equal(updateRequests.at(-1), '/api/updates/check');
+    checkToggle.checked = true;
+    checkToggle.dispatch('change');
+    await flush();
+    assert.equal(get('update-banner').hidden, false);
+    assert.equal(get('update-command').hidden, true);
+    get('update-dismiss').click();
+    await flush();
+    assert.deepEqual(updateRequests.at(-1), { version: '1.0.4' });
+    assert.equal(get('update-banner').hidden, true);
+  });
+});
+
+const releaseFixture = tag => ({
+  tag_name: tag,
+  html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/' + tag,
+  draft: false,
+  prerelease: false
+});
+
+test('release versions use strict SemVer precedence, including tags, prereleases and build metadata', () => {
+  assert.equal(compareVersions('1.0.9', 'v1.0.10'), -1);
+  assert.equal(compareVersions('v1.0.3+build.007', '1.0.3+other'), 0);
+  assert.equal(compareVersions('1.0.3', '1.0.3-rc.9'), 1);
+  assert.equal(compareVersions('1.0.3-rc.2', '1.0.3-rc.10'), -1);
+  assert.equal(compareVersions('1.0.3-rc', '1.0.3-rc.0'), -1);
+  assert.equal(compareVersions('1.0.3-2', '1.0.3-alpha'), -1);
+  assert.equal(compareVersions('9007199254740993.0.0', '9007199254740992.0.0'), 1);
+  for (const invalid of ['1.0', '01.0.3', '1.0.03', '1.0.3-rc.01', '1.0.3+', '1.0.3\n', 'V1.0.3', null]) {
+    assert.equal(compareVersions(invalid, '1.0.3'), null);
+  }
+});
+
+test('update checks share a private 24-hour cache and remember a dismissal until a higher version', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-updates-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const cachePath = join(directory, 'update-cache.json');
+  let now = 100_000;
+  let release = releaseFixture('v1.0.4');
+  let requests = 0;
+  let finish;
+  const settings = {
+    cachePath, currentVersion: '1.0.3', readConfig: () => ({ checkUpdates: true }), now: () => now,
+    fetchRelease() {
+      requests++;
+      return requests === 1 ? new Promise(resolve => { finish = resolve; }) : release;
+    }
+  };
+  const checker = createUpdateChecker(settings);
+  const otherPane = createUpdateChecker(settings);
+  const first = checker.check();
+  assert.deepEqual(await otherPane.check(), { status: 'skipped' });
+  const manual = checker.check(true);
+  finish(release);
+  assert.deepEqual(await first, { status: 'available', version: '1.0.4' });
+  assert.deepEqual(await manual, await first);
+  assert.equal(requests, 1);
+  assert.deepEqual(readJson(cachePath), {
+    checkedAt: now, latestVersion: '1.0.4', releaseUrl: release.html_url, dismissedVersion: null
+  });
+  if (process.platform !== 'win32') assert.equal(statSync(cachePath).mode & 0o777, 0o600);
+  assert.equal(otherPane.available(true)?.version, '1.0.4');
+  assert.equal(otherPane.available(false), null);
+  assert.equal(checker.dismiss('1.0.4'), true);
+  assert.equal(otherPane.available(true), null);
+  assert.equal(readJson(cachePath).dismissedVersion, '1.0.4');
+  now += updateCacheMs - 1;
+  assert.deepEqual(await otherPane.check(), { status: 'skipped' });
+  assert.equal(requests, 1);
+  now++;
+  release = releaseFixture('1.0.5');
+  assert.deepEqual(await otherPane.check(), { status: 'available', version: '1.0.5' });
+  assert.equal(requests, 2);
+  assert.equal(checker.available(true)?.version, '1.0.5');
+  assert.equal(checker.dismiss('1.0.4'), true);
+  assert.equal(checker.available(true)?.version, '1.0.5');
+  assert.equal(checker.dismiss('1.0.5'), true);
+  release = releaseFixture('1.0.4');
+  await checker.check(true);
+  assert.equal(checker.available(true), null);
+});
+
+test('update check failures and unstable releases preserve the last known stable version', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-updates-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const cachePath = join(directory, 'update-cache.json');
+  let enabled = false;
+  let release;
+  let requests = 0;
+  const checker = createUpdateChecker({
+    cachePath, currentVersion: '1.0.3', readConfig: () => ({ checkUpdates: enabled }),
+    async fetchRelease() {
+      requests++;
+      if (!release) throw new Error('offline');
+      return release;
+    }
+  });
+  assert.deepEqual(await checker.check(), { status: 'skipped' });
+  assert.equal(existsSync(cachePath), false);
+  assert.equal(requests, 0);
+  enabled = true;
+  assert.deepEqual(await Promise.all([checker.check(), checker.check(true)]), [
+    { status: 'failed' }, { status: 'failed' }
+  ]);
+  assert.equal(checker.available(true), null);
+  assert.deepEqual(await checker.check(), { status: 'skipped' });
+  assert.equal(requests, 1);
+  release = releaseFixture('1.0.3');
+  assert.deepEqual(await checker.check(true), { status: 'latest' });
+  release = releaseFixture('1.0.5');
+  assert.equal((await checker.check(true)).status, 'available');
+  for (const ignored of [
+    { ...releaseFixture('v4.0.0'), draft: true },
+    { ...releaseFixture('v4.0.0'), prerelease: true },
+    releaseFixture('v4.0.0-rc.1')
+  ]) {
+    release = ignored;
+    assert.deepEqual(await checker.check(true), { status: 'skipped' });
+  }
+  for (const invalid of [
+    undefined,
+    releaseFixture('bad-tag'),
+    { ...releaseFixture('7.0.0'), html_url: 'https://example.org/' }
+  ]) {
+    release = invalid;
+    assert.deepEqual(await checker.check(true), { status: 'failed' });
+  }
+  assert.equal(checker.available(true)?.version, '1.0.5');
+});
+
+test('sidecar update routes keep checks anonymous, respect the persisted switch, and return Windows commands', t => {
+  runSidecarTest(t, String.raw`
+    const state = routes.get('GET /api/state');
+    const setting = routes.get('POST /api/presentation');
+    const check = routes.get('POST /api/updates/check');
+    const dismiss = routes.get('POST /api/updates/dismiss');
+    assert.equal(releaseRequests.length, 0);
+    assert.equal(state().display.checkUpdates, false);
+    assert.equal(state().update, null);
+    assert.equal(setting({ key: 'checkUpdates', value: 'true' }).status, 400);
+    globalThis.mockRelease = {
+      tag_name: 'v1.0.4',
+      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.0.4',
+      draft: false, prerelease: false
+    };
+    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.0.4' });
+    assert.equal(state().update, null);
+    assert.equal(releaseRequests.length, 1);
+    const [{ url, options }] = releaseRequests;
+    assert.equal(url, 'https://api.github.com/repos/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/latest');
+    assert.deepEqual(options.headers, {
+      Accept: 'application/vnd.github+json', 'User-Agent': 'Gemini-chan-update-check'
+    });
+    assert.equal(options.signal.aborted, false);
+    assert.equal(timeoutMs, 5000);
+    const enabled = setting({ key: 'checkUpdates', value: true });
+    assert.equal(readJson(configPath).checkUpdates, true);
+    assert.deepEqual(enabled.update, {
+      version: '1.0.4', releaseUrl: mockRelease.html_url, command: 'git pull; .\\scripts\\install.ps1'
+    });
+    assert.equal(releaseRequests.length, 1);
+    assert.equal(dismiss({ version: '1.0.4' }).update, null);
+    assert.equal(state().update, null);
+    globalThis.releaseStatus = 302;
+    assert.deepEqual(await (await check()).json(), { status: 'failed' });
+    assert.equal(releaseRequests.length, 2);
+    assert.equal(setting({ key: 'checkUpdates', value: false }).display.checkUpdates, false);
+    assert.equal(readJson(configPath).checkUpdates, false);
+  `, {
+    simulateWindows: true,
+    beforeImport: `
+      const { setUnifiedConfig, unifiedConfigPath: configPath } = await import('./scripts/runtime-paths.mjs');
+      setUnifiedConfig({ checkUpdates: false });
+      const originalTimeout = AbortSignal.timeout;
+      let timeoutMs;
+      AbortSignal.timeout = delay => { timeoutMs = delay; return originalTimeout(delay); };
+    `
+  });
 });

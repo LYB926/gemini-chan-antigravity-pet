@@ -21,6 +21,7 @@ import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
 import { emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
 import { fetchAgyQuota } from './quota-client.mjs';
+import { createUpdateChecker } from './update-checker.mjs';
 
 try {
   const runtimeDir = dirname(desktopRuntimeDir);
@@ -38,6 +39,7 @@ if (process.platform === 'win32') {
 }
 
 const app = new SidecarApp();
+const updates = createUpdateChecker();
 const readConfig = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
 const actions = readConfig('./actions.json');
 const builtInQuotes = readConfig('./quotes.json');
@@ -315,6 +317,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     conversationId: conversation, noticeStream,
     notice: bubbles.notice?.expiresAt > now ? bubbles.notice : null,
     language, display: presentation, completion, showContext: presentation.showSidecarContextCard,
+    update: updates.available(presentation.checkUpdates),
     context: context ?? contextFor(data, hook, now),
     oneShotToken: clip?.token,
     ambientVideo: clip?.ambientVideo === true,
@@ -440,8 +443,15 @@ function saveShared(data, patch) {
   if (!setUnifiedConfig(patch)) return jsonResponse({ error: 'Invalid setting or storage busy.' }, 400);
   const config = readUnifiedConfig();
   if (displayKeys.some(key => Object.hasOwn(patch, key))) reconcileDesktop(config);
+  if (patch.checkUpdates === true) void updates.check();
   return snapshot(data);
 }
+
+app.api('/api/updates/check', async () => jsonResponse(await updates.check(true)), 'POST');
+app.api('/api/updates/dismiss', data => {
+  if (!updates.dismiss(data?.version)) return jsonResponse({ error: 'Could not save the dismissal.' }, 409);
+  return snapshot(data);
+}, 'POST');
 
 app.api('/api/desktop-pet/toggle', data => {
   const current = readUnifiedConfig();
@@ -561,3 +571,5 @@ refreshConversations();
 void refreshQuota();
 setInterval(refreshQuota, quotaRefreshIntervalMs).unref();
 setInterval(refreshConversations, 5000).unref();
+void updates.check();
+setInterval(() => void updates.check(), quotaRefreshIntervalMs).unref();

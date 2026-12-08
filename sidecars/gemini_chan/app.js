@@ -20,7 +20,7 @@ const label = (key, values) => t(language, key, values);
 const sound = createSoundPlayer(window.AudioContext, () => Boolean(data?.settings.sfxEnabled));
 const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
 const settingSwitches = [...displaySwitches, 'alwaysOnTop', 'showSidecarDesktopControls', 'showSidecarContextCard',
-  'showSidecarQuotaCard', 'showBubble', 'quietBubbles', 'sfxEnabled'];
+  'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled'];
 const settingChoices = ['side', 'scale', 'contextRingMode', 'quotaSelection', 'language'];
 let contextKey;
 let quoteTimer;
@@ -36,6 +36,8 @@ const quotes = createQuoteThrottle(showNoticeBubble);
 let quoteFadeTimer;
 let visibleNotice;
 let copyReset;
+let updateCopyReset;
+let updateFeedback;
 let lastQuota;
 let quotaInteractive;
 
@@ -447,6 +449,9 @@ function render(snapshot) {
     button.setAttribute('aria-pressed', !settings.autoMode && id === pinned);
   }
   renderSettings(snapshot.display ?? {});
+  renderUpdate(snapshot.display?.checkUpdates ? snapshot.update : null,
+    previous?.display?.checkUpdates ? previous.update : null);
+  renderUpdateFeedback();
   renderContext(snapshot.context);
   const desktopHint = snapshot.desktopPet?.hint;
   $('desktop-notice').hidden = !desktopHint;
@@ -473,6 +478,73 @@ $('desktop-setup').addEventListener('click', async () => {
     field.focus();
     field.select();
   }
+});
+
+function renderUpdate(update, previous) {
+  $('update-banner').hidden = !update;
+  if (update?.version !== previous?.version) {
+    $('update-command').hidden = true;
+    clearTimeout(updateCopyReset);
+    updateCopyReset = undefined;
+  }
+  const release = $('update-release');
+  if (update) release.setAttribute('href', update.releaseUrl);
+  else release.removeAttribute('href');
+  setText('update-version', update ? label('New version {version}', { version: update.version }) : '');
+  setText('update-copy', label(updateCopyReset === undefined ? 'Copy command' : 'Copied'));
+}
+
+function renderUpdateFeedback() {
+  const keys = {
+    checking: 'Checking for updates…',
+    latest: 'You’re up to date.',
+    available: 'New version {version}',
+    failed: 'Update check failed.'
+  };
+  setText('update-status', updateFeedback ? label(keys[updateFeedback.status] ?? keys.failed, updateFeedback) : '');
+}
+
+$('update-now').addEventListener('click', async () => {
+  const button = $('update-now');
+  if (button.disabled) return;
+  button.disabled = true;
+  updateFeedback = { status: 'checking' };
+  renderUpdateFeedback();
+  try {
+    updateFeedback = await json('/api/updates/check', {});
+    void poll();
+  } catch {
+    updateFeedback = { status: 'failed' };
+  } finally {
+    button.disabled = false;
+    renderUpdateFeedback();
+  }
+});
+
+$('update-copy').addEventListener('click', async () => {
+  const update = data?.update;
+  if (!data?.display?.checkUpdates || !update?.command) return;
+  try {
+    await navigator.clipboard.writeText(update.command);
+    if (!data?.display?.checkUpdates || data.update?.version !== update.version) return;
+    clearTimeout(updateCopyReset);
+    setText('update-copy', label('Copied'));
+    updateCopyReset = setTimeout(() => {
+      updateCopyReset = undefined;
+      setText('update-copy', label('Copy command'));
+    }, 2500);
+  } catch {
+    if (!data?.display?.checkUpdates || data.update?.version !== update.version) return;
+    const field = $('update-command');
+    field.hidden = false;
+    field.value = update.command;
+    field.focus();
+    field.select();
+  }
+});
+
+$('update-dismiss').addEventListener('click', () => {
+  if (data?.update) void update('/api/updates/dismiss', { version: data.update.version });
 });
 
 function renderSettings(config) {

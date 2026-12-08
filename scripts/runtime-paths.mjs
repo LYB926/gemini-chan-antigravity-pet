@@ -11,6 +11,7 @@ const runtime = process.env.GEMINI_CHAN_DATA_DIR || join(homedir(), '.antigravit
 export const hookStatePath = join(runtime, 'state.json');
 export const settingsPath = join(runtime, 'settings.json');
 export const quotaSelectionPath = join(runtime, 'quota-selection.json');
+export const updateCachePath = join(runtime, 'update-cache.json');
 export const unifiedConfigPath = join(runtime, 'unified-config.json');
 export const desktopToyPath = join(runtime, 'desktop-toy.json');
 const activeConversationPath = join(runtime, 'active-conversation.json');
@@ -87,7 +88,7 @@ const allDesktopItems = (1 << displayKeys.length) - 1;
 const booleanDefaults = {
   showPet: true, showQuotaRing: true, showContextRing: true,
   sfxEnabled: false, showBubble: true, quietBubbles: true, alwaysOnTop: true,
-  showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, autoMode: true
+  showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true, autoMode: true
 };
 const pinnableActions = new Set(JSON.parse(readFileSync(new URL('../sidecars/gemini_chan/actions.json', import.meta.url), 'utf8'))
   .filter(action => action.oneShot !== true).map(action => action.id));
@@ -169,7 +170,7 @@ function reclaimLock(lock) {
   }
 }
 
-function withFileLock(path, write) {
+export function withFileLock(path, write) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const lock = path + '.lock';
   let fd;
