@@ -69,6 +69,15 @@ export function quotaPool(quota, id) {
   }
 }
 
+export function boundQuotaTier(quota, quotaSelection) {
+  const pool = quotaPool(quota, quotaSelection);
+  const fraction = pool?.fraction ?? null;
+  if (fraction === null) return { tier: 'normal', low: false, fraction };
+  const tier = fraction === 0 ? 'empty' : fraction < 0.1 ? 'critical' : fraction < 0.25 ? 'low'
+    : fraction <= 0.5 ? 'half' : 'normal';
+  return { tier, low: fraction < 0.25, fraction, poolLabel: pool.name };
+}
+
 export function quotaSignals(previous, current) {
   const readings = quotaEntries.map(({ id }) => [quotaPool(previous, id), quotaPool(current, id)]);
   return {

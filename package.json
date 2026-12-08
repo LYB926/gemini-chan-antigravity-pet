@@ -8,7 +8,7 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "test": "node --test tests/plugin.test.mjs"
+    "test": "node --test tests/asset-resolver.test.mjs tests/plugin.test.mjs"
   },
   "dependencies": {}
 }

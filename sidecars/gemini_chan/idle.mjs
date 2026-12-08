@@ -39,7 +39,7 @@ const napAfterMs = 5 * 60_000;
 const playsOnce = action => Boolean(action?.video || action?.oneShot);
 
 export function createIdleCycle(actions, random = Math.random) {
-  const vibes = actions.filter(action => action.idleAmbient);
+  let vibes = actions.filter(action => action.idleAmbient);
   let lastActivity;
   let nextVibe;
   let vibeUntil = 0;
@@ -69,6 +69,7 @@ export function createIdleCycle(actions, random = Math.random) {
     return now < vibeUntil ? vibe.id : 'idle';
   }
 
+  idleState.setActions = actions => { vibes = actions.filter(action => action.idleAmbient); };
   idleState.clipKey = id => vibe?.id === id && playsOnce(vibe) ? sequence : undefined;
   idleState.isVideo = id => Boolean(vibe?.video && vibe.id === id);
   idleState.finish = (id, now, key = sequence) => {

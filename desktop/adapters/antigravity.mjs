@@ -8,7 +8,7 @@ import {
   readActiveConversation, readContextSnapshot, readConversationAppData, readHookState, readJson, writeJson
 } from '../../scripts/runtime-paths.mjs';
 import { createHookOneShots, createIdleCycle } from '../../sidecars/gemini_chan/idle.mjs';
-import { emptyQuota, freshQuota, quotaPool, quotaSignals } from '../../sidecars/gemini_chan/quota.mjs';
+import { boundQuotaTier, freshQuota, quotaPool } from '../../sidecars/gemini_chan/quota.mjs';
 import { createQuotePicker } from '../../sidecars/gemini_chan/quotes.mjs';
 import { trackQuotaStep } from '../quota.mjs';
 
@@ -61,6 +61,7 @@ export function createAntigravityAdapter(character, {
   return {
     followLabel: 'Auto · Follow Antigravity',
     idleAction: 'idle',
+    setActions: idleState.setActions,
     petAction: 'petting',
     pickQuote: (id, ambient, language) => (pickers[language] ?? pickers.en)(id, ambient),
     interact() { activityAt = clock(); },
@@ -83,6 +84,7 @@ export function createAntigravityAdapter(character, {
       const status = readJson(quotaFile);
       const recent = now - status?.updatedAt < 15_000 ? status : null;
       const quota = freshQuota(status?.quota, status?.quotaUpdatedAt, now);
+      const { low: quotaLow } = boundQuotaTier(quota, quotaSelection);
       const primaryPool = quotaPool(quota, quotaSelection);
       const step = trackQuotaStep(quotaBaseline, primaryPool);
       quotaBaseline = step.baseline;
@@ -97,7 +99,7 @@ export function createAntigravityAdapter(character, {
       else if (globalBusy && !(hook?.event === 'Stop' && hook.state === 'error' && now - hook.updatedAt < 6000)) state = 'thinking';
       else {
         state = idleState(now, lastActivity,
-          ambientChatter, quotaSignals(emptyQuota, quota).low);
+          ambientChatter, quotaLow);
       }
       const work = isWorkPhase(state) ? state : null;
       if (work) lastWorkAt = now;
@@ -111,7 +113,7 @@ export function createAntigravityAdapter(character, {
         activityHookAt: hookWork || ['done', 'proud', 'spin', 'error'].includes(hook?.state)
           ? hook.updatedAt : undefined,
         context: showContext ? contextFor(hook, now) : null,
-        quota, primaryPool, quotaLow: quotaSignals(emptyQuota, quota).low,
+        quota, primaryPool, quotaLow,
         quotaAlert: primaryPool?.fraction < 0.25 ? step.alert : undefined
       };
     }

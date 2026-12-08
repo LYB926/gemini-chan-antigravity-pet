@@ -1,3 +1,4 @@
+import { createLruCache } from '../scripts/lru-cache.mjs';
 import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../scripts/context-display.mjs';
 import { bindRingPopover, contextRingReadout } from './ring-popover.mjs';
 import { actionPlaybackRate, createVideoSlots } from './action-playback.mjs';
@@ -61,7 +62,11 @@ const motion = {
   removeEventListener: (...args) => reducedMotionQuery.removeEventListener(...args)
 };
 const playToy = createToyRenderer(toy, character, motion, api.toyNear);
-const images = new Map();
+const images = createLruCache(12, image => {
+  image.onload = image.onerror = null;
+  image.removeAttribute('src');
+});
+let refreshSkin = false;
 const quotes = createQuoteThrottle(showQuote);
 let quoteSeen = 0;
 let state;
@@ -161,6 +166,23 @@ function renderContextRing(visible, context, mode) {
   }
 }
 
+function frameImage(url, fallback) {
+  const cached = images.get(url);
+  if (cached) return cached;
+
+  const image = new Image();
+  image.alt = '';
+  image.draggable = false;
+  image.classList.add('current');
+  image.onload = () => { if (image.isConnected) measureHitRegions(); };
+  image.onerror = () => {
+    if (fallback && image.src !== fallback) image.src = fallback;
+    else image.removeAttribute('src');
+  };
+  if (url) image.src = url;
+  return images.set(url, image);
+}
+
 function loadFrames(action, token) {
   const { frames: urls, frameMs: duration, spriteSheet } = action;
   frameStart = undefined;
@@ -186,15 +208,11 @@ function loadFrames(action, token) {
     frameMs = 1000 / fps;
     frameFallback.replaceChildren(atlas);
   } else {
-    const sequence = urls.map(url => images.get(url));
-    for (const image of sequence) image.classList.remove('current');
-    drawFrame = index => {
-      sequence[currentFrame].classList.remove('current');
-      sequence[index].classList.add('current');
-    };
+    const fallback = state.fallbackFrame;
+    const sequence = urls.length ? urls : [fallback];
+    drawFrame = index => frameFallback.replaceChildren(frameImage(sequence[index], fallback));
     frameCount = sequence.length;
-    frameMs = duration;
-    frameFallback.replaceChildren(...sequence);
+    frameMs = duration || 450;
   }
   frameMs /= actionPlaybackRate(action);
   drawFrame(0);
@@ -473,9 +491,16 @@ function render(next) {
     toy.setAttribute('aria-label', label('Play with toy'));
     bubble.title = label('Pop speech bubble');
   }
+  if (previous && previous.activeSkinId !== next.activeSkinId) {
+    images.clear();
+    refreshSkin = true;
+  }
   const actionChanged = previous?.action.id !== next.action.id || previous.playbackToken !== next.playbackToken;
   const patted = previous && previous.patCount !== next.patCount;
-  if (next.showPet && (actionChanged || visibilityChanged)) video.load(next.action, next.playbackToken);
+  if (next.showPet && (actionChanged || visibilityChanged || refreshSkin)) {
+    video.load(next.action, next.playbackToken, refreshSkin);
+    refreshSkin = false;
+  }
   if (visibilityChanged || motionChanged) syncAnimation();
   if (patted && next.showPet) {
     makeHearts();
@@ -609,16 +634,6 @@ async function init() {
   api.onRingLayout(positionRing);
   api.onDismissReport(() => popover.close());
   document.body.style.setProperty('--sidebar-width', initial.sidebarWidth + 'px');
-  for (const action of initial.actions) {
-    for (const url of action.frames) {
-      if (images.has(url)) continue;
-      const image = new Image();
-      image.alt = '';
-      image.draggable = false;
-      image.src = url;
-      images.set(url, image);
-    }
-  }
   api.onUpdate(render);
   api.onQuote(offerQuote);
   api.onChime(sound.play);

@@ -8,20 +8,22 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { compareVersions, createUpdateChecker, updateCacheMs } from '../sidecars/gemini_chan/update-checker.mjs';
 import { runInNewContext } from 'node:vm';
+import { createLruCache } from '../scripts/lru-cache.mjs';
+import { resolveCharacterAssets } from '../scripts/asset-resolver.mjs';
 import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../scripts/context-display.mjs';
 import { createPoseScheduler, leasedWork, minPoseDwellMs, workLeaseMs, workPoseMs, workToIdleHoldMs } from '../scripts/pose-scheduler.mjs';
 import { createCompactionTracker, createContextEngine, findAppDataDirs } from '../scripts/context-engine.mjs';
 import { createContextReader, parseContext } from '../sidecars/gemini_chan/context.mjs';
 import { createConversationBubbles, createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
-import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
+import { resolveVideo } from '../sidecars/gemini_chan/video-assets.mjs';
 import { clearDesktopRecord, createDesktopController, electronArgs, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { desktopMask, desktopPositionKeys, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
   reportVisibleConversation, resetDesktopPositions, resolveRuntimeDirectory, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, withFileLock, writeJson } from '../scripts/runtime-paths.mjs';
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
 import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
 import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
-import { emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
+import { boundQuotaTier, emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
 import { fetchAgyQuota, resolveAgyExecutable } from '../sidecars/gemini_chan/quota-client.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
@@ -492,6 +494,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
     }
     if (path === '/api/actions') return Response.json({ actions: catalog, quoteBooks: { en: {} } });
     if (path === '/assets/videos/coding.webm') return new Response('video');
+    if (path === '/assets/states/idle_01.png') return new Response(null, { status: 404 });
     if (path === '/api/action') {
       const { action } = JSON.parse(options.body);
       snapshot.settings.autoMode = action === 'auto';
@@ -503,6 +506,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8')
     .replace(/^import .+;$/gm, '');
   runInNewContext(browserScript, {
+    createLruCache,
     actionLabel, contextTooltip, normalizeLanguage, t: translate, createSoundPlayer,
     createQuotePicker: () => () => 'Picked ' + ++quotePicks,
     contextReadouts, contextTokenCount, renderContextBreakdown, bubbleRemaining,
@@ -975,7 +979,11 @@ test('sidecar publishes all 29 WebMs by action ID with their original PNG fallba
     const file = resolveVideo(videos, name);
     assert.ok(file, name);
     assert.equal(readFileSync(file).subarray(0, 4).toString('hex'), '1a45dfa3', name);
-    assert.deepEqual(withVideo(videos, action), { ...action, video: '/assets/videos/' + name });
+    const { actions: [resolved] } = resolveCharacterAssets([action], {
+      framesDir: join(root, 'assets/states'), videosDir: videos, target: 'sidecar'
+    });
+    assert.deepEqual(resolved, { ...action, frames: action.frames.map(file => '/assets/states/' + file),
+      video: '/assets/videos/' + name });
   }
 });
 
@@ -985,7 +993,10 @@ test('sidecar video resolver rejects traversal, directories and symlinks outside
   mkdirSync(videos);
   mkdirSync(join(videos, 'directory.webm'));
   const action = { id: 'idle', frames: ['idle_01.png', 'idle_02.png'] };
-  assert.deepEqual(withVideo(videos, { ...action, video: '../elsewhere.webm' }), action);
+  const resolve = action => resolveCharacterAssets([action], {
+    framesDir: join(root, 'assets/states'), videosDir: videos, target: 'sidecar'
+  }).actions[0];
+  assert.equal(resolve({ ...action, video: '../elsewhere.webm' }).video, undefined);
   for (const file of ['../idle.webm', '..\\idle.webm', '/idle.webm', 'idle.mp4',
     '%2e%2e%2fidle.webm', 'directory.webm', 'idle.webm\n', null]) {
     assert.equal(resolveVideo(videos, file), undefined, String(file));
@@ -994,7 +1005,7 @@ test('sidecar video resolver rejects traversal, directories and symlinks outside
   writeFileSync(external, '');
   symlinkSync(external, join(videos, 'idle.webm'));
   assert.equal(resolveVideo(videos, 'idle.webm'), undefined);
-  assert.deepEqual(withVideo(videos, action), action);
+  assert.equal(resolve(action).video, undefined);
 });
 
 function bridge(t) {
@@ -2649,7 +2660,7 @@ test('unified configuration migrates legacy files once and preserves all eight v
     quotaRingDisplay: 'always', contextRingDisplay: 'hidden', edgeInset: 0, ignoreReducedMotion: false, showDockIcon: false,
     characterPosition: { x: 326, y: 273 }, quotaRingPosition: null, contextRingPosition: null,
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
-    side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
+    side: 'right', scale: 1.2, skin: 'auto', quotaSelection: 'claude:weekly', contextRingMode: 'percent',
     showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
     checkUpdates: true, autoMode: true, pinned: null, revision: 1
   });
@@ -2692,7 +2703,8 @@ test('native sidecar serves a parseable import-free /app.js bundle', t => {
     const response = routes.get('GET /app.js')();
     assert.equal(response.status, 200);
     const bundleText = await response.text();
-    assert.doesNotThrow(() => new Function(bundleText));
+    const { Script } = await import('node:vm');
+    assert.doesNotThrow(() => new Script(bundleText));
     assert.match(bundleText, /function renderContextBreakdown/);
     assert.match(bundleText, /bell: \[/);
     assert.match(bundleText, /Desktop Pet/);
@@ -3997,6 +4009,7 @@ test('sidebar renders desktop control and update preferences and wires their act
   };
 
   const fetch = async (path, options) => {
+    if (path.startsWith('/assets/')) return new Response(null, { status: 404 });
     if (path === '/api/actions') return Response.json({ actions: [{ id: 'idle', label: 'Idle', group: 'work', frames: [] }], quoteBooks: {} });
     if (path === '/api/quota/selection') {
       const { id } = JSON.parse(options.body);
@@ -4023,6 +4036,7 @@ test('sidebar renders desktop control and update preferences and wires their act
 
   const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8').replace(/^import .+;$/gm, '');
   runInNewContext(browserScript, {
+    createLruCache,
     actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer, createQuoteThrottle,
     contextReadouts, contextTokenCount, renderContextBreakdown,
     document, window: { fetch, sidecar: {}, addEventListener() {} }, performance,
@@ -4873,7 +4887,7 @@ test('video silhouette leaves the transparent space above and between the ears o
   assert.equal(hit(190, 96), true);
 });
 
-function runDesktopMain(t, config, scenario, firstLoads = {}) {
+function runDesktopMain(t, config, scenario, firstLoads = {}, beforeImport = '') {
   const { runtime } = bridge(t);
   const electron = `
     import { EventEmitter } from 'node:events';
@@ -4976,6 +4990,7 @@ function runDesktopMain(t, config, scenario, firstLoads = {}) {
       }
       assert.fail('Expected desktop event did not arrive');
     };
+    ${beforeImport}
     await import('./desktop/main.mjs');
     await eventually(() => readJson(desktopPidPath));
     const cat = windows.get('character'), quota = windows.get('quota'), context = windows.get('context');
@@ -5313,4 +5328,183 @@ test('failed initial window loads share the two reloads and leave healthy overla
     await eventually(() => app.quitting);
     assert.equal(context.loads, 3);
   `, { quota: 3, context: 1 });
+});
+
+test('LRU reads refresh recency and evictions release replaced, deleted and cleared values', () => {
+  const evicted = [];
+  const cache = createLruCache(2, (value, key) => evicted.push([key, value]));
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1);
+  cache.set('c', 3);
+  assert.equal(cache.get('b'), undefined);
+  cache.set('a', 4);
+  cache.set('a', 4);
+  assert.equal(cache.delete('c'), true);
+  cache.clear();
+  assert.equal(cache.size, 0);
+  assert.deepEqual(evicted, [['b', 2], ['a', 1], ['c', 3], ['a', 4]]);
+});
+
+test('sidecar image cache revokes evicted and pending URLs and the video cache keeps only eight blobs', t => {
+  runSidecarTest(t, `
+    const { Script } = await import('node:vm');
+    const response = routes.get('GET /app.js')();
+    const bundle = await response.text();
+    const revocations = [];
+    const requests = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const context = {
+      window: { sidecar: {}, fetch: async path => {
+        requests.push(path);
+        if (path.endsWith('pending.png')) await pending;
+        return new Response(path);
+      } },
+      document: {
+        querySelector() {},
+        getElementById: () => ({ querySelector: () => ({ cloneNode() {} }), addEventListener() {} }),
+        addEventListener() {}
+      },
+      setTimeout, clearTimeout, performance,
+      location: { search: '' }, URLSearchParams, AbortController,
+      matchMedia: () => ({}), URL: {
+        createObjectURL: blob => 'mock:' + blob.size,
+        revokeObjectURL: url => revocations.push(url)
+      }
+    };
+    const app = new Script(bundle.replace('void start();', 'globalThis.app = { spriteUrl, videoBlob, imageCache };'));
+    app.runInNewContext(context);
+    const { spriteUrl, videoBlob, imageCache } = context.app;
+    const evicted = spriteUrl('/packs/skins/night/pending.png');
+    for (let i = 0; i < 12; i++) await spriteUrl('img_' + i + '.png');
+    assert.equal(imageCache.size, 12);
+    assert.deepEqual(revocations, []);
+    release();
+    const url = await evicted;
+    assert.deepEqual(revocations, [url]);
+    assert.ok(requests.includes('/assets/states/img_0.png'));
+    imageCache.clear();
+    await Promise.resolve();
+    assert.equal(revocations.length, 13);
+    for (let i = 0; i < 9; i++) await videoBlob('/assets/videos/' + i + '.webm');
+    await videoBlob('/assets/videos/0.webm');
+    await videoBlob('/assets/videos/8.webm');
+    assert.equal(requests.filter(path => path.endsWith('/0.webm')).length, 2);
+    assert.equal(requests.filter(path => path.endsWith('/8.webm')).length, 1);
+  `);
+});
+
+test('sidecar starts with a broken skin present and serves only exact validated media routes', t => {
+  runSidecarTest(t, `
+    const { renameSync, symlinkSync, unlinkSync } = await import('node:fs');
+    const apiActions = async () => routes.get('GET /api/actions')().json();
+    const state = routes.get('GET /api/state');
+    const initial = await apiActions();
+    assert.equal(initial.activeSkinId, 'default');
+    assert.equal(initial.actions.length, 29);
+    assert.deepEqual(initial.availableSkins.map(({ id }) => id), ['default', 'night']);
+    assert.equal(setUnifiedConfig({ skin: 'night' }), true);
+    const route = '/packs/skins/night/moon.png';
+    const idle = (await apiActions()).actions.find(action => action.id === 'idle');
+    assert.deepEqual(idle.frames, [route]);
+    assert.equal(idle.video, undefined);
+    assert.equal(state().activeSkinId, 'night');
+    const { quotes, ...idleAsset } = idle;
+    assert.deepEqual(state().action, idleAsset);
+    assert.deepEqual(state().availableSkins, initial.availableSkins);
+    assert.deepEqual(state().action.frames, [route]);
+    assert.equal(await routes.get('GET ' + route)().text(), 'moon');
+    for (const path of ['/packs/skins/night/pack.json', '/packs/skins/night/Extra.PNG',
+      '/packs/skins/broken/moon.png', '/packs/skins/night/../night/moon.png']) {
+      assert.equal(routes.has('GET ' + path), false, path);
+    }
+    assert.equal(routes.has('POST ' + route), false);
+    const media = join(skinPacksDir, 'night', 'moon.png');
+    renameSync(media, join(skinPacksDir, 'night', 'moved.png'));
+    assert.equal(routes.get('GET ' + route)().status, 404);
+    try {
+      symlinkSync(join(skinPacksDir, 'broken', 'moon.png'), media, 'file');
+      assert.equal(routes.get('GET ' + route)().status, 404);
+      unlinkSync(media);
+    } catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
+    }
+    assert.equal(setUnifiedConfig({ skin: 'later' }), true);
+    assert.equal(state().activeSkinId, 'default');
+    assert.equal(state().action.video, '/assets/videos/idle.webm');
+  `, { beforeImport: `
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { setUnifiedConfig, skinPacksDir } = await import('./scripts/runtime-paths.mjs');
+    const night = join(skinPacksDir, 'night');
+    const broken = join(skinPacksDir, 'broken');
+    for (const dir of [night, broken]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(broken, 'pack.json'), '{');
+    writeFileSync(join(broken, 'moon.png'), 'broken');
+    writeFileSync(join(night, 'pack.json'), JSON.stringify({ actions: { idle: { frames: ['moon.png'] } } }));
+    writeFileSync(join(night, 'moon.png'), 'moon');
+    writeFileSync(join(night, 'Extra.PNG'), 'extra');
+    setUnifiedConfig({ skin: 'broken' });
+  ` });
+});
+
+test('desktop starts with a broken pack present and refreshes the same action when the configured skin changes', t => {
+  runDesktopMain(t, { skin: 'broken', autoMode: false, pinned: 'idle' }, `
+    const { fileURLToPath } = await import('node:url');
+    const { basename } = await import('node:path');
+    assert.equal(cat.invoke('init').activeSkinId, 'default');
+    assert.equal(cat.invoke('init').actions.length, 29);
+    assert.ok(setUnifiedConfig({ skin: 'night' }));
+    await eventually(() => cat.messages.get('pet:update')?.activeSkinId === 'night');
+    const snapshot = cat.messages.get('pet:update');
+    assert.equal(snapshot.action.id, 'idle');
+    assert.equal(snapshot.action.video, undefined);
+    assert.equal(basename(fileURLToPath(snapshot.action.frames[0])), 'moon.png');
+    assert.equal(basename(fileURLToPath(snapshot.fallbackFrame)), 'idle_01.png');
+    assert.deepEqual(snapshot.availableSkins.map(({ id }) => id), ['default', 'night']);
+  `, {}, `
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { skinPacksDir } = await import('./scripts/runtime-paths.mjs');
+    const night = join(skinPacksDir, 'night');
+    const broken = join(skinPacksDir, 'broken');
+    for (const dir of [night, broken]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(broken, 'pack.json'), '{');
+    writeFileSync(join(night, 'pack.json'), JSON.stringify({ actions: { idle: { frames: ['moon.png'] } } }));
+    writeFileSync(join(night, 'moon.png'), 'moon');
+  `);
+});
+
+test('only the bound quota pool controls the low-quota pose in Desktop and Sidecar', t => {
+  const { runtime } = bridge(t);
+  const quotaFile = join(runtime, 'quota-snapshot.json');
+  const now = Date.now();
+  const quota = { available: true, windows: { gemini5h: { fraction: 0.9 }, claude5h: { fraction: 0.08 } } };
+  writeJson(quotaFile, { quota, updatedAt: now, quotaUpdatedAt: now });
+  const desktop = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(runtime, 'state.json'), quotaFile, clock: () => now
+  });
+  assert.equal(desktop.snapshot(false, 'gemini:5h', false).state, 'idle');
+  assert.equal(desktop.snapshot(false, 'claude:5h', false).state, 'low_quota');
+  assert.equal(desktop.snapshot(false, 'claude:weekly', false).state, 'idle');
+  assert.deepEqual(boundQuotaTier(quota, 'claude:weekly'), { tier: 'normal', low: false, fraction: null });
+
+  for (const [fraction, tier, low] of [[0, 'empty', true], [0.099, 'critical', true], [0.1, 'low', true],
+    [0.249, 'low', true], [0.25, 'half', false], [0.5, 'half', false], [0.501, 'normal', false]]) {
+    assert.deepEqual(boundQuotaTier({ available: true, windows: { gemini5h: { fraction } } }, 'gemini:5h'),
+      { tier, low, fraction, poolLabel: 'Gemini · 5h' });
+  }
+
+  runSidecarTest(t, `
+    const state = routes.get('GET /api/state');
+    assert.equal(state().state, 'idle');
+    setQuotaSelection('claude:5h');
+    assert.equal(state().state, 'low_quota');
+    setQuotaSelection('claude:weekly');
+    assert.equal(state().state, 'idle');
+  `, { beforeImport: `
+    const { quotaSnapshotPath } = await import('./scripts/runtime-paths.mjs');
+    writeJson(quotaSnapshotPath, { quota: ${JSON.stringify(quota)}, updatedAt: Date.now(), quotaUpdatedAt: Date.now() });
+  ` });
 });

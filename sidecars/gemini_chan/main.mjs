@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, watchFile } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { discoverSkinPacks, resolveActiveSkinId, resolveCharacterAssets } from '../../scripts/asset-resolver.mjs';
 import { createDesktopController } from '../../scripts/desktop-pet.mjs';
 import { createPoseScheduler, isWorkRecovering, leasedWork } from '../../scripts/pose-scheduler.mjs';
 import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs';
@@ -15,11 +16,11 @@ import {
 import { createContextSource } from './context.mjs';
 import { createConversationBubbles, createPetPokes, createSleepTaps, isWorking } from './interactions.mjs';
 import { createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from './idle.mjs';
-import { resolveVideo, withVideo } from './video-assets.mjs';
+import { readRoutedAsset } from './video-assets.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
 import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
-import { emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
+import { boundQuotaTier, emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
 import { fetchAgyQuota } from './quota-client.mjs';
 import { createUpdateChecker } from './update-checker.mjs';
 
@@ -49,7 +50,21 @@ const localizedQuotes = {
 };
 const actionIds = actions.map(action => action.id);
 const videoDirectory = fileURLToPath(new URL('../../assets/videos/', import.meta.url));
-const idleState = createIdleCycle(actions.map(action => withVideo(videoDirectory, action)));
+const framesDirectory = fileURLToPath(new URL('../../assets/states/', import.meta.url));
+const skinPacks = discoverSkinPacks();
+const idleState = createIdleCycle([]);
+let assets;
+
+function assetsFor(selection, now = Date.now()) {
+  const id = resolveActiveSkinId(selection, skinPacks, new Date(now));
+  if (assets?.activeSkinId !== id) {
+    assets = resolveCharacterAssets(actions, { framesDir: framesDirectory, videosDir: videoDirectory,
+      target: 'sidecar', packs: skinPacks, activeSkinId: id });
+    assets.byId = new Map(assets.actions.map(action => [action.id, action]));
+    idleState.setActions(assets.actions);
+  }
+  return assets;
+}
 let schedulePose = createPoseScheduler();
 const hookOneShots = createHookOneShots();
 const oneShotIds = new Set(actions.filter(action => action.oneShot).map(action => action.id));
@@ -80,9 +95,10 @@ function reconcileDesktop(config) {
 function actionsWithQuotes() {
   const quoteBooks = mergeLocalizedQuotes(actionIds, builtInQuotes, localizedQuotes, readJson(customQuotesPath));
   const { states, ambient } = quoteBooks.en;
+  const { actions, activeSkinId, availableSkins, fallbackFrame } = assetsFor(readUnifiedConfig().skin);
   return {
-    actions: actions.map(action => ({ ...withVideo(videoDirectory, action), quotes: states[action.id] })),
-    ambient, quoteBooks
+    actions: actions.map(action => ({ ...action, quotes: states[action.id] })),
+    activeSkinId, availableSkins, fallbackFrame, ambient, quoteBooks
   };
 }
 
@@ -256,6 +272,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   const stoppedWithError = hook?.event === 'Stop' && hook.state === 'error' && now - hook.updatedAt < 6000;
   const activityAt = Math.max(lastActivity, lastWorkAt, foreground === undefined ? lastBusy : 0, hook?.updatedAt || 0);
   const presentation = readUnifiedConfig();
+  const activeAssets = assetsFor(presentation.skin, now);
   const { petCount } = preferences;
   const pinned = presentation.pinned ?? 'idle';
   const settings = {
@@ -266,7 +283,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   if (bubbles.notice && (bubbles.notice.language !== language ||
       !settings.showBubble && !bubbles.notice.interactive)) bubbles.notice = undefined;
   const currentQuota = freshQuota(quota, quotaUpdatedAt, now);
-  const quotaLow = quotaSignals(emptyQuota, currentQuota).low;
+  const { low: quotaLow } = boundQuotaTier(currentQuota, presentation.quotaSelection);
   const globalBusy = foreground === undefined && activeCount > 0;
   const followTask = settings.autoMode || pinned === 'sleeping' && Boolean(hookWork);
   const error = followTask && hook?.errorUntil > now;
@@ -337,7 +354,9 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   }
   return {
     state, work, pinned, petCount, sleepyTapCount, settings, activeCount,
-    conversationId: conversation, noticeStream,
+    action: activeAssets.byId.get(state) ?? activeAssets.byId.get('idle'),
+    activeSkinId: activeAssets.activeSkinId, availableSkins: activeAssets.availableSkins,
+    fallbackFrame: activeAssets.fallbackFrame, conversationId: conversation, noticeStream,
     notice: bubbles.notice?.expiresAt > now ? bubbles.notice : null,
     language, display: presentation, completion, showContext: presentation.showSidecarContextCard,
     update: updates.available(presentation.checkUpdates),
@@ -417,7 +436,7 @@ function browserAppBundle() {
   return () => {
     try {
       const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', '../../scripts/context-display.mjs',
-        '../../desktop/quote-throttle.mjs', 'app.js']
+        '../../desktop/quote-throttle.mjs', '../../scripts/lru-cache.mjs', 'app.js']
         .map(file => strip(readFileSync(new URL('./' + file, import.meta.url), 'utf8')));
       const body = '(() => {\n"use strict";\n' + parts.join('\n') + '\n})();\n';
       return new Response(body, { contentType: mime['.js'], headers: noStore });
@@ -435,21 +454,12 @@ for (const file of ['styles.css', 'quotes.mjs', 'i18n.mjs', 'sfx.mjs']) {
 app.api('/actions.json', () => jsonResponse(actionsWithQuotes().actions), 'GET');
 app.api('/api/actions', () => jsonResponse(actionsWithQuotes()), 'GET');
 
-// The SDK uses exact paths. Register only known files, including frames that
-// may arrive after the sidecar starts, and keep runtime files outside this list.
-const frames = new Set(['idle_01.png', ...actions.flatMap(action => action.frames)]);
-for (const frame of frames) {
-  if (/^[a-z0-9_-]+\.png$/.test(frame)) {
-    app.api('/assets/states/' + frame, staticFile('../../assets/states/' + frame), 'GET');
-  }
-}
-for (const id of actionIds) {
-  const name = id + '.webm';
-  if (!/^[\w-]+\.webm$/i.test(name)) continue;
-  app.api('/assets/videos/' + name, () => {
-    const path = resolveVideo(videoDirectory, name);
+// The SDK routes are exact. Only catalog assets and validated pack media reach this table.
+for (const [route, path] of assetsFor('default').staticRoutes) {
+  app.api(route, () => {
     try {
-      if (path) return new Response(readFileSync(path), { contentType: mime['.webm'], headers: noStore });
+      const content = readRoutedAsset(route, path);
+      if (content) return new Response(content, { contentType: mime[extname(route)], headers: noStore });
     } catch {
       // An asset may be removed while the sidecar is running.
     }

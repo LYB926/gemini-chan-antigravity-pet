@@ -27,10 +27,14 @@ export function dragInteracts(drag) {
 }
 
 export function createActionPlayback(settings, clock = Date.now, { actions = [], random = Math.random } = {}) {
-  const ambientActions = actions.filter(action => action.idleAmbient);
-  const videoActions = ambientActions.filter(action => action.video);
-  const choices = videoActions.length ? videoActions : ambientActions;
-  const edgePeek = choices.find(action => action.id === 'edge_peek');
+  let choices, edgePeek;
+  function setActions(actions) {
+    const ambientActions = actions.filter(action => action.idleAmbient);
+    const videoActions = ambientActions.filter(action => action.video);
+    choices = videoActions.length ? videoActions : ambientActions;
+    edgePeek = choices.find(action => action.id === 'edge_peek');
+  }
+  setActions(actions);
   let preview;
   let ambient;
   let nextAmbientAt;
@@ -44,6 +48,7 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
   }
 
   return {
+    setActions,
     get selected() { return preview?.id ?? settings.pinned ?? null; },
     get oneShotToken() { return preview?.token ?? ambient?.token ?? hookToken; },
     get ambientVideoToken() { return ambient?.video ? ambient.token : undefined; },
@@ -203,8 +208,8 @@ export function createVideoSlots(slots, { showFallback, hideFallback, onEnded })
 
   return {
     get hasVideo() { return !!front; },
-    load(action, token) {
-      if (requested?.id === action.id && requested.video === action.video && requested.token === token) return;
+    load(action, token, refresh = false) {
+      if (!refresh && requested?.id === action.id && requested.video === action.video && requested.token === token) return;
       requested = { id: action.id, video: action.video, token };
       if (token !== undefined && action.oneShot !== true) action = { ...action, oneShot: true };
       release(pending);

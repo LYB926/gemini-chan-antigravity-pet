@@ -60,9 +60,10 @@ async function start() {
     app.quit();
     return;
   }
-  const character = loadCharacter(characterPack, log);
+  const character = loadCharacter({ ...characterPack, skin: presentation.skin }, log);
+  let assets = character;
   const source = createAntigravityAdapter(character);
-  const actions = new Map(character.actions.map(action => [action.id, action]));
+  let actions = new Map(character.actions.map(action => [action.id, action]));
   const settings = {
     lockAction: !presentation.autoMode,
     pinned: presentation.autoMode ? null : presentation.pinned ?? source.idleAction,
@@ -435,6 +436,14 @@ async function start() {
     // Desktop playback schedules its own idle actions while the adapter tracks work and quotas.
     const snapshot = source.snapshot(false, quotaSelection, true);
     const now = Date.now();
+    const nextAssets = character.assetsFor(presentation.skin, now);
+    if (assets.activeSkinId !== nextAssets.activeSkinId) {
+      assets = nextAssets;
+      actions = new Map(assets.actions.map(action => [action.id, action]));
+      source.setActions(assets.actions);
+      playback.setActions(assets.actions);
+      if (clips.active) delete clips.active.playbackAction;
+    }
     clips.expire(now);
     const compressed = trackCompaction(snapshot.context);
     if (snapshot.conversationId !== visibleConversation) {
@@ -511,7 +520,7 @@ async function start() {
     });
     const toyState = toyEligible && !clip ? 'idle' : 'busy';
     const id = dragAction(drag, clip?.id ?? (candidate?.id === normal ? 'idle' : normal));
-    const normalAction = actions.get(id) ?? actions.get(source.idleAction) ?? character.actions[0];
+    const normalAction = actions.get(id) ?? actions.get(source.idleAction) ?? assets.actions[0];
     const action = clip?.ambientVideo && normalAction.playbackRate !== undefined
       ? (clip.playbackAction ??= { ...normalAction, playbackRate: 1 }) : normalAction;
     const rows = formatQuotaReport(snapshot.quota);
@@ -520,7 +529,8 @@ async function start() {
       quotaRowsKey = rowsKey;
       quotaRows = rows;
     }
-    const next = { action, side: layoutSide, conversationId: visibleConversation, showBubble: settings.showBubble,
+    const next = { action, activeSkinId: assets.activeSkinId, availableSkins: assets.availableSkins,
+      fallbackFrame: assets.fallbackFrame, side: layoutSide, conversationId: visibleConversation, showBubble: settings.showBubble,
       showPet, showQuotaRing, language, sfxEnabled, ignoreReducedMotion, patCount, sleepyTapCount, compaction,
       quotaRingDisplay: presentation.quotaRingDisplay, contextRingDisplay: presentation.contextRingDisplay,
       playbackToken: clip?.token,
@@ -785,7 +795,7 @@ async function start() {
   handle('pet:init', ({ kind, ring }) => {
     update();
     return { ...stateFor(kind), kind, ring, name: character.name, sidebarWidth,
-      actions: kind === 'character' ? character.actions : [],
+      actions: kind === 'character' ? assets.actions : [],
       quote: kind === 'character' && currentQuote?.expiresAt > Date.now() ? currentQuote : undefined };
   });
   listen('pet:ready', overlay => overlay.completeLoad?.(), null);

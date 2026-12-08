@@ -16,6 +16,10 @@ export function resolveRuntimeDirectory(value = process.env.GEMINI_CHAN_DATA_DIR
 
 export const runtimeDataDirectory = resolveRuntimeDirectory();
 const runtime = runtimeDataDirectory;
+export const packsDir = join(runtime, 'packs');
+export const skinPacksDir = join(packsDir, 'skins');
+export const isSkinSelection = value => typeof value === 'string' &&
+  /^(?:auto|default|[a-z0-9][a-z0-9_-]{0,39})$/.test(value) && !/[\r\n]/.test(value);
 export const hookStatePath = join(runtime, 'state.json');
 export const settingsPath = join(runtime, 'settings.json');
 export const quotaSelectionPath = join(runtime, 'quota-selection.json');
@@ -118,6 +122,7 @@ const validators = {
   side: isDesktopSide,
   scale: value => desktopScales.includes(value),
   quotaSelection: isQuotaSelection,
+  skin: isSkinSelection,
   pinned: value => value === null || pinnableActions.has(value),
   contextRingMode: value => value === 'percent' || value === 'tokens',
   quotaRingDisplay: isRingDisplay,
@@ -154,6 +159,7 @@ function normalizeConfig(data) {
     language: normalizeLanguage(data?.language),
     side: isDesktopSide(data?.side) ? data.side : 'left',
     scale: validators.scale(data?.scale) ? data.scale : 1,
+    skin: isSkinSelection(data?.skin) ? data.skin : 'auto',
     quotaSelection: isQuotaSelection(data?.quotaSelection) ? data.quotaSelection : 'gemini:5h',
     contextRingMode: validators.contextRingMode(data?.contextRingMode) ? data.contextRingMode : 'percent',
     edgeInset: validators.edgeInset(data?.edgeInset) ? data.edgeInset : 0,
