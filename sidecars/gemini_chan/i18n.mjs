@@ -22,6 +22,9 @@ const copy = {
   'Hide the desktop overlay temporarily': ['点击暂隐桌面悬浮', 'クリックしてデスクトップ表示を一時的に隠す', '點擊暫時隱藏桌面懸浮'],
   'Show the desktop overlay': ['点击开启桌面悬浮', 'クリックしてデスクトップ表示をオンにする', '點擊開啟桌面懸浮'],
   'Show the desktop pet': ['点击显示桌宠', 'クリックしてデスクトップペットを表示する', '點擊顯示桌寵'],
+  'Outfit': ['服装', '衣装', '服裝'],
+  'Auto · Follow Routine': ['自动 · 跟随作息', '自動 · 時間帯に連動', '自動 · 跟隨作息'],
+  'Default': ['默认装', '既定の衣装', '預設服裝'],
   'Settings': ['设置', '設定', '設定'],
   'Close': ['关闭', '閉じる', '關閉'],
   'Sidebar': ['侧边栏', 'サイドバー', '側邊欄'],
@@ -159,7 +162,15 @@ const actionCopy = {
   brainstorm: ['灵光一闪', 'ひらめき', '靈光一閃'], dangling: ['悬空晃脚', 'ぶら下がる', '懸空晃腳'],
   eat_tokens: ['吃 Token', 'トークンのおやつ', '吃 Token'], edge_peek: ['贴边探头', '端からひょっこり', '貼邊探頭'],
   holo_desk: ['全息工作台', 'ホログラム作業机', '全息工作台'], holo_panels: ['悬浮面板', '空中パネル', '懸浮面板'],
-  pout_turn: ['傲娇转身', 'ぷいっとそっぽ', '傲嬌轉身']
+  pout_turn: ['傲娇转身', 'ぷいっとそっぽ', '傲嬌轉身'],
+  morning_stretch: ['晨起伸懒腰', '朝の伸び', '晨起伸懶腰'],
+  noon_wrist_stretch: ['午间伸腕', 'お昼の手首ストレッチ', '午間伸腕'],
+  evening_lamp: ['点亮月牙灯', '三日月ランプ', '點亮月牙燈'],
+  bedtime_blanket: ['盖上星星毯', '星の毛布', '蓋上星星毯'],
+  planet_flick: ['拨小行星', '小惑星をつつく', '撥小行星'],
+  pet_nuzzle: ['蹭蹭手心', '手のひらにすりすり', '蹭蹭手心'],
+  head_tilt_wait: ['歪头等候', '首をかしげて待つ', '歪頭等候'],
+  quota_half: ['半瓶星光', '半分の星明かり', '半瓶星光']
 };
 
 function entryFor(entries, language) {

@@ -4,19 +4,21 @@ import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverSkinPacks, resolveActiveSkinId, resolveCharacterAssets } from '../../scripts/asset-resolver.mjs';
 import { createDesktopController } from '../../scripts/desktop-pet.mjs';
+import { evaluateRoutine } from '../../scripts/routine.mjs';
 import { createPoseScheduler, isWorkRecovering, leasedWork } from '../../scripts/pose-scheduler.mjs';
 import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
   countRunningHookSessions, customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
-  desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
+  claimRoutineGreeting, desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
   readJson, readRegularText, setUnifiedConfig, settingsPath, toggleDesktopMask, withFileLock, writeAtomic, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
 import { createContextSource } from './context.mjs';
-import { createConversationBubbles, createPetPokes, createSleepTaps, isWorking } from './interactions.mjs';
-import { createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from './idle.mjs';
+import { createConversationBubbles, createPetPokes, createSleepTaps, isPetting, isWorking } from './interactions.mjs';
+import { createClipPlayback, createHookOneShots, createIdleCycle, createSleepEdges, oneShotMs } from './idle.mjs';
 import { readRoutedAsset } from './video-assets.mjs';
+import { quotaName } from './i18n.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
 import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
@@ -49,14 +51,16 @@ const localizedQuotes = {
   ja: readConfig('./quotes-ja.json')
 };
 const actionIds = actions.map(action => action.id);
+const availableActionIds = new Set(actionIds);
 const videoDirectory = fileURLToPath(new URL('../../assets/videos/', import.meta.url));
 const framesDirectory = fileURLToPath(new URL('../../assets/states/', import.meta.url));
 const skinPacks = discoverSkinPacks();
 const idleState = createIdleCycle([]);
 let assets;
 
-function assetsFor(selection, now = Date.now()) {
-  const id = resolveActiveSkinId(selection, skinPacks, new Date(now));
+function assetsFor(selection, routine = evaluateRoutine()) {
+  if (assets && clips.active) return assets;
+  const id = resolveActiveSkinId(selection, routine, skinPacks);
   if (assets?.activeSkinId !== id) {
     assets = resolveCharacterAssets(actions, { framesDir: framesDirectory, videosDir: videoDirectory,
       target: 'sidecar', packs: skinPacks, activeSkinId: id });
@@ -108,7 +112,7 @@ let preferences = {
 };
 const contextSource = createContextSource({ pollMs: 750 });
 const hostAppDataDir = findHostAppDataDir();
-const conversationBubbles = createConversationBubbles();
+const conversationBubbles = createConversationBubbles((day, scene) => claimRoutineGreeting('sidecar', day, scene));
 const sleepTaps = createSleepTaps();
 const petPokes = createPetPokes();
 let visibleConversation;
@@ -116,6 +120,7 @@ let sleepyTapCount = 0;
 const noticeStream = randomUUID();
 let noticeId = 0;
 const clips = createClipPlayback();
+let sleepEdges = createSleepEdges();
 let finishedReset;
 let finishedError;
 let lastWorkAt = 0;
@@ -262,6 +267,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     manualOneShot = undefined;
     visibleConversation = conversation;
     schedulePose = createPoseScheduler();
+    sleepEdges = createSleepEdges();
     sleepTaps.reset();
     petPokes.reset();
     lastWorkAt = 0;
@@ -272,7 +278,8 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   const stoppedWithError = hook?.event === 'Stop' && hook.state === 'error' && now - hook.updatedAt < 6000;
   const activityAt = Math.max(lastActivity, lastWorkAt, foreground === undefined ? lastBusy : 0, hook?.updatedAt || 0);
   const presentation = readUnifiedConfig();
-  const activeAssets = assetsFor(presentation.skin, now);
+  const routine = evaluateRoutine(new Date(now));
+  const activeAssets = assetsFor(presentation.skin, routine);
   const { petCount } = preferences;
   const pinned = presentation.pinned ?? 'idle';
   const settings = {
@@ -283,17 +290,18 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   if (bubbles.notice && (bubbles.notice.language !== language ||
       !settings.showBubble && !bubbles.notice.interactive)) bubbles.notice = undefined;
   const currentQuota = freshQuota(quota, quotaUpdatedAt, now);
-  const { low: quotaLow } = boundQuotaTier(currentQuota, presentation.quotaSelection);
+  const { low: quotaLow, tier: quotaTier, poolLabel } = boundQuotaTier(currentQuota, presentation.quotaSelection);
   const globalBusy = foreground === undefined && activeCount > 0;
   const followTask = settings.autoMode || pinned === 'sleeping' && Boolean(hookWork);
   const error = followTask && hook?.errorUntil > now;
+  const recovering = isWorkRecovering(hook, now);
   let state = 'idle';
   if (!followTask) state = pinned;
   else if (error && finishedError !== hook.errorUntil) state = 'error';
   else if (hookOneShot) state = hookOneShot.state;
   else if (resetUntil > now && finishedReset !== resetUntil) state = 'reset_hype';
   else if (hookWork || (!stoppedWithError && globalBusy)) state = hookWork || 'thinking';
-  else if (!clips.active) state = idleState(now, activityAt, true, quotaLow);
+  else state = idleState(now, activityAt, !clips.active && !recovering, quotaLow, { routine, quotaTier });
   const work = followTask ? hookWork || (globalBusy && !stoppedWithError ? 'thinking' : null)
     : isWorking(pinned) ? pinned : null;
   const poke = petPokes.resolve(work, now);
@@ -306,19 +314,26 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     eventId: hook?.eventId,
     turnId: settings.autoMode && hookWork ? hook.turnId : undefined,
     bubbleEvents: settings.autoMode ? hook?.bubbleEvents : undefined,
-    quotaLow, activityAt,
-    idleEligible: settings.autoMode && !clips.active && !manualOneShot
+    quotaLow, quotaTier, quotaLabel: poolLabel && quotaName(language, poolLabel), availableActionIds,
+    activityAt, routine, work, recovering, autoMode: settings.autoMode,
+    idleEligible: settings.autoMode && !clips.active && !manualOneShot && !taskState
   }, now, settings.quietBubbles, {
     enabled: settings.showBubble,
     ready: !poke?.token && announceEvents && now >= bubbles.readyAt
   });
-  if (announcement) announce(bubbles, { action: announcement.id, text: announcement.text, ambient: announcement.ambient }, now, language);
+  if (announcement) {
+    const { id, text, prefix, ambient } = announcement;
+    announce(bubbles, { action: id, text, prefix, ambient }, now, language);
+  }
   const autoPose = schedulePose(state, now, {
     work: followTask && isWorking(state) ? work : null, immediate: !followTask,
-    recovering: isWorkRecovering(hook, now)
+    recovering
   });
   if (manualOneShot?.until <= now || error) manualOneShot = undefined;
   if (error) petPokes.reset();
+  const sleepEdge = sleepEdges(state, { routine, hasActiveWork: Boolean(hookWork || globalBusy), availableActionIds,
+    eligible: settings.autoMode && !recovering && !error && !work && !hookOneShot?.token &&
+      state !== 'reset_hype' && !poke && !manualOneShot });
   let candidate;
   if (error && finishedError !== hook.errorUntil) {
     const until = hook.errorUntil;
@@ -336,16 +351,20 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   } else if (state === 'reset_hype' && settings.autoMode) {
     const reset = resetUntil;
     candidate = { id: state, key: 'reset:' + reset, complete: () => { finishedReset = reset; } };
+  } else if (sleepEdge && !clips.active) {
+    candidate = { id: sleepEdge, key: {}, sleepEdge: true };
   } else if (settings.autoMode && !taskState && state === autoPose) {
     const key = idleState.clipKey(autoPose);
     if (key !== undefined) {
-      candidate = { id: autoPose, key: 'ambient:' + key, ambientVideo: idleState.isVideo(autoPose),
+      candidate = { id: autoPose, routineAmbient: true, key: 'ambient:' + key, ambientVideo: idleState.isVideo(autoPose),
         complete: at => idleState.finish(autoPose, at, key) };
     }
   }
   const clip = clips.resolve(candidate, now, {
     interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
-      poke?.id === 'pout_turn' && ['sweat', 'petting'].includes(clips.active?.id)
+      clips.active?.routineAmbient && (work || recovering || hookOneShot?.token || !settings.autoMode || poke || manualOneShot) ||
+      clips.active?.sleepEdge && (!settings.autoMode || work || recovering || hookOneShot?.token || poke || manualOneShot) ||
+      poke?.id === 'pout_turn' && (clips.active?.id === 'sweat' || isPetting(clips.active?.id))
   });
   state = clip?.id ?? (candidate && candidate.id === autoPose ? 'idle' : autoPose);
   if (state !== 'sleeping') {
@@ -546,17 +565,17 @@ app.api('/api/action', data => {
       announce(bubbles, { action: 'sleeping', interactive: true, dream: true }, now, current.language);
       return snapshot(data, now, false);
     }
-    const reaction = petPokes.react(current.work, now, current.language);
+    const reaction = petPokes.react(current.work, now, current.language, availableActionIds);
     if (!reaction) return current;
-    if (reaction.id === 'petting') {
+    if (isPetting(reaction.id)) {
       save({ petCount: preferences.petCount + 1 });
-      announce(bubbles, { action: 'petting', interactive: true }, now, current.language);
+      announce(bubbles, { action: reaction.id, interactive: true }, now, current.language);
     } else {
       const text = reaction.reason
         ? (localizedQuotes[current.language] ?? builtInQuotes).pout[reaction.reason] : reaction.text;
       announce(bubbles, { action: reaction.id, text, interactive: true }, now, current.language);
     }
-    return { ...snapshot(data, interact(), false), sfxCue: reaction.id === 'petting' ? 'pet' : 'poke' };
+    return { ...snapshot(data, interact(), false), sfxCue: isPetting(reaction.id) ? 'pet' : 'poke' };
   } else if (oneShotIds.has(action)) {
     petPokes.reset();
     manualOneShot = { id: action, until: Date.now() + oneShotMs };

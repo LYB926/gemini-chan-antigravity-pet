@@ -248,6 +248,25 @@ export function withFileLock(path, write) {
   }
 }
 
+// Keep each surface's daily greetings stable across windows and process restarts.
+export function claimRoutineGreeting(surface, day, scene, path = join(runtime, 'routine-greetings.json')) {
+  if (!['desktop', 'sidecar'].includes(surface) || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+      !['morning', 'late_night'].includes(scene)) return false;
+  try {
+    return withFileLock(path, () => {
+      const stored = readJson(path);
+      const previous = stored?.[surface];
+      const recent = previous?.[scene] ?? [];
+      const dates = Array.isArray(recent) ? recent : [];
+      if (dates.includes(day)) return false;
+      writeJson(path, { ...stored, [surface]: { ...previous, [scene]: [...dates.slice(-6), day] } });
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 function normalizeStoredConfig(path, stored, legacyDesktop, migratePosition) {
   const config = normalizeConfig(stored);
   if (!migratePosition) return config;

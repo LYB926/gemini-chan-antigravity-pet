@@ -63,7 +63,11 @@ export function isWorking(state) {
   return state === 'sweat' || isWorkPhase(state);
 }
 
-export function createPetPokes() {
+export function isPetting(id) {
+  return id === 'petting' || id === 'pet_nuzzle';
+}
+
+export function createPetPokes(random = Math.random) {
   let taps = [];
   let working;
   let reaction;
@@ -85,7 +89,7 @@ export function createPetPokes() {
       taps = [];
       reaction = undefined;
     },
-    react(state, now, language = 'en') {
+    react(state, now, language = 'en', availableActionIds) {
       resolve(state, now);
       if (reaction?.id === 'pout_turn') return null;
       const windowMs = working ? workPokeWindowMs : idlePokeWindowMs;
@@ -96,7 +100,8 @@ export function createPetPokes() {
         reaction = { id: 'pout_turn', token: 'poke:' + ++sequence, until: now + oneShotMs };
         return { id: reaction.id, reason: working ? 'work' : 'idle' };
       }
-      const id = working ? 'sweat' : 'petting';
+      const id = working ? 'sweat' : isPetting(reaction?.id) ? reaction.id
+        : availableActionIds?.has('pet_nuzzle') && random() < 0.35 ? 'pet_nuzzle' : 'petting';
       if (reaction?.id !== id) reaction = { id, token: 'poke:' + ++sequence, until: now + oneShotMs };
       return working ? { id, text: localizedWork[language]?.[state] ?? workLines[state] } : { id };
     },
@@ -111,12 +116,27 @@ export function createPetPokes() {
 const outcomes = new Set(['done', 'proud', 'spin', 'error', 'reset_hype']);
 const idlePoses = new Set(['idle', 'low_quota']);
 
-// Foreground and background panes can ask about different conversations in
-// alternating polls. Keep each recent conversation's notice and event history.
-export function createConversationBubbles() {
+export function createDailyGreeting(claim = () => true) {
+  const greeted = new Map();
+  return ({ routine, state, idleEligible, autoMode, work, recovering }) => {
+    const scene = routine?.greetingScene;
+    if (!scene || idleEligible !== true || autoMode === false || work || recovering || !idlePoses.has(state)) return null;
+    const key = routine.localDateKey;
+    const scenes = greeted.get(key) ?? new Set();
+    if (scenes.has(scene)) return null;
+    scenes.add(scene);
+    greeted.set(key, scenes);
+    if (greeted.size > 2) greeted.delete(greeted.keys().next().value);
+    return claim(key, scene) ? { id: 'greeting_' + scene } : null;
+  };
+}
+
+// Keep conversation history separate while sharing the surface's daily greeting limit.
+export function createConversationBubbles(claimGreeting) {
+  const greet = createDailyGreeting(claimGreeting);
   const recent = new Map();
   return id => {
-    const bubbles = recent.get(id) ?? { nextEvent: createEventBubbles(), readyAt: -Infinity };
+    const bubbles = recent.get(id) ?? { nextEvent: createEventBubbles(Math.random, greet), readyAt: -Infinity };
     recent.delete(id);
     recent.set(id, bubbles);
     if (recent.size > 16) recent.delete(recent.keys().next().value);
@@ -124,19 +144,21 @@ export function createConversationBubbles() {
   };
 }
 
-export function createEventBubbles(random = Math.random) {
+export function createEventBubbles(random = Math.random, greet = createDailyGreeting()) {
   let prior;
   let priorTurn;
   let lastOutcome;
   const seenEvents = new Map();
   let low = false;
   let lastAlert;
+  let previousQuotaTier;
   let lastQuotaAt = -Infinity;
   let idleAt;
   let nextIdle;
   let pending = [];
   return ({
-    state, eventId, turnId, bubbleEvents = [], quotaAlert, quotaLow, activityAt, idleEligible = true
+    state, eventId, turnId, bubbleEvents = [], quotaAlert, quotaLow, quotaLabel, quotaTier, availableActionIds,
+    activityAt, idleEligible = true, routine, autoMode, work, recovering
   }, now, quiet = true, { enabled = true, ready = true } = {}) => {
     const enqueue = quote => { if (enabled) pending.push({ quote, at: now }); };
     for (const [key, until] of seenEvents) if (until <= now) seenEvents.delete(key);
@@ -165,7 +187,11 @@ export function createEventBubbles(random = Math.random) {
       enqueue({ text: quotaAlert, id: 'low_quota' });
       lastAlert = quotaAlert;
       lastQuotaAt = now;
-    } else if (lowWarning) enqueue({ id: 'low_quota' });
+    } else if (lowWarning) enqueue({ id: 'low_quota', ...(quotaLabel && { prefix: quotaLabel }) });
+    if (previousQuotaTier === 'normal' && quotaTier === 'half' && availableActionIds?.has('quota_half')) {
+      enqueue({ id: 'quota_half', ...(quotaLabel && { prefix: quotaLabel }) });
+    }
+    previousQuotaTier = quotaTier;
     if (quotaLow === false) lastAlert = undefined;
 
     if (!enabled || !idleEligible || !idlePoses.has(state)) nextIdle = undefined;
@@ -178,7 +204,10 @@ export function createEventBubbles(random = Math.random) {
     }
     if (!enabled) pending = [];
     else pending = pending.filter(item => now - item.at < 12_000);
-    if (ready) return pending.shift()?.quote ?? null;
+    if (ready && enabled) {
+      const greeting = !pending.length && greet({ routine, state, idleEligible, autoMode, work, recovering });
+      return greeting || pending.shift()?.quote || null;
+    }
     return null;
   };
 }

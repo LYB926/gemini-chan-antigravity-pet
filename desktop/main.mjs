@@ -3,11 +3,12 @@ import { watchFile } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  desktopMask, desktopPidPath, desktopPositionKeys, desktopQuitPath, desktopScales, desktopToyPath,
+  claimRoutineGreeting, desktopMask, desktopPidPath, desktopPositionKeys, desktopQuitPath, desktopScales, desktopToyPath,
   unifiedConfigPath, readJson, readUnifiedConfig, resetDesktopPositions, setUnifiedConfig, watchUnifiedConfig, writeJson
 } from '../scripts/runtime-paths.mjs';
 import { clearDesktopRecord, desktopHeartbeatIntervalMs, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { createCompactionTracker } from '../scripts/context-engine.mjs';
+import { evaluateRoutine } from '../scripts/routine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
 import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
@@ -19,7 +20,7 @@ import { baseSize, desktopAnchorPoint, dockedRingPoint, petNearHorizontalEdge, p
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
 import { formatQuotaAlert, formatQuotaReport } from './quota.mjs';
-import { createConversationBubbles, createPetPokes, createSleepTaps, createToyPlay, isWorking } from '../sidecars/gemini_chan/interactions.mjs';
+import { createConversationBubbles, createPetPokes, createSleepTaps, createToyPlay, isPetting, isWorking } from '../sidecars/gemini_chan/interactions.mjs';
 import { bubbleDurationMs, minDisplayMs } from './quote-throttle.mjs';
 import { actionLabel, languages, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
 import { createClipPlayback, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
@@ -64,6 +65,7 @@ async function start() {
   let assets = character;
   const source = createAntigravityAdapter(character);
   let actions = new Map(character.actions.map(action => [action.id, action]));
+  const actionIds = new Set(actions.keys());
   const settings = {
     lockAction: !presentation.autoMode,
     pinned: presentation.autoMode ? null : presentation.pinned ?? source.idleAction,
@@ -76,7 +78,7 @@ async function start() {
   let lastToyRequest;
   let lastCompletion;
   const playback = createActionPlayback(settings, Date.now, { actions: character.actions });
-  const conversationBubbles = createConversationBubbles();
+  const conversationBubbles = createConversationBubbles((day, scene) => claimRoutineGreeting('desktop', day, scene));
   let visibleConversation;
   const petPokes = createPetPokes();
   const clips = createClipPlayback();
@@ -436,15 +438,15 @@ async function start() {
     // Desktop playback schedules its own idle actions while the adapter tracks work and quotas.
     const snapshot = source.snapshot(false, quotaSelection, true);
     const now = Date.now();
-    const nextAssets = character.assetsFor(presentation.skin, now);
-    if (assets.activeSkinId !== nextAssets.activeSkinId) {
+    const routine = evaluateRoutine(new Date(now));
+    clips.expire(now);
+    const nextAssets = clips.active ? assets : character.assetsFor(presentation.skin, routine);
+    if (assets !== nextAssets) {
       assets = nextAssets;
       actions = new Map(assets.actions.map(action => [action.id, action]));
       source.setActions(assets.actions);
       playback.setActions(assets.actions);
-      if (clips.active) delete clips.active.playbackAction;
     }
-    clips.expire(now);
     const compressed = trackCompaction(snapshot.context);
     if (snapshot.conversationId !== visibleConversation) {
       pendingFeeding = false;
@@ -481,7 +483,10 @@ async function start() {
     const consumed = snapshot.state === 'reset_hype' && snapshot.resetUntil === finishedReset ||
       error && snapshot.errorUntil === finishedError;
     const normalState = consumed ? { ...snapshot, state: 'idle', pose: 'idle' } : snapshot;
-    let normal = playback.resolve(normalState, { canIdle: canPlay && !toy.kind, nearEdge });
+    let normal = playback.resolve(normalState, {
+      canIdle: canPlay && !toy.kind, nearEdge, routine,
+      allowSleepEdge: !clips.active && !petPokes.resolve(snapshot.work, now)
+    });
     if (normal === 'sleeping' && snapshot.work) normal = snapshot.pose;
     const work = snapshot.work || (playback.selected && isWorking(normal) ? normal : null);
     const poke = petPokes.resolve(work, now);
@@ -500,9 +505,11 @@ async function start() {
         candidate = { id: toyAction, key: token, complete: at => toy.finish(token, at) };
       } else if (playback.oneShotToken !== undefined) {
         const token = playback.oneShotToken;
-        candidate = { id: normal, key: token, ambientVideo: token === playback.ambientVideoToken, complete: () => {
-          if (!playback.finishOneShot(token)) source.finishOneShot(token);
-        } };
+        const sleepEdge = token === playback.sleepEdgeToken;
+        candidate = { id: normal, key: token, sleepEdge,
+          ambientVideo: token === playback.ambientVideoToken, complete: () => {
+            if (!sleepEdge && !playback.finishOneShot(token)) source.finishOneShot(token);
+          } };
       } else if (normal === 'reset_hype' && snapshot.resetUntil > now && !playback.selected) {
         const reset = snapshot.resetUntil;
         candidate = { id: normal, key: 'reset:' + reset, complete: () => { finishedReset = reset; } };
@@ -516,7 +523,10 @@ async function start() {
     const clip = clips.resolve(candidate, now, {
       interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
         drag?.character && drag.moving ||
-        poke?.id === 'pout_turn' && ['sweat', 'petting'].includes(clips.active?.id)
+        clips.active?.ambientVideo && (snapshot.hasActiveWork || snapshot.recovering || snapshot.hookOneShotToken || poke) ||
+        clips.active?.sleepEdge && (snapshot.hasActiveWork || snapshot.recovering || playback.selected || settings.lockAction ||
+          snapshot.hookOneShotToken || poke) ||
+        poke?.id === 'pout_turn' && (clips.active?.id === 'sweat' || isPetting(clips.active?.id))
     });
     const toyState = toyEligible && !clip ? 'idle' : 'busy';
     const id = dragAction(drag, clip?.id ?? (candidate?.id === normal ? 'idle' : normal));
@@ -552,14 +562,19 @@ async function start() {
     if (window.isVisible()) {
       const feeding = id === 'eat_tokens' && next.playbackToken !== undefined;
       const announcement = conversationBubbles(visibleConversation).nextEvent({
-        ...snapshot, quotaAlert: formatQuotaAlert(language, snapshot.quotaAlert), idleEligible: !drag?.character && !toy.kind && !playback.selected && normal !== 'petting'
+        ...snapshot, routine, work: work || snapshot.hasActiveWork, autoMode: !settings.lockAction,
+        quotaLabel: next.quotaLabel && quotaName(language, next.quotaLabel),
+        availableActionIds: actionIds,
+        quotaAlert: formatQuotaAlert(language, snapshot.quotaAlert),
+        idleEligible: !drag?.character && !toy.kind && !playback.selected && !clip && !isPetting(normal)
       }, now, settings.quietBubbles, {
         enabled: next.showPet && next.showBubble,
         ready: !feeding && !poke?.token && !interactive && now >= quoteReadyAt
       });
       if (announcement) {
         const eventAction = actions.get(announcement.id);
-        sendQuote({ text: announcement.text ?? source.pickQuote(announcement.id, announcement.ambient, language),
+        const text = announcement.text ?? source.pickQuote(announcement.id, announcement.ambient, language);
+        if (text) sendQuote({ text: announcement.prefix ? announcement.prefix + ' · ' + text : text,
           style: eventAction?.bubbleStyle });
       }
     }
@@ -645,6 +660,8 @@ async function start() {
     const selected = playback.selected;
     const { language } = prefs;
     const label = key => t(language, key);
+    const selectedSkin = prefs.skin === 'auto' || assets.availableSkins.some(skin => skin.id === prefs.skin)
+      ? prefs.skin : 'default';
     const shared = (key, setting) => ({
       label: label(key), type: 'checkbox', checked: prefs[setting],
       click: item => changePresentation(setting, item.checked)
@@ -674,6 +691,13 @@ async function start() {
           sendQuote({ text: source.pickQuote('eat_tokens', false, language), style: 'love', interactive: true });
         }
       } },
+      { label: label('Outfit'), submenu: [
+        { id: 'auto', name: label('Auto · Follow Routine') },
+        ...assets.availableSkins.map(skin => skin.id === 'default' ? { ...skin, name: label('Default') } : skin)
+      ].map(({ id, name }) => ({
+        label: name, type: 'radio', checked: selectedSkin === id,
+        click: () => changePresentation('skin', id)
+      })) },
       shared('Show Pet', 'showPet'),
       ...[['Show Quota Ring', 'quotaRingDisplay', 'showQuotaRing'],
         ['Show Context Ring', 'contextRingDisplay', 'showContextRing']].map(([key, setting, enabled]) => ({
@@ -814,9 +838,9 @@ async function start() {
     }
     source.interact();
     const language = presentation.language;
-    const reaction = petPokes.react(snapshot.work, Date.now(), language);
+    const reaction = petPokes.react(snapshot.work, Date.now(), language, actionIds);
     if (!reaction) return;
-    if (reaction.id !== 'petting') {
+    if (!isPetting(reaction.id)) {
       const text = reaction.reason ? (character.quoteBooks[language] ?? character.quoteBooks.en).pout[reaction.reason]
         : reaction.text;
       update({ interactive: true });
@@ -827,7 +851,7 @@ async function start() {
     playback.headpat();
     patCount++;
     update({ interactive: true });
-    sendQuote({ text: source.pickQuote(source.petAction, false, presentation.language),
+    sendQuote({ text: source.pickQuote(reaction.id, false, language),
       style: 'love', interactive: true });
     playSound('pet');
   });

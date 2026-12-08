@@ -249,5 +249,49 @@
   "pout": {
     "work": "Hmph! You made me lose my place!",
     "idle": "Hmph! Stop poking me, you'll mess up my hair!"
+  },
+  "greetings": {
+    "morning": [
+      "Good morning, nya~",
+      "My ears woke up first."
+    ],
+    "late_night": [
+      "Still up with me?",
+      "The moon’s on night duty too."
+    ]
+  },
+  "upcomingActions": {
+    "morning_stretch": [
+      "Big stretch, little paws.",
+      "One ear awake. Now both."
+    ],
+    "noon_wrist_stretch": [
+      "Give those wrists a break.",
+      "Paws off the keys for a sec."
+    ],
+    "evening_lamp": [
+      "Time for the moon lamp.",
+      "A little light for our desk."
+    ],
+    "bedtime_blanket": [
+      "Scoot over, star blanket.",
+      "All tucked in, nya~"
+    ],
+    "planet_flick": [
+      "Boop. An orbit!",
+      "There goes my little planet."
+    ],
+    "pet_nuzzle": [
+      "Right there, please.",
+      "Your hand is warm, nya~"
+    ],
+    "head_tilt_wait": [
+      "Did I hear you?",
+      "I’ll be right here."
+    ],
+    "quota_half": [
+      "The star jar’s about half full.",
+      "Still some starlight in the jar."
+    ]
   }
 }

@@ -1,3 +1,4 @@
+import { evaluateRoutine } from '../scripts/routine.mjs';
 import { readFileSync } from 'node:fs';
 import { discoverSkinPacks, resolveActiveSkinId, resolveCharacterAssets } from '../scripts/asset-resolver.mjs';
 import { mergeQuotes, mergeLocalizedQuotes } from '../sidecars/gemini_chan/quotes.mjs';
@@ -15,8 +16,8 @@ export function loadCharacter({
   const packs = discoverSkinPacks(skinDirectory, log);
   let assets;
 
-  function assetsFor(selection, now = Date.now()) {
-    const activeSkinId = resolveActiveSkinId(selection, packs, new Date(now));
+  function assetsFor(selection, routine = evaluateRoutine()) {
+    const activeSkinId = resolveActiveSkinId(selection, routine, packs);
     if (assets?.activeSkinId !== activeSkinId) {
       assets = resolveCharacterAssets(catalog, { framesDir, videosDir, target: 'desktop', packs, activeSkinId, log });
     }

@@ -11,14 +11,15 @@ function mergePool(builtIn, custom) {
 export function mergeQuotes(actionIds, builtIn, custom) {
   return {
     states: Object.fromEntries(actionIds.map(id => [
-      id, mergePool(builtIn.states?.[id], custom?.states?.[id])
+      id, mergePool(builtIn.states?.[id] ?? builtIn.upcomingActions?.[id], custom?.states?.[id])
     ])),
+    ...(builtIn.greetings && { greetings: builtIn.greetings }),
     ambient: mergePool(builtIn.ambient, custom?.ambient),
     ...(builtIn.pout && { pout: builtIn.pout })
   };
 }
 
-export function createQuotePicker({ states, ambient }, random = Math.random) {
+export function createQuotePicker({ states, ambient, greetings }, random = Math.random) {
   const bags = new Map();
   const last = new Map();
   const ambientKey = Symbol('ambient');
@@ -40,7 +41,7 @@ export function createQuotePicker({ states, ambient }, random = Math.random) {
 
   return function pickQuote(id, allowAmbient = true) {
     const previous = last.get(id);
-    const pool = states[id] ?? [];
+    const pool = states[id] ?? (id?.startsWith('greeting_') ? greetings?.[id.slice(9)] : undefined) ?? [];
     const useAmbient = id === 'idle' && allowAmbient && ambient.length > 0;
     const preferAmbient = useAmbient && random() < 0.25;
     const drawState = () => draw(id, pool, previous);

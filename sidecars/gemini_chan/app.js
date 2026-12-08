@@ -35,7 +35,7 @@ const sound = createSoundPlayer(window.AudioContext, () => Boolean(data?.setting
 const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
 const settingSwitches = ['showPet', 'alwaysOnTop', 'showDockIcon', 'showSidecarDesktopControls', 'showSidecarContextCard',
   'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled', 'ignoreReducedMotion'];
-const settingChoices = ['quotaRingDisplay', 'contextRingDisplay', 'side', 'scale', 'edgeInset', 'contextRingMode', 'quotaSelection', 'language'];
+const settingChoices = ['quotaRingDisplay', 'contextRingDisplay', 'side', 'scale', 'edgeInset', 'contextRingMode', 'quotaSelection', 'language', 'skin'];
 let editingEdgeInset = false;
 let contextKey;
 let quoteTimer;
@@ -272,7 +272,7 @@ function hideQuote() {
 }
 
 function showNoticeBubble(notice) {
-  const { action, text, expiresAt, ambient, language: noticeLanguage } = notice;
+  const { action, text, prefix, expiresAt, ambient, language: noticeLanguage } = notice;
   const remaining = bubbleRemaining(expiresAt);
   if (!remaining || document.hidden || noticeLanguage && noticeLanguage !== language ||
       !data.settings.showBubble && !notice.interactive || notice.dream && data.state !== 'sleeping') return false;
@@ -280,7 +280,7 @@ function showNoticeBubble(notice) {
   if (!quote) return false;
   visibleNotice = notice;
   const bubble = $('quote');
-  $('quote-line').textContent = quote;
+  $('quote-line').textContent = prefix ? prefix + ' · ' + quote : quote;
   bubble.dataset.bubbleStyle = actions.get(action)?.bubbleStyle || 'speech';
   bubble.hidden = false;
   bubble.classList.remove('popping', 'fading', 'is-popping');
@@ -574,11 +574,29 @@ $('update-dismiss').addEventListener('click', () => {
   if (data?.update) void update('/api/updates/dismiss', { version: data.update.version });
 });
 
+let outfitOptionsKey;
 function renderSettings(config) {
+  const skins = data?.availableSkins?.filter(skin => skin.id !== 'default') ?? [];
+  const outfit = $('pref-skin');
+  const keyForOptions = JSON.stringify([language, skins]);
+  if (outfitOptionsKey !== keyForOptions) {
+    outfitOptionsKey = keyForOptions;
+    outfit.replaceChildren(...[
+      { id: 'auto', name: label('Auto · Follow Routine') },
+      { id: 'default', name: label('Default') },
+      ...skins
+    ].map(({ id, name }) => {
+      const option = document.createElement('option');
+      option.value = id;
+      option.textContent = name;
+      return option;
+    }));
+  }
   for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
   for (const key of settingChoices) {
     if (key !== 'edgeInset' || !editingEdgeInset) $('pref-' + key).value = String(config[key] ?? '');
   }
+  outfit.value = config.skin === 'auto' || skins.some(skin => skin.id === config.skin) ? config.skin : 'default';
   $('pref-quotaRingDisplay').value = config.showQuotaRing === false ? 'hidden' : config.quotaRingDisplay ?? 'always';
   $('pref-contextRingDisplay').value = config.showContextRing === false ? 'hidden' : config.contextRingDisplay ?? 'always';
   const edgeValue = $('pref-edgeInset-value');

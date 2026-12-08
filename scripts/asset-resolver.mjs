@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { evaluateRoutine } from './routine.mjs';
 import { isSkinSelection, skinPacksDir } from './runtime-paths.mjs';
 
 const manifestLimit = 64 * 1024;
@@ -92,11 +93,19 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
 
       // A pack declares visual overrides only. Playback metadata stays in the built-in catalog.
       const manifest = JSON.parse(readSkinFile(join(directory, 'pack.json'), manifestLimit).toString('utf8'));
-      const { name = id, actions, calendar, period, priority = 0 } = manifest;
+      const { name = id, actions, autoTrigger, calendar, period, priority = 0 } = manifest;
       if (typeof name !== 'string' || !name.trim() || name.length > 100 || !Number.isSafeInteger(priority) ||
           (period !== undefined && !periods.includes(period)) ||
           (calendar !== undefined && (!dateKey(calendar?.start) || !dateKey(calendar?.end))) ||
           !actions || typeof actions !== 'object' || Array.isArray(actions)) throw new Error('Invalid pack.json');
+      if (autoTrigger !== undefined &&
+          (!autoTrigger || typeof autoTrigger !== 'object' || Array.isArray(autoTrigger) ||
+            (autoTrigger.routineSlots !== undefined && (!Array.isArray(autoTrigger.routineSlots) ||
+              !autoTrigger.routineSlots.every(slot => periods.includes(slot)))) ||
+            (autoTrigger.festivals !== undefined && (!Array.isArray(autoTrigger.festivals) ||
+              !autoTrigger.festivals.every(festival => matches(festival, /^[a-z0-9_-]+$/)))))) {
+        throw new Error('Invalid skin autoTrigger');
+      }
       for (const [action, override] of Object.entries(actions)) {
         const { video, frames } = override ?? {};
         if (!matches(action, /^[a-z0-9_-]+$/) || (video === undefined && frames === undefined) ||
@@ -106,7 +115,7 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
           throw new Error('Invalid skin override: ' + action);
         }
       }
-      packs.set(id, { id, name, actions, calendar, period, priority, files });
+      packs.set(id, { id, name, actions, autoTrigger, calendar, period, priority, files });
     } catch (error) {
       log('Ignoring skin pack ' + id, error);
     }
@@ -114,17 +123,18 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
   return packs;
 }
 
-export function resolveActiveSkinId(selection, packs, date = new Date()) {
+export function resolveActiveSkinId(selection, routine, packs) {
+  // Older callers supplied the pack map before the date.
+  if (routine instanceof Map) [routine, packs] = [evaluateRoutine(packs), routine];
   if (selection !== 'auto') return packs.has(selection) ? selection : 'default';
-  const day = [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('-');
-  const hour = date.getHours();
-  const period = hour < 6 || hour >= 22 ? 'late_night' : hour < 11 ? 'morning' : hour < 17 ? 'daytime' : 'evening';
+  const day = routine.localDateKey.slice(5);
   const ordered = [...packs.values()].sort((a, b) => b.priority - a.priority);
-  return ordered.find(({ calendar }) => {
-    if (!calendar) return false;
+  return ordered.find(({ autoTrigger, calendar }) => {
+    if (routine.festival && autoTrigger?.festivals?.includes(routine.festival)) return true;
+    if (autoTrigger?.festivals !== undefined || !calendar) return false;
     const { start, end } = calendar;
     return start <= end ? start <= day && day <= end : day >= start || day <= end;
-  })?.id ?? ordered.find(pack => pack.period === period)?.id ?? 'default';
+  })?.id ?? ordered.find(pack => (pack.autoTrigger?.routineSlots ?? [pack.period]).includes(routine.slot))?.id ?? 'default';
 }
 
 export function resolveDefaultFile(directory, file, pattern, kind) {

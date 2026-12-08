@@ -1,4 +1,5 @@
-import { clipTimeoutMs, oneShotMs, quietPeriod } from '../sidecars/gemini_chan/idle.mjs';
+import { evaluateRoutine, pickRoutineAmbient } from '../scripts/routine.mjs';
+import { clipTimeoutMs, createSleepEdges, oneShotMs, quietPeriod } from '../sidecars/gemini_chan/idle.mjs';
 
 const previewMs = 12_000;
 const videoFadeMs = 140;
@@ -27,12 +28,14 @@ export function dragInteracts(drag) {
 }
 
 export function createActionPlayback(settings, clock = Date.now, { actions = [], random = Math.random } = {}) {
-  let choices, edgePeek;
+  let choices, availableActionIds;
   function setActions(actions) {
     const ambientActions = actions.filter(action => action.idleAmbient);
     const videoActions = ambientActions.filter(action => action.video);
     choices = videoActions.length ? videoActions : ambientActions;
-    edgePeek = choices.find(action => action.id === 'edge_peek');
+    // Keep the edge candidate first so the low end of the draw favors peeking near the edge.
+    choices = [...choices.filter(action => action.id === 'edge_peek'), ...choices.filter(action => action.id !== 'edge_peek')];
+    availableActionIds = new Set(actions.map(action => action.id));
   }
   setActions(actions);
   let preview;
@@ -41,6 +44,10 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
   let lastAmbient;
   let token = 0;
   let hookToken;
+  let sleepEdgeToken;
+  let warningCycles = 0;
+  let idleBase;
+  const sleepEdges = createSleepEdges();
 
   function clearAmbient() {
     ambient = undefined;
@@ -50,7 +57,8 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
   return {
     setActions,
     get selected() { return preview?.id ?? settings.pinned ?? null; },
-    get oneShotToken() { return preview?.token ?? ambient?.token ?? hookToken; },
+    get oneShotToken() { return preview?.token ?? ambient?.token ?? sleepEdgeToken ?? hookToken; },
+    get sleepEdgeToken() { return sleepEdgeToken; },
     get ambientVideoToken() { return ambient?.video ? ambient.token : undefined; },
     select(id, { oneShot = false } = {}) {
       clearAmbient();
@@ -86,29 +94,55 @@ export function createActionPlayback(settings, clock = Date.now, { actions = [],
       clearAmbient();
       preview = undefined;
     },
-    resolve({ state, pose = state, activityHookAt, hookOneShotToken }, { canIdle = true, nearEdge = false } = {}) {
+    resolve({ state, pose = state, activityHookAt, hookOneShotToken, work, hasActiveWork = Boolean(work), recovering, quotaTier }, {
+      canIdle = true, nearEdge = false, allowSleepEdge = true, routine
+    } = {}) {
       const now = clock();
-      hookToken = undefined;
+      hookToken = sleepEdgeToken = undefined;
       if (preview && (now >= preview.until || activityHookAt > preview.startedAt)) preview = undefined;
       if (state === 'error' && preview?.token) preview = undefined;
-      if (!canIdle || settings.lockAction || this.selected || state !== 'idle' || pose !== 'idle' || !choices.length) {
+      routine ??= evaluateRoutine(new Date(now));
+      const canRest = canIdle && !settings.lockAction && !this.selected && !hasActiveWork && !recovering &&
+        !hookOneShotToken && ['idle', 'low_quota', 'sleeping'].includes(state);
+      const sleepEdge = sleepEdges(state, { routine, hasActiveWork, availableActionIds,
+        eligible: canRest && allowSleepEdge });
+      if (sleepEdge) {
         clearAmbient();
+        sleepEdgeToken = ++token;
+        return sleepEdge;
+      }
+
+      if (!canRest || state === 'sleeping' || pose !== state || !choices.length) {
+        clearAmbient();
+        idleBase = undefined;
         if (!this.selected) hookToken = hookOneShotToken;
         return this.selected ?? pose;
       }
+      if (idleBase !== state) {
+        clearAmbient();
+        warningCycles = 0;
+        idleBase = state;
+      }
       if (ambient && (now >= ambient.until || activityHookAt > ambient.startedAt)) clearAmbient();
       nextAmbientAt ??= now + quietPeriod(random);
-      const available = nearEdge ? choices : choices.filter(action => action !== edgePeek);
-      if (!ambient && available.length && now >= nextAmbientAt) {
-        const alternatives = available.filter(action => action.id !== lastAmbient);
-        const pool = alternatives.length ? alternatives : available;
-        const { id, oneShot, video } = nearEdge && edgePeek && random() < 0.55
-          ? edgePeek : pool[Math.floor(random() * pool.length)];
+      if (!ambient && now >= nextAmbientAt) {
+        if (state === 'low_quota' && warningCycles < 2) {
+          warningCycles++;
+          nextAmbientAt = now + quietPeriod(random);
+          return pose;
+        }
+        warningCycles = 0;
+        const action = pickRoutineAmbient(choices, { routine, nearEdge, quotaTier, lastActionId: lastAmbient }, random);
+        if (!action) {
+          nextAmbientAt = now + quietPeriod(random);
+          return pose;
+        }
+        const { id, oneShot, video } = action;
         lastAmbient = id;
         ambient = { id, video, until: now + (video ? clipTimeoutMs : oneShot ? oneShotMs : 8000), startedAt: now,
           token: video || oneShot ? ++token : undefined };
       }
-      return ambient?.id ?? state;
+      return ambient?.id ?? pose;
     }
   };
 }

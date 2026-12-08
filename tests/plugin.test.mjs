@@ -791,7 +791,8 @@ test('quotes.json provides short lines for every action and twelve ambient lines
     if (name in fallbacks) continue;
     assert.equal(counts.filter(count => count <= 4).length, name === 'ambient' ? 9 : 6, name);
   }
-  assert.deepEqual(mergeQuotes(ids, quotes, null), quotes);
+  const { upcomingActions, ...availableQuotes } = quotes;
+  assert.deepEqual(mergeQuotes(ids, quotes, null), availableQuotes);
 });
 
 function quoteTimeline() {
@@ -3145,7 +3146,7 @@ test('sidebar rotates silently, gates rapid hooks and acknowledges welcome and m
     const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
     const state = routes.get('GET /api/state');
     const finish = routes.get('POST /api/action/finished');
-    const time = Date.now();
+    const time = new Date(2026, 11, 8, 15).getTime();
     Date.now = () => time + globalThis.advanceClock;
     const tool = (state, eventId) => writeJson(hookStatePath, {
       event: 'PreToolUse', eventId, state, turnId: 'turn', updatedAt: Date.now()
@@ -3982,6 +3983,7 @@ test('sidebar renders desktop control and update preferences and wires their act
   };
   const snapshot = {
     state: 'idle',
+    availableSkins: [{ id: 'default', name: 'Default' }, { id: 'pajamas', name: 'Star Pajamas' }],
     pinned: null,
     petCount: 0,
     language: 'en',
@@ -3992,7 +3994,7 @@ test('sidebar renders desktop control and update preferences and wires their act
       showPet: true, showQuotaRing: true, showContextRing: true, alwaysOnTop: true,
       showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true,
       showBubble: true, quietBubbles: true, sfxEnabled: false,
-      side: 'left', scale: 1, contextRingMode: 'percent', quotaSelection: 'gemini:5h', language: 'en'
+      side: 'left', scale: 1, skin: 'auto', contextRingMode: 'percent', quotaSelection: 'gemini:5h', language: 'en'
     },
     desktopPet: { active: false, hint: 'Could not start the desktop pet. Try again.', setupCommand: 'node setup-desktop.mjs' },
     quota: {
@@ -4053,6 +4055,17 @@ test('sidebar renders desktop control and update preferences and wires their act
   });
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
+
+  const outfit = get('pref-skin');
+  assert.deepEqual(outfit.children.map(option => [option.value, option.textContent]), [
+    ['auto', 'Auto · Follow Routine'], ['default', 'Default'], ['pajamas', 'Star Pajamas']
+  ]);
+  assert.equal(outfit.value, 'auto');
+  outfit.value = 'pajamas';
+  outfit.dispatch('change');
+  await flush();
+  assert.deepEqual(presentations.at(-1), { key: 'skin', value: 'pajamas' });
+  assert.equal(outfit.value, 'pajamas');
 
   const toggle = get('pref-showSidecarDesktopControls');
   assert.equal(toggle.checked, true);
@@ -5507,4 +5520,73 @@ test('only the bound quota pool controls the low-quota pose in Desktop and Sidec
     const { quotaSnapshotPath } = await import('./scripts/runtime-paths.mjs');
     writeJson(quotaSnapshotPath, { quota: ${JSON.stringify(quota)}, updatedAt: Date.now(), quotaUpdatedAt: Date.now() });
   ` });
+});
+
+const pajamasFixture = `
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { skinPacksDir } = await import('./scripts/runtime-paths.mjs');
+  const pajamas = join(skinPacksDir, 'pajamas');
+  mkdirSync(pajamas, { recursive: true });
+  writeFileSync(join(pajamas, 'pack.json'), JSON.stringify({
+    name: 'Star Pajamas', autoTrigger: { routineSlots: ['late_night'] },
+    actions: { idle: { video: 'idle.webm' }, sleeping: { video: 'sleeping.webm' } }
+  }));
+  for (const file of ['idle.webm', 'sleeping.webm']) writeFileSync(join(pajamas, file), 'fixture');
+  let now = new Date(2026, 11, 8, 21, 59, 59).getTime();
+  Date.now = () => now;
+`;
+
+test('sidecar holds the prior outfit through a headpat across 22:00 and applies settings immediately afterward', t => {
+  runSidecarTest(t, `
+    const state = routes.get('GET /api/state');
+    const finish = routes.get('POST /api/action/finished');
+    const change = value => routes.get('POST /api/presentation')({ key: 'skin', value });
+    assert.equal(state().activeSkinId, 'default');
+    const pet = routes.get('POST /api/action')({ action: 'pet' });
+    assert.equal(pet.state, 'petting');
+    now += 1000;
+    assert.equal(state().activeSkinId, 'default');
+    assert.equal(state().oneShotToken, pet.oneShotToken);
+    assert.equal((await routes.get('GET /api/actions')().json()).activeSkinId, 'default');
+    const dressed = finish({ token: pet.oneShotToken });
+    assert.equal(dressed.activeSkinId, 'pajamas');
+    assert.equal(dressed.action.video, '/packs/skins/pajamas/idle.webm');
+    assert.ok(routes.has('GET /packs/skins/pajamas/idle.webm'));
+    assert.equal(change('default').activeSkinId, 'default');
+    assert.equal(change('auto').activeSkinId, 'pajamas');
+    assert.equal(readJson(join(skinPacksDir, '..', '..', 'unified-config.json')).skin, 'auto');
+  `, { beforeImport: pajamasFixture });
+});
+
+test('desktop waits out a completion clip across 22:00 and saves outfit choices from the menu', t => {
+  runDesktopMain(t, { skin: 'auto' }, `
+    assert.equal(cat.invoke('init').activeSkinId, 'default');
+    const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
+    writeJson(hookStatePath, { state: 'done', event: 'Stop', eventId: 'outfit-clip',
+      updatedAt: now, until: now + 6000 });
+    const running = cat.invoke('init');
+    assert.equal(running.action.id, 'done');
+    assert.ok(running.playbackToken);
+    now += 1000;
+    assert.equal(cat.invoke('init').activeSkinId, 'default');
+    assert.equal(cat.invoke('init').playbackToken, running.playbackToken);
+    cat.send('one-shot-ended', running.playbackToken);
+    const dressed = cat.invoke('init');
+    assert.equal(dressed.activeSkinId, 'pajamas');
+    const video = new URL(dressed.action.video);
+    assert.equal(video.protocol, 'file:');
+    assert.ok(video.pathname.endsWith('/packs/skins/pajamas/idle.webm'));
+    cat.send('menu');
+    const menu = Menu.shown.find(({ label }) => label === 'Outfit').submenu;
+    assert.deepEqual(menu.map(({ label, checked }) => [label, checked]), [
+      ['Auto · Follow Routine', true], ['Default', false], ['Star Pajamas', false]
+    ]);
+    menu[1].click();
+    assert.equal(readUnifiedConfig().skin, 'default');
+    assert.equal(cat.invoke('init').activeSkinId, 'default');
+    menu[2].click();
+    assert.equal(readUnifiedConfig().skin, 'pajamas');
+    assert.equal(cat.invoke('init').activeSkinId, 'pajamas');
+  `, {}, pajamasFixture);
 });

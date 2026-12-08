@@ -84,7 +84,7 @@ export function createAntigravityAdapter(character, {
       const status = readJson(quotaFile);
       const recent = now - status?.updatedAt < 15_000 ? status : null;
       const quota = freshQuota(status?.quota, status?.quotaUpdatedAt, now);
-      const { low: quotaLow } = boundQuotaTier(quota, quotaSelection);
+      const { low: quotaLow, tier: quotaTier } = boundQuotaTier(quota, quotaSelection);
       const primaryPool = quotaPool(quota, quotaSelection);
       const step = trackQuotaStep(quotaBaseline, primaryPool);
       quotaBaseline = step.baseline;
@@ -102,9 +102,10 @@ export function createAntigravityAdapter(character, {
           ambientChatter, quotaLow);
       }
       const work = isWorkPhase(state) ? state : null;
+      const recovering = isWorkRecovering(hook, now);
       if (work) lastWorkAt = now;
       return {
-        state, work, conversationId, pose: schedulePose(state, now, { work, recovering: isWorkRecovering(hook, now) }),
+        state, work, hasActiveWork: Boolean(hookWork || work), conversationId, pose: schedulePose(state, now, { work, recovering }),
         hookOneShotToken: state === hookOneShot?.state ? hookOneShot.token : undefined,
         errorUntil: hook?.errorUntil, resetUntil: recent?.resetUntil, event: hook?.event, eventId: hook?.eventId, activityAt: lastActivity,
         turnId: hookWork ? hook.turnId : undefined,
@@ -113,7 +114,7 @@ export function createAntigravityAdapter(character, {
         activityHookAt: hookWork || ['done', 'proud', 'spin', 'error'].includes(hook?.state)
           ? hook.updatedAt : undefined,
         context: showContext ? contextFor(hook, now) : null,
-        quota, primaryPool, quotaLow,
+        quota, primaryPool, quotaLow, quotaTier, recovering,
         quotaAlert: primaryPool?.fraction < 0.25 ? step.alert : undefined
       };
     }
