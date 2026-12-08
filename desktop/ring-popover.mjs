@@ -37,7 +37,7 @@ export function contextRingReadout(context, mode, language) {
   const tokens = usedPct === null ? '—' : contextTokenCount(context.usedTokens);
   return {
     primary: mode === 'tokens' ? tokens : percent,
-    secondary: mode === 'tokens' ? percent : tokens + ' · ' + t(language, 'CTX'),
+    secondary: t(language, 'CTX'),
     showOrigin: usedPct === 0,
     arc: usedPct > 0 ? Math.min(100, Math.max(3, usedPct)) : 0
   };

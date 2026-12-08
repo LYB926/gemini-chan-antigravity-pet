@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { desktopLauncherPath, desktopPidPath, desktopQuitPath, desktopRuntimeDir, readJson, writeJson } from './runtime-paths.mjs';
+import { desktopLauncherPath, desktopPidPath, desktopQuitPath, desktopRuntimeDir, readJson, runtimeDataDirectory, writeJson } from './runtime-paths.mjs';
 
 export function validHostPid(pid) {
   return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff;
@@ -29,18 +29,22 @@ export function clearDesktopRecord(path, instance) {
   }
 }
 
-export function liveDesktopInstance(path, signal = process.kill) {
+export const desktopHeartbeatIntervalMs = 2000;
+const desktopHeartbeatMaxAgeMs = 12_000;
+
+export function liveDesktopInstance(path, signal = process.kill, now = Date.now()) {
   const instance = readJson(path);
   if (!Number.isSafeInteger(instance?.pid) || instance.pid <= 0 ||
       !Number.isSafeInteger(instance.startedAt) || instance.startedAt <= 0) return null;
   try {
     signal(instance.pid, 0);
-    return instance;
   } catch (error) {
-    if (error.code === 'EPERM') return instance;
     if (error.code === 'ESRCH') clearDesktopRecord(path, instance);
-    return null;
+    if (error.code !== 'EPERM') return null;
   }
+  const { heartbeatAt, startedAt } = instance;
+  return Number.isSafeInteger(heartbeatAt) && heartbeatAt >= startedAt &&
+    heartbeatAt <= now && now - heartbeatAt <= desktopHeartbeatMaxAgeMs ? instance : null;
 }
 
 export function electronExecutable(directory, platform = process.platform) {
@@ -71,6 +75,25 @@ export function electronArgs(platform = process.platform) {
   return platform === 'linux' ? ['--ozone-platform=x11', '.'] : ['.'];
 }
 
+const desktopEnvKeys = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA',
+  'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LANGUAGE', 'TZ',
+  'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP',
+  'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
+  'DBUS_SESSION_BUS_ADDRESS', 'ANTIGRAVITY_EXECUTABLE_DATA_DIR'
+]);
+
+function desktopEnvironment(hostPid, platform) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => {
+    const name = platform === 'win32' ? key.toUpperCase() : key;
+    return desktopEnvKeys.has(name) || /^LC_[A-Z_]+$/.test(name);
+  }));
+  env.GEMINI_CHAN_DATA_DIR = runtimeDataDirectory;
+  if (validHostPid(hostPid)) env.GEMINI_CHAN_HOST_PID = String(hostPid);
+  return env;
+}
+
 export function createDesktopController(sibling, {
   launcherPath = desktopLauncherPath, pidPath = desktopPidPath, quitPath = desktopQuitPath,
   runtimeDir = desktopRuntimeDir, hostPid, signal = process.kill, launch = spawn, wait = delay, platform = process.platform
@@ -92,7 +115,7 @@ export function createDesktopController(sibling, {
     const running = Boolean(live());
     const available = running || Boolean(installation());
     const script = join(sibling, '..', 'scripts', 'setup-desktop.mjs');
-    const argument = platform === 'win32' ? '"' + script + '"' : "'" + script.replaceAll("'", "'\"'\"'") + "'";
+    const argument = platform === 'win32' ? "'" + script.replaceAll("'", "''") + "'" : "'" + script.replaceAll("'", "'\"'\"'") + "'";
     return { available, running, ...(!available && { setupCommand: 'node ' + argument }) };
   }
 
@@ -111,9 +134,7 @@ export function createDesktopController(sibling, {
       writeJson(quitPath, instance);
       for (let attempt = 0; attempt < 30; attempt++) {
         const replacement = live();
-        if (replacement && !sameDesktopInstance(replacement, instance)) return status();
-        try { signal(instance.pid, 0); }
-        catch (error) { if (error.code === 'ESRCH') return status(); }
+        if (!sameDesktopInstance(replacement, instance)) return status();
         await wait(100);
       }
     } catch {
@@ -136,11 +157,7 @@ export function createDesktopController(sibling, {
     let child;
     let exited = false;
     try {
-      const env = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
-      delete env.NODE_OPTIONS;
-      delete env.GEMINI_CHAN_HOST_PID;
-      if (validHostPid(hostPid)) env.GEMINI_CHAN_HOST_PID = String(hostPid);
+      const env = desktopEnvironment(hostPid, platform);
       child = launch(installed.executable, electronArgs(platform), {
         cwd: installed.directory, env, detached: true, stdio: 'ignore', windowsHide: true
       });

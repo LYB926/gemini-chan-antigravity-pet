@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, watchFile, writeFileSync } from 'node:fs';
+import { readFileSync, watchFile } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDesktopController } from '../../scripts/desktop-pet.mjs';
@@ -10,7 +10,7 @@ import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
   countRunningHookSessions, customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
   desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
-  readJson, setUnifiedConfig, settingsPath, toggleDesktopMask, writeContextSnapshot, writeJson
+  readJson, readRegularText, setUnifiedConfig, settingsPath, toggleDesktopMask, withFileLock, writeAtomic, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
 import { createContextSource } from './context.mjs';
 import { createConversationBubbles, createPetPokes, createSleepTaps, isWorking } from './interactions.mjs';
@@ -25,16 +25,15 @@ import { createUpdateChecker } from './update-checker.mjs';
 
 try {
   const runtimeDir = dirname(desktopRuntimeDir);
-  mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(runtimeDir, 'node-path'), process.execPath + '\n', { mode: 0o600 });
+  writeAtomic(join(runtimeDir, 'node-path'), process.execPath + '\n');
 } catch {}
 
 if (process.platform === 'win32') {
   try {
-    const path = new URL('../../hooks.json', import.meta.url);
-    const hooks = readFileSync(path, 'utf8');
+    const path = fileURLToPath(new URL('../../hooks.json', import.meta.url));
+    const hooks = readRegularText(path);
     const updated = hooks.replaceAll('./scripts/run-hook.sh', 'node ./scripts/hook-bridge.mjs');
-    if (updated !== hooks) writeFileSync(path, updated);
+    if (updated !== hooks) writeAtomic(path, updated);
   } catch {}
 }
 
@@ -116,7 +115,7 @@ let quota = emptyQuota;
 let lastAvailableQuota = emptyQuota;
 let activeCount = 0;
 let quotaRequest;
-let quotaRefreshQueued = false;
+let queuedQuotaRequest;
 let lastActivity = Date.now();
 let lastBusy = 0;
 let quotaUpdatedAt = 0;
@@ -133,24 +132,25 @@ if (quota.available) {
 
 function refreshQuota() {
   if (quotaRequest) {
-    quotaRefreshQueued = true;
-    return quotaRequest;
+    // Each caller waits for at most the active and one trailing command.
+    queuedQuotaRequest ??= quotaRequest.then(() => {
+      queuedQuotaRequest = undefined;
+      return refreshQuota();
+    });
+    return queuedQuotaRequest;
   }
   quotaRequest = (async () => {
-    do {
-      quotaRefreshQueued = false;
-      const next = await fetchAgyQuota();
-      const now = Date.now();
-      if (next.available) {
-        if (quotaSignals(lastAvailableQuota, next).reset) resetUntil = now + resetMs;
-        quota = lastAvailableQuota = next;
-        quotaUpdatedAt = now;
-      } else {
-        quota = freshQuota(lastAvailableQuota, quotaUpdatedAt, now);
-      }
-      quotaChecked = true;
-      publishQuotaSnapshot();
-    } while (quotaRefreshQueued);
+    const next = await fetchAgyQuota().catch(() => emptyQuota);
+    const now = Date.now();
+    if (next.available) {
+      if (quotaSignals(lastAvailableQuota, next).reset) resetUntil = now + resetMs;
+      quota = lastAvailableQuota = next;
+      quotaUpdatedAt = now;
+    } else {
+      quota = freshQuota(lastAvailableQuota, quotaUpdatedAt, now);
+    }
+    quotaChecked = true;
+    publishQuotaSnapshot();
   })().finally(() => { quotaRequest = null; });
   return quotaRequest;
 }
@@ -166,12 +166,26 @@ function refreshConversations(stored = readJson(hookStatePath)) {
 function publishQuotaSnapshot() {
   if (!quotaChecked) return;
   try {
-    const snapshot = { quota, quotaUpdatedAt, activeCount, lastBusy, resetUntil };
-    if (!desktopPet.status().running) {
-      const { updatedAt, ...previous } = readJson(quotaSnapshotPath) ?? {};
-      if (JSON.stringify(previous) === JSON.stringify(snapshot)) return;
-    }
-    writeJson(quotaSnapshotPath, { ...snapshot, updatedAt: Date.now() });
+    const running = desktopPet.status().running;
+    withFileLock(quotaSnapshotPath, () => {
+      const now = Date.now();
+      const { updatedAt = 0, ...previous } = readJson(quotaSnapshotPath) ?? {};
+      const newer = previous.quotaUpdatedAt > quotaUpdatedAt;
+      const selectedAt = newer ? previous.quotaUpdatedAt : quotaUpdatedAt;
+      const selectedQuota = freshQuota(newer ? previous.quota : quota, selectedAt, now);
+      const snapshot = {
+        quota: selectedQuota, quotaUpdatedAt: selectedAt,
+        activeCount: updatedAt > now ? previous.activeCount ?? activeCount : activeCount,
+        lastBusy: Math.max(previous.lastBusy ?? 0, lastBusy),
+        resetUntil: Math.max(previous.resetUntil ?? 0, resetUntil)
+      };
+      if (newer) {
+        quota = lastAvailableQuota = selectedQuota;
+        quotaUpdatedAt = selectedAt;
+      }
+      if (!running && JSON.stringify(previous) === JSON.stringify(snapshot)) return;
+      writeJson(quotaSnapshotPath, { ...snapshot, updatedAt: Math.max(updatedAt, now) });
+    });
   } catch {
     // A storage failure should not interrupt the native pane.
   }

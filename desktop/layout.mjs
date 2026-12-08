@@ -1,6 +1,9 @@
 export const sidebarWidth = 250;
 export const baseSize = { width: 640, height: 320 };
 const stageWidth = 380;
+export const ringRadius = 26;
+// Stable resting silhouette measured from the bundled idle WebM in the 380px stage.
+const petEdges = [114, 270];
 
 export function desktopWindowSize(preferredScale, workArea) {
   const scale = Math.min(preferredScale, workArea.width / baseSize.width, workArea.height / baseSize.height);
@@ -38,21 +41,23 @@ export function characterHitRegions({ x, y, width, height }, hasVideo = false) {
 }
 
 // Matches the centered stage, bubble column and meters.
-function desktopFootprint(side, { showPet, showQuotaRing, showContextRing, edgeInset = 0 }) {
+function desktopFootprint(side, { showPet, showQuotaRing, showContextRing, edgeInset = 0, contourEdges = false }) {
   const inset = Number.isInteger(edgeInset) && edgeInset > 0 ? edgeInset : 0;
   const stageLeft = (baseSize.width - stageWidth + sidebarWidth) / 2;
-  const petLeft = stageLeft;
-  const petRight = stageLeft + stageWidth;
+  const petLeft = stageLeft + (contourEdges ? petEdges[0] : 0);
+  const petRight = stageLeft + (contourEdges ? petEdges[1] : stageWidth);
   const ringCount = Number(showQuotaRing) + Number(showContextRing);
   const ringRight = stageLeft - 4 + (showPet ? 0 : 52);
   const ringLeft = ringRight - ringCount * 52 - (ringCount === 2 ? 8 : 0);
   const left = (ringCount ? ringLeft : petLeft) - inset;
   const right = (showPet ? petRight : ringRight) + inset;
-  const anchor = showPet ? (petLeft + petRight) / 2 : (ringLeft + ringRight) / 2;
+  const anchor = showPet ? stageLeft + stageWidth / 2 : (ringLeft + ringRight) / 2;
   const top = showPet ? 24 : baseSize.height - 80;
   const bottom = baseSize.height - (showPet ? 10 : 28);
   if (side === 'left') return { left, right, anchor, top, bottom };
-  return { left: baseSize.width - right, right: baseSize.width - left,
+  const contourOffset = contourEdges && showPet ? petEdges[0] + petEdges[1] - stageWidth : 0;
+  return { left: baseSize.width - right + contourOffset,
+    right: baseSize.width - left + (ringCount ? 0 : contourOffset),
     anchor: baseSize.width - anchor, top, bottom };
 }
 
@@ -64,8 +69,8 @@ export function desktopAnchorPoint(position, side, scale, config) {
 export function petNearHorizontalEdge(position, side, scale, config, workArea) {
   if (!config.showPet) return false;
   const { x } = desktopAnchorPoint(position, side, scale, config);
-  const halfWidth = stageWidth * scale / 2;
-  return x - halfWidth - workArea.x <= 48;
+  const footprint = desktopFootprint(side, { ...config, edgeInset: 0 });
+  return x + (footprint.left - footprint.anchor) * scale - workArea.x <= 48;
 }
 
 export function placeDesktopWindow(target, workArea, config, fromSide = config.side, fromScale) {
@@ -76,7 +81,7 @@ export function placeDesktopWindow(target, workArea, config, fromSide = config.s
   const original = desktopFootprint(fromSide, config);
   const anchor = target ? target.x + original.anchor * (fromScale ?? scale)
     : rightEdge - width - 18 + original.anchor * scale;
-  const petHalfWidth = (config.showPet ? stageWidth : original.right - original.left) * scale / 2;
+  const petHalfWidth = (config.showPet && !config.contourEdges ? stageWidth : original.right - original.left) * scale / 2;
   const nearLeft = anchor - petHalfWidth - workArea.x < distanceToEdge;
   const nearRight = rightEdge - anchor - petHalfWidth < distanceToEdge;
   const side = nearLeft && nearRight ? (anchor < workArea.x + workArea.width / 2 ? 'right' : 'left')
@@ -103,23 +108,21 @@ export function visibleDesktopElements(config, ringsRevealed, overlayHidden = fa
 export function dockedRingPoint(kind, characterBounds, side, scale, config) {
   const quota = kind === 'quota';
   const otherEnabled = quota ? config.showContextRing : config.showQuotaRing;
-  const center = 291 - (!quota && otherEnabled ? 62 : 0) - (config.showPet ? 0 : 14);
+  const center = 291 - (!quota && otherEnabled ? 60 : 0) - (config.showPet ? 0 : 14);
   return {
     x: Math.round(characterBounds.x + (side === 'left' ? center : baseSize.width - center) * scale),
     y: Math.round(characterBounds.y + 266 * scale)
   };
 }
 
-const ringRadius = { quota: 26, context: 28 };
 const ringWindowSize = { width: 340, height: 424 };
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
-export function placeRingWindow(kind, target, workArea, preferredScale, edgeInset) {
+export function placeRingWindow(target, workArea, preferredScale, edgeInset) {
   const scale = Math.min(preferredScale, workArea.width / ringWindowSize.width, workArea.height / ringWindowSize.height);
   const width = Math.round(ringWindowSize.width * scale);
   const height = Math.round(ringWindowSize.height * scale);
-  const radius = ringRadius[kind];
-  const pad = Math.ceil((radius + 10) * scale);
+  const pad = Math.ceil((ringRadius + 10) * scale);
   const inset = Math.min(Math.round(edgeInset * scale), Math.floor(workArea.width / 2) - pad);
   const center = {
     x: clamp(target.x, workArea.x + pad + inset, workArea.x + workArea.width - pad - inset),
@@ -136,13 +139,13 @@ export function placeRingWindow(kind, target, workArea, preferredScale, edgeInse
 // Only separate rings when clamping introduced the collision. The caller
 // keeps the requested positions, so reconnecting a display restores them.
 export function placeRingPair(quota, context, preferredScale, edgeInset) {
-  const place = ({ kind, target, workArea }, point = target) =>
-    placeRingWindow(kind, point, workArea, preferredScale, edgeInset);
+  const place = ({ target, workArea }, point = target) =>
+    placeRingWindow(point, workArea, preferredScale, edgeInset);
   const placements = [place(quota), place(context)];
   const [first, second] = placements;
   if (quota.displayId !== context.displayId) return placements;
 
-  const spacing = Math.ceil(ringRadius.quota * first.scale + ringRadius.context * second.scale +
+  const spacing = Math.ceil(ringRadius * (first.scale + second.scale) +
     6 * Math.min(first.scale, second.scale));
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   if (distance(first.center, second.center) >= spacing) return placements;

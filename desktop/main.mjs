@@ -6,7 +6,7 @@ import {
   desktopMask, desktopPidPath, desktopPositionKeys, desktopQuitPath, desktopScales, desktopToyPath,
   unifiedConfigPath, readJson, readUnifiedConfig, resetDesktopPositions, setUnifiedConfig, watchUnifiedConfig, writeJson
 } from '../scripts/runtime-paths.mjs';
-import { clearDesktopRecord, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { clearDesktopRecord, desktopHeartbeatIntervalMs, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { createCompactionTracker } from '../scripts/context-engine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
 import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
@@ -18,7 +18,7 @@ import { baseSize, desktopAnchorPoint, dockedRingPoint, petNearHorizontalEdge, p
   placeRingPair, placeRingWindow, sidebarWidth, visibleDesktopElements } from './layout.mjs';
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
-import { formatQuotaReport } from './quota.mjs';
+import { formatQuotaAlert, formatQuotaReport } from './quota.mjs';
 import { createConversationBubbles, createPetPokes, createSleepTaps, createToyPlay, isWorking } from '../sidecars/gemini_chan/interactions.mjs';
 import { bubbleDurationMs, minDisplayMs } from './quote-throttle.mjs';
 import { actionLabel, languages, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
@@ -109,6 +109,9 @@ async function start() {
   let trayMenuKey;
   let updateTimer;
   let dockHideTimer;
+  let heartbeatTimer;
+  let quitTimer;
+  let desktopPublished = false;
   let lastDockShow = -Infinity;
   const instance = { pid: process.pid, startedAt: Date.now() };
   let exiting = false;
@@ -129,14 +132,14 @@ async function start() {
     });
     const page = window.webContents;
     const input = createOverlayInput(window, inputShape);
-    const overlay = { kind, window, page, input, reloadAttempts: 0 };
+    const overlay = { kind, window, page, input, loading: true, reloadAttempts: 0 };
     overlays.set(kind, overlay);
     page.on('will-navigate', event => event.preventDefault());
     page.setWindowOpenHandler(() => ({ action: 'deny' }));
     page.on('render-process-gone', (_event, details) => {
       log('render-process-gone', { kind, ...details });
       overlay.rejectLoad?.(new Error('Renderer exited during load'));
-      if (windowsReady && !exiting && !overlay.recovering && !overlay.failed) void recoverOverlay(overlay);
+      if (windowsReady && !exiting && !overlay.loading && !overlay.failed) void loadWindow(overlay, true);
     });
     page.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
       log('did-fail-load', { kind, code, description, url, isMainFrame });
@@ -151,7 +154,7 @@ async function start() {
     window.on('close', event => {
       if (exiting) return;
       event.preventDefault();
-      if (window.isVisible()) toggleVisibility();
+      if (window.isVisible()) hideElement(kind);
     });
     window.on('show', () => {
       input.invalidate();
@@ -178,14 +181,22 @@ async function start() {
     }
   }
 
-  async function recoverOverlay(overlay) {
+  async function loadWindow(overlay, recovering = false) {
     const { kind, window, page, input } = overlay;
-    overlay.recovering = true;
-    input.setRegions([]);
-    if (drag?.overlay === overlay) endDrag();
-    input.poll();
-    window.hide();
+    overlay.loading = true;
+    if (recovering) {
+      input.setRegions([]);
+      if (drag?.overlay === overlay) endDrag();
+      input.poll();
+      window.hide();
+    }
     try {
+      if (!recovering) {
+        try {
+          await loadOverlay(overlay);
+          if (!page.isCrashed()) return;
+        } catch (error) { log('Could not load desktop renderer', { kind, error }); }
+      }
       while (!exiting && !window.isDestroyed() && overlay.reloadAttempts < 2) {
         overlay.reloadAttempts++;
         try {
@@ -195,9 +206,33 @@ async function start() {
       }
       overlay.failed = true;
     } finally {
-      overlay.recovering = false;
+      overlay.loading = false;
+      if (!exiting && !overlay.failed && !page.isCrashed() && !window.isDestroyed()) {
+        page.setZoomFactor(overlay.scale);
+        page.send('pet:update', stateFor(kind));
+        if (overlay.ring) page.send('pet:ring-layout', overlay.ring);
+        page.send('pet:measure');
+      }
       syncVisibility();
     }
+  }
+
+  function publishDesktopStatus() {
+    if (desktopPublished) return;
+    desktopPublished = true;
+    const heartbeat = () => {
+      try { writeJson(desktopPidPath, { ...instance, heartbeatAt: Date.now() }); }
+      catch (error) { log('Could not publish desktop pet status', error); }
+    };
+    heartbeat();
+    heartbeatTimer = setInterval(heartbeat, desktopHeartbeatIntervalMs).unref();
+    quitTimer = setInterval(() => {
+      if (sameDesktopInstance(readJson(desktopQuitPath), instance)) app.quit();
+    }, 200).unref();
+    process.once('exit', () => {
+      clearDesktopRecord(desktopPidPath, instance);
+      clearDesktopRecord(desktopQuitPath, instance);
+    });
   }
 
   function syncWindowLevel(target) {
@@ -264,26 +299,26 @@ async function start() {
     if (overlay.scale !== scale) {
       page.setZoomFactor(scale);
       overlay.scale = scale;
-      if (!page.isCrashed()) page.send('pet:measure');
+      if (!overlay.loading && !page.isCrashed()) page.send('pet:measure');
     }
     input.poll(screen.getCursorScreenPoint());
     return actual;
   }
 
-  function placeRing(kind, target, display, placement = placeRingWindow(kind, target, display.workArea,
+  function placeRing(kind, target, display, placement = placeRingWindow(target, display.workArea,
     presentation.scale, presentation.edgeInset)) {
     const overlay = overlays.get(kind);
     const { bounds, center, scale, ring } = placement;
     const actual = placeOverlay(overlay, bounds, scale, display);
     overlay.center = center;
     overlay.ring = { x: ring.x + (bounds.x - actual.x) / scale, y: ring.y + (bounds.y - actual.y) / scale };
-    if (!overlay.page.isCrashed()) overlay.page.send('pet:ring-layout', overlay.ring);
+    if (!overlay.loading && !overlay.page.isCrashed()) overlay.page.send('pet:ring-layout', overlay.ring);
   }
 
   function place(target = presentation.characterPosition, display, dragging = false) {
     const petDisplay = display ?? (target ? screen.getDisplayNearestPoint(target) : screen.getPrimaryDisplay());
     const workArea = petDisplay.workArea;
-    const config = { ...presentation, showPet: true, showQuotaRing: false, showContextRing: false };
+    const config = { ...presentation, showPet: true, showQuotaRing: false, showContextRing: false, contourEdges: true };
     // A saved point is the stage anchor in screen DIPs. Convert it using the
     // destination zoom so changing size or display does not shift the anchor.
     const { scale } = placeDesktopWindow(null, workArea, config);
@@ -321,12 +356,13 @@ async function start() {
       return;
     }
     for (const [kind, overlay] of overlays) {
-      const { window, page, input, recovering, failed } = overlay;
-      if (recovering || failed || window.isDestroyed() || page.isCrashed()) continue;
+      const { window, page, input, loading, failed } = overlay;
+      if (loading || failed || window.isDestroyed() || page.isCrashed()) continue;
       const show = visible[kind] && !overlayHidden;
       if (show && !window.isVisible()) {
         input.poll(screen.getCursorScreenPoint());
         window.showInactive();
+        publishDesktopStatus();
       } else if (!show && window.isVisible()) {
         page.send('pet:dismiss-report');
         window.hide();
@@ -496,7 +532,7 @@ async function start() {
     if (!current || Object.keys(next).some(key => current[key] !== next[key])) {
       current = next;
       for (const overlay of overlays.values()) {
-        if (!overlay.page.isCrashed()) overlay.page.send('pet:update', stateFor(overlay.kind));
+        if (!overlay.loading && !overlay.page.isCrashed()) overlay.page.send('pet:update', stateFor(overlay.kind));
       }
     }
     const completion = completionCue(snapshot.state, snapshot.state === 'reset_hype'
@@ -506,7 +542,7 @@ async function start() {
     if (window.isVisible()) {
       const feeding = id === 'eat_tokens' && next.playbackToken !== undefined;
       const announcement = conversationBubbles(visibleConversation).nextEvent({
-        ...snapshot, idleEligible: !drag?.character && !toy.kind && !playback.selected && normal !== 'petting'
+        ...snapshot, quotaAlert: formatQuotaAlert(language, snapshot.quotaAlert), idleEligible: !drag?.character && !toy.kind && !playback.selected && normal !== 'petting'
       }, now, settings.quietBubbles, {
         enabled: next.showPet && next.showBubble,
         ready: !feeding && !poke?.token && !interactive && now >= quoteReadyAt
@@ -586,7 +622,15 @@ async function start() {
     update({ forceConfig: true });
   }
 
-  function buildMenu() {
+  const hideSettings = {
+    character: ['Hide Gemini-chan', 'showPet'], quota: ['Hide Quota Ring', 'showQuotaRing'],
+    context: ['Hide Context Ring', 'showContextRing']
+  };
+  function hideElement(kind) {
+    changePresentation(hideSettings[kind][1], false);
+  }
+
+  function buildMenu(kind) {
     const prefs = readUnifiedConfig();
     const selected = playback.selected;
     const { language } = prefs;
@@ -596,6 +640,7 @@ async function start() {
       click: item => changePresentation(setting, item.checked)
     });
     return Menu.buildFromTemplate([
+      ...(kind ? [{ label: label(hideSettings[kind][0]), click: () => hideElement(kind) }, { type: 'separator' }] : []),
       { label: label(source.followLabel), type: 'checkbox', checked: selected === null,
         click: () => selectAction(null) },
       { label: label('Lock Selected Action'), type: 'checkbox', checked: settings.lockAction,
@@ -662,7 +707,7 @@ async function start() {
       { label: label(overlayHidden ? 'Show Desktop Window' : 'Hide Desktop Window'),
         accelerator: visibilityShortcut, click: toggleVisibility },
       { type: 'separator' },
-      { label: label('Quit'), click: () => app.quit() }
+      { label: label('Close All Desktop Windows'), click: () => app.quit() }
     ]);
   }
 
@@ -797,10 +842,18 @@ async function start() {
     try { source.refreshQuotas(); }
     catch (error) { log('Could not request quota refresh', error); }
   }, 'quota');
+  let lastReport;
+  listen('pet:report-open', overlay => {
+    if (overlay.kind === 'character' || !overlay.window.isVisible()) return;
+    if (lastReport && lastReport !== overlay && !lastReport.page.isCrashed()) {
+      lastReport.page.send('pet:dismiss-report');
+    }
+    lastReport = overlay;
+  }, null);
   let contextMenu;
-  listen('pet:menu', ({ window }) => {
+  listen('pet:menu', ({ window, kind }) => {
     if (window.isDestroyed() || contextMenu) return;
-    contextMenu = buildMenu();
+    contextMenu = buildMenu(kind);
     try { popupOverlayMenu(contextMenu, window, () => { contextMenu = undefined; }); }
     catch (error) { log('Could not open desktop menu', error); }
   }, null);
@@ -843,6 +896,8 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
     clearTimeout(dockHideTimer);
+    clearInterval(heartbeatTimer);
+    clearInterval(quitTimer);
     stopWatchdog?.();
     inputShape?.close();
   });
@@ -878,7 +933,6 @@ async function start() {
     tray.on('right-click', popup);
   }
 
-  await Promise.all([...overlays.values()].map(loadOverlay));
   place();
   windowsReady = true;
   log('Desktop pet started', { platform: process.platform, scale: windowScale, position });
@@ -903,18 +957,5 @@ async function start() {
     log('Could not register desktop pet shortcut', error);
   }
 
-  try {
-    writeJson(desktopPidPath, instance);
-    const quitTimer = setInterval(() => {
-      if (sameDesktopInstance(readJson(desktopQuitPath), instance)) app.quit();
-    }, 200).unref();
-    const cleanup = () => {
-      clearInterval(quitTimer);
-      clearDesktopRecord(desktopPidPath, instance);
-      clearDesktopRecord(desktopQuitPath, instance);
-    };
-    process.once('exit', cleanup);
-  } catch (error) {
-    log('Could not publish desktop pet status', error);
-  }
+  for (const overlay of overlays.values()) void loadWindow(overlay);
 }

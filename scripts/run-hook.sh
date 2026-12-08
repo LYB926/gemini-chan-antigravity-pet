@@ -1,7 +1,10 @@
 #!/bin/sh
 # Antigravity may start with a minimal GUI PATH.
 script_dir=${0%/*}
-runtime=${GEMINI_CHAN_DATA_DIR:-"${HOME:-}/.antigravity-gemini-chan"}
+case "${GEMINI_CHAN_DATA_DIR:-}" in
+  /*) runtime=$GEMINI_CHAN_DATA_DIR ;;
+  *) runtime="${HOME:-}/.antigravity-gemini-chan" ;;
+esac
 
 run_node() {
   case "$1" in /*) ;; *) return ;; esac

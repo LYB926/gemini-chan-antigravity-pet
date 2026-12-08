@@ -1,6 +1,6 @@
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, watchFile, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, watchFile, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, parse, sep } from 'node:path';
 import { languages, normalizeLanguage } from '../sidecars/gemini_chan/i18n.mjs';
 import { isQuotaSelection } from '../sidecars/gemini_chan/quota.mjs';
 import { leasedWork } from './pose-scheduler.mjs';
@@ -8,7 +8,14 @@ import { desktopAnchorPoint } from '../desktop/layout.mjs';
 
 // Use the same home-relative path in both processes. Plugin hooks and sidecars
 // receive different environment variables from the host.
-const runtime = process.env.GEMINI_CHAN_DATA_DIR || join(homedir(), '.antigravity-gemini-chan');
+export function resolveRuntimeDirectory(value = process.env.GEMINI_CHAN_DATA_DIR, home = homedir()) {
+  const absolute = typeof value === 'string' && isAbsolute(value) &&
+    (sep !== '\\' || parse(value).root.length > 1);
+  return absolute ? normalize(value) : join(home, '.antigravity-gemini-chan');
+}
+
+export const runtimeDataDirectory = resolveRuntimeDirectory();
+const runtime = runtimeDataDirectory;
 export const hookStatePath = join(runtime, 'state.json');
 export const settingsPath = join(runtime, 'settings.json');
 export const quotaSelectionPath = join(runtime, 'quota-selection.json');
@@ -191,10 +198,12 @@ function reclaimLock(lock) {
   try {
     const owner = statSync(lock);
     const [pid, writtenAt] = readFileSync(lock, 'utf8').split(':').map(Number);
-    let stale = Date.now() - (writtenAt > 0 ? writtenAt : owner.mtimeMs) > 2000;
-    if (!stale && Number.isSafeInteger(pid) && pid > 0) {
+    let stale = false;
+    if (Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff) {
       try { process.kill(pid, 0); }
       catch (error) { stale = error.code === 'ESRCH'; }
+    } else {
+      stale = Date.now() - (Number.isFinite(writtenAt) && writtenAt > 0 ? writtenAt : owner.mtimeMs) > 2000;
     }
     if (stale && sameLock(lock, owner)) unlinkSync(lock);
   } catch (error) {
@@ -394,20 +403,22 @@ export function reportVisibleConversation(report, path = activeConversationPath,
   if (!(isConversationId(conversationId) || (conversationId === null && explicitEmpty === true)) ||
       !Number.isFinite(activatedAt) || activatedAt <= 0) return false;
 
-  const current = readJson(path);
-  // Client activation order is compared only within a live lease. Lease
-  // freshness itself always uses the server clock, including after sleep.
-  if (hasFreshLease(current, now) && (activatedAt < current.activatedAt ||
-      (activatedAt === current.activatedAt && conversationId !== current.conversationId))) return false;
-  const host = typeof appDataDir === 'string' && isAbsolute(appDataDir) ? appDataDir : current?.appDataDir;
-  // UI state polls faster than the existing foreground lease needs renewal.
-  if (current?.activatedAt === activatedAt && current.conversationId === conversationId &&
-      current.appDataDir === host && now >= current.updatedAt && now - current.updatedAt < 750) return true;
-  writeJson(path, {
-    conversationId, ...(conversationId === null && { explicitEmpty: true }),
-    ...(host && { appDataDir: host }), activatedAt, updatedAt: now
+  return withFileLock(path, () => {
+    const current = readJson(path);
+    // Client activation order is compared only within a live lease. Lease
+    // freshness itself always uses the server clock, including after sleep.
+    if (hasFreshLease(current, now) && (activatedAt < current.activatedAt ||
+        (activatedAt === current.activatedAt && conversationId !== current.conversationId))) return false;
+    const host = typeof appDataDir === 'string' && isAbsolute(appDataDir) ? appDataDir : current?.appDataDir;
+    // UI state polls faster than the existing foreground lease needs renewal.
+    if (current?.activatedAt === activatedAt && current.conversationId === conversationId &&
+        current.appDataDir === host && now >= current.updatedAt && now - current.updatedAt < 750) return true;
+    writeJson(path, {
+      conversationId, ...(conversationId === null && { explicitEmpty: true }),
+      ...(host && { appDataDir: host }), activatedAt, updatedAt: now
+    });
+    return true;
   });
-  return true;
 }
 
 export function readContextSnapshot(path = contextSnapshotPath, now = Date.now()) {
@@ -422,14 +433,35 @@ export function writeContextSnapshot({ context, appDataDir, activity }, path = c
 
 let writeSequence = 0;
 
-export function writeJson(path, value) {
+export function readRegularText(path) {
+  const entry = lstatSync(path);
+  if (!entry.isFile()) throw new Error('Expected a regular file');
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino) {
+      throw new Error('File changed while opening');
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function writeAtomic(path, value) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = path + '.' + process.pid + '.' + Date.now() + '.' + writeSequence++ + '.tmp';
-  writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+  const fd = openSync(temporary, 'wx', 0o600);
   try {
+    try { writeFileSync(fd, value); }
+    finally { closeSync(fd); }
     renameSync(temporary, path);
   } finally {
     // A successful rename already removed the temporary filename.
     try { unlinkSync(temporary); } catch {}
   }
+}
+
+export function writeJson(path, value) {
+  writeAtomic(path, JSON.stringify(value));
 }

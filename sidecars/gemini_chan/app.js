@@ -54,10 +54,10 @@ let updateFeedback;
 let lastQuota;
 let quotaInteractive;
 
-async function request(path, body) {
+async function request(path, body, signal) {
   const fetcher = window.sidecar?.fetch?.bind(window.sidecar) || window.fetch.bind(window);
   return fetcher(path, body === undefined ? {} : {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
@@ -85,9 +85,9 @@ function conversationDetails(id) {
   return id === undefined ? {} : { conversationId: id };
 }
 
-async function json(path, body) {
+async function json(path, body, signal) {
   const response = await request(path, body === undefined ? undefined
-    : { ...conversationDetails(currentConversationId()), ...body });
+    : { ...conversationDetails(currentConversationId()), ...body }, signal);
   if (!response.ok) throw new Error('Request failed');
   return response.json();
 }
@@ -725,12 +725,30 @@ async function poll() {
 let revisionOfData = 0;
 let connectionFailed = false;
 
+async function quotaMutation(path, body) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const deadline = new Promise((_resolve, reject) => {
+      // An active plus one trailing refresh can each try both bounded CLI commands.
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('Quota refresh timed out'));
+      }, 125_000);
+    });
+    return await Promise.race([json(path, body, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function update(path, body, failure = 'Gemini-chan could not save the change.') {
   pending++;
   revisionOfData++;
   mutations = mutations.then(async () => {
     try {
-      render(await json(path, typeof body === 'function' ? body() : body));
+      const payload = typeof body === 'function' ? body() : body;
+      render(await (path === '/api/quota/refresh' ? quotaMutation(path, payload) : json(path, payload)));
       showNotice('');
     } catch {
       showNotice(failure);

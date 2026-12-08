@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('pet', {
   setHitRegions: rects => ipcRenderer.send('pet:hit-regions', rects),
   toyNear: manual => ipcRenderer.send('pet:toy-near', manual),
   putToyAway: () => ipcRenderer.send('pet:toy-away'),
+  openReport: () => ipcRenderer.send('pet:report-open'),
   reportQuota: () => ipcRenderer.send('pet:report-quota'),
   oneShotEnded: token => ipcRenderer.send('pet:one-shot-ended', token),
   headpat: () => ipcRenderer.send('pet:headpat'),

@@ -3,7 +3,7 @@ import { bindRingPopover, contextRingReadout } from './ring-popover.mjs';
 import { actionPlaybackRate, createVideoSlots } from './action-playback.mjs';
 import { createToyRenderer } from './toy-renderer.mjs';
 import { measureVisibleHitRegions } from './hit-test.mjs';
-import { characterHitRegions, ringReportPlacement } from './layout.mjs';
+import { characterHitRegions, ringRadius, ringReportPlacement } from './layout.mjs';
 import { bubbleRemaining, createQuoteThrottle } from './quote-throttle.mjs';
 import { contextTooltip, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
 import { createSoundPlayer } from '../sidecars/gemini_chan/sfx.mjs';
@@ -48,6 +48,11 @@ const contextValue = contextRing.querySelector('.context-value');
 const contextSecondary = contextRing.querySelector('small');
 const contextOrigin = contextRing.querySelector('.context-origin');
 const contextTip = contextRing.querySelector('.context-tip');
+const contextTipSummary = contextTip.querySelector('.context-tip-summary');
+const contextTipBar = contextTip.querySelector('.context-bar');
+const contextTipBuckets = contextTip.querySelector('.context-buckets');
+const contextTipCache = contextTip.querySelector('.context-tip-cache');
+let contextTipKey;
 const toy = document.getElementById('toy');
 const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
 const motion = {
@@ -143,8 +148,17 @@ function renderContextRing(visible, context, mode) {
   contextRing.toggleAttribute('data-has-usage', arc > 0);
   contextProgress.style.strokeDasharray = `${arc} ${100 - arc}`;
   contextRing.dataset.tone = context?.tone ?? 'cool';
-  contextTip.textContent = contextTooltip(state.language, context);
-  contextRing.setAttribute('aria-label', contextTip.textContent + ' · ' + label('Toggle context details'));
+  const key = JSON.stringify([state.language, context?.etag ?? context]);
+  if (key !== contextTipKey) {
+    contextTipKey = key;
+    const { usedPct, tokens, percent } = contextReadouts(context);
+    const known = usedPct !== null;
+    contextTipSummary.textContent = known ? `${tokens} (${percent})` : label('Context: unavailable');
+    contextTipCache.textContent = known ? label('Cache {percent}%', { percent: Math.round(context.cacheHitRate ?? 0) }) : '';
+    contextTipBar.hidden = contextTipBuckets.hidden = contextTipCache.hidden = !known;
+    if (known) renderContextBreakdown(document, contextTipBar, contextTipBuckets, context, label);
+    contextRing.setAttribute('aria-label', contextTooltip(state.language, context) + ' · ' + label('Toggle context details'));
+  }
 }
 
 function loadFrames(action, token) {
@@ -268,8 +282,7 @@ function syncAnimation() {
 
 function positionReport() {
   if (!ringCenter || report.hidden) return;
-  const radius = role === 'quota' ? 26 : 28;
-  const { x, y, maxHeight } = ringReportPlacement(ringCenter, radius,
+  const { x, y, maxHeight } = ringReportPlacement(ringCenter, ringRadius,
     { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight },
     { width: report.offsetWidth, height: report.scrollHeight + (report.offsetHeight - report.clientHeight) });
   report.style.left = x + 'px';
@@ -283,13 +296,14 @@ function positionRing(center) {
   ringCenter = center;
   document.body.style.setProperty('--ring-x', center.x + 'px');
   document.body.style.setProperty('--ring-y', center.y + 'px');
-  document.body.toggleAttribute('data-tip-below', center.y < 78);
+  document.body.toggleAttribute('data-tip-below', center.y < 150);
   positionReport();
   measureHitRegions();
 }
 
 function renderReport(kind) {
   const reportWasHidden = report.hidden;
+  if (kind && reportWasHidden) api.openReport();
   const wasQuota = report.hasAttribute('data-quota-report');
   report.hidden = !kind;
   report.toggleAttribute('data-quota-report', kind === 'quota');

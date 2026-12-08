@@ -2,10 +2,34 @@ import { execFile } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse } from 'node:path';
-import { promisify } from 'node:util';
 import { emptyQuota, parseQuota } from './quota.mjs';
 
-const execFileAsync = promisify(execFile);
+// execFile's own timeout sends one signal. A child can catch it or leave its
+// output pipes open, so enforce a second deadline independently of its callback.
+function execFileWithDeadline(command, args, { timeout, ...options }) {
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    let forceTimer;
+    const timeoutError = Object.assign(new Error('Quota command timed out'), { killed: true, code: 'ETIMEDOUT' });
+    const child = execFile(command, args, options, (error, stdout) => {
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      if (expired) reject(timeoutError);
+      else if (error) reject(error);
+      else resolve({ stdout });
+    });
+    const timer = setTimeout(() => {
+      expired = true;
+      try { child.kill('SIGTERM'); } catch {}
+      forceTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(timeoutError);
+      }, 250);
+    }, timeout);
+  });
+}
 
 const childEnvKeys = new Set([
   'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH',
@@ -56,7 +80,7 @@ export function resolveAgyExecutable({
 }
 
 export async function fetchAgyQuota({
-  executable, runFile = execFileAsync, timeoutMs, env = process.env, home = homedir(), platform = process.platform
+  executable, runFile = execFileWithDeadline, timeoutMs, env = process.env, home = homedir(), platform = process.platform
 } = {}) {
   const command = executable ?? resolveAgyExecutable({ env, home, platform });
   if (!isAbsolutePath(command)) return emptyQuota;
