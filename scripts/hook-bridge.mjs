@@ -82,6 +82,7 @@ function nextState(payload, previous, now) {
     }
     case 'Stop': {
       if (old?.event === 'Stop' && now - old.updatedAt < doneMs) return null;
+      state.lastStopEvent = { id: eventId, at: now, conversationId };
       if (failed(payload) || /ERROR|CANCEL|FAIL|^MAX_|TERMINAL_CUSTOM_HOOK/.test(stopReason)) {
         record('error');
         return { ...state, turnId: null, recoveryUntil: null, state: 'error', resumeState: 'idle', errorUntil: now + errorMs, errorTool: relevantTool };

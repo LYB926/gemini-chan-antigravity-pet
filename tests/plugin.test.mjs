@@ -1706,7 +1706,15 @@ test('quota rejects non-usage payloads, failed CLI statuses, disabled-only group
 test('sidecar hydrates cached quota, retains fresh readings on transient CLI failure, queues trailing refreshes, and refreshes on Stop hooks', t => {
   runSidecarTest(t, `
     const { setTimeout: delay } = await import('node:timers/promises');
-    const { hookStatePath, quotaSnapshotPath, updateHookState } = await import('./scripts/runtime-paths.mjs');
+    const { spawnSync } = await import('node:child_process');
+    const { hookStatePath, quotaSnapshotPath } = await import('./scripts/runtime-paths.mjs');
+    function hook(hookEventName, conversationId, fields = {}) {
+      const result = spawnSync(process.execPath, ['scripts/hook-bridge.mjs'], {
+        input: JSON.stringify({ hookEventName, conversationId, ...fields }), encoding: 'utf8'
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return readJson(hookStatePath);
+    }
     const { quotaSnapshotMaxAgeMs } = await import('./sidecars/gemini_chan/quota.mjs');
     const state = routes.get('GET /api/state');
     const refresh = routes.get('POST /api/quota/refresh');
@@ -1746,18 +1754,35 @@ test('sidecar hydrates cached quota, retains fresh readings on transient CLI fai
     assert.equal(afterTrailing.state, 'reset_hype');
     assert.equal(readJson(quotaSnapshotPath).quota.windows.gemini5h.fraction, 0.96);
 
-    // Stop hook write triggers exactly one background quota refresh
     globalThis.mockQuota = async () => {
       globalThis.quotaCalls++;
       return { available: true, windows: { gemini5h: { fraction: 0.88, resetTime: null } } };
     };
-    updateHookState('chat-1', () => ({
-      conversationId: 'chat-1', event: 'Stop', eventId: 'stop-evt-2', state: 'done', updatedAt: Date.now(),
-      bubbleEvents: [{ id: 'done', eventId: 'stop-evt-2', until: Date.now() + 6000 }]
-    }), Date.now());
+    const error = hook('PostToolUse', 'chat-1', { exitCode: 1 });
+    assert.equal(error.sessions['chat-1'].state, 'error');
+    assert.equal(error.lastStopEvent.id, 'seeded-stop');
+    await delay(650);
+    assert.equal(globalThis.quotaCalls, 5);
+
+    const stopped = hook('Stop', 'chat-1', { terminationReason: 'ERROR' });
+    assert.equal(stopped.sessions['chat-1'].state, 'error');
+    assert.equal(stopped.lastStopEvent.conversationId, 'chat-1');
+    assert.equal(stopped.lastStopEvent.id, stopped.sessions['chat-1'].eventId);
+    assert.equal(stopped.lastStopEvent.at, stopped.sessions['chat-1'].updatedAt);
+    const switched = hook('PreInvocation', 'chat-2');
+    assert.equal(switched.latestConversationId, 'chat-2');
+    assert.deepEqual(switched.lastStopEvent, stopped.lastStopEvent);
     await delay(650);
     assert.equal(globalThis.quotaCalls, 6);
     assert.equal(state().quota.groups[0].rows[1].percentage, '88%');
+
+    hook('PreToolUse', 'chat-2');
+    await delay(650);
+    assert.equal(globalThis.quotaCalls, 6);
+    const nextStop = hook('Stop', 'chat-2');
+    assert.notEqual(nextStop.lastStopEvent.id, stopped.lastStopEvent.id);
+    await delay(650);
+    assert.equal(globalThis.quotaCalls, 7);
   `, {
     controlledClock: true,
     beforeImport: `
@@ -1769,6 +1794,7 @@ test('sidecar hydrates cached quota, retains fresh readings on transient CLI fai
       });
       writeJson(join(process.env.GEMINI_CHAN_DATA_DIR, 'state.json'), {
         latestConversationId: 'chat-1',
+        lastStopEvent: { id: 'seeded-stop', at: Date.now(), conversationId: 'chat-1' },
         sessions: { 'chat-1': { conversationId: 'chat-1', event: 'Stop', eventId: 'seeded-stop', state: 'done', updatedAt: Date.now() } }
       });
       globalThis.quotaCalls = 0;

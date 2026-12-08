@@ -55,13 +55,16 @@ export function readHookState(path = hookStatePath, activePath, now = Date.now()
 
 export function updateHookState(conversationId, update, now = Date.now()) {
   return withFileLock(hookStatePath, () => {
-    const entries = new Map(activeSessions(readJson(hookStatePath), now));
+    const stored = readJson(hookStatePath);
+    const entries = new Map(activeSessions(stored, now));
     const id = isConversationId(conversationId) ? conversationId : '';
     const state = update(entries.get(id));
     if (!state) return;
     entries.delete(id);
-    const recent = [[id, state], ...[...entries].slice(0, sessionLimit - 1)];
+    const { lastStopEvent, ...session } = state;
+    const recent = [[id, session], ...[...entries].slice(0, sessionLimit - 1)];
     writeJson(hookStatePath, {
+      lastStopEvent: lastStopEvent ?? stored?.lastStopEvent,
       latestConversationId: id || recent.find(([key]) => key)?.[0] || null,
       sessions: Object.fromEntries(recent)
     });

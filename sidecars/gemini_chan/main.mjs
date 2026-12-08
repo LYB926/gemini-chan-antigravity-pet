@@ -565,17 +565,7 @@ app.api('/api/quota/refresh', async data => {
   return snapshot(data);
 });
 
-const completionIds = new Set(['done', 'proud', 'spin', 'error']);
-
-function latestStopId() {
-  const stored = readJson(hookStatePath);
-  const latest = stored?.sessions && typeof stored.sessions === 'object'
-    ? stored.sessions[stored.latestConversationId ?? ''] : undefined;
-  if (latest?.event === 'Stop') return latest.eventId;
-  return latest?.bubbleEvents?.findLast(item => completionIds.has(item?.id))?.eventId;
-}
-
-let lastStopId = latestStopId();
+let lastStopId = readJson(hookStatePath)?.lastStopEvent?.id;
 
 await app.run();
 watchFile(quotaRefreshPath, { interval: 1000, persistent: false }, current => {
@@ -583,7 +573,7 @@ watchFile(quotaRefreshPath, { interval: 1000, persistent: false }, current => {
 });
 watchFile(hookStatePath, { interval: 500, persistent: false }, current => {
   if (!current.mtimeMs) return;
-  const stopId = latestStopId();
+  const stopId = readJson(hookStatePath)?.lastStopEvent?.id;
   if (stopId && stopId !== lastStopId) {
     lastStopId = stopId;
     void refreshQuota();
