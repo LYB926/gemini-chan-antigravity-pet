@@ -1,6 +1,9 @@
-import { minBubbleDisplayMs } from '../sidecars/gemini_chan/interactions.mjs';
+export const minDisplayMs = 5000;
+export const bubbleDurationMs = 6200;
 
-export const minDisplayMs = minBubbleDisplayMs;
+export function bubbleRemaining(expiresAt, now = Date.now()) {
+  return expiresAt > now ? Math.max(minDisplayMs, expiresAt - now) : 0;
+}
 
 export function createQuoteThrottle(display, {
   now = () => performance.now(), schedule = setTimeout, cancel = clearTimeout
@@ -9,16 +12,19 @@ export function createQuoteThrottle(display, {
   let pending;
   let timer;
 
-  function reset() {
+  function discardPending() {
     if (timer !== undefined) cancel(timer);
     timer = pending = undefined;
+  }
+
+  function reset() {
+    discardPending();
     unlockAt = -Infinity;
   }
 
   function show(quote) {
-    reset();
-    unlockAt = now() + minDisplayMs;
-    display(quote);
+    discardPending();
+    if (display(quote) !== false) unlockAt = now() + minDisplayMs;
   }
 
   function flush() {
@@ -36,6 +42,7 @@ export function createQuoteThrottle(display, {
         timer ??= schedule(flush, remaining);
       }
     },
+    discardPending,
     reset
   };
 }

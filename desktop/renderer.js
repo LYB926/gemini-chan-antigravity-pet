@@ -4,7 +4,7 @@ import { actionPlaybackRate, createVideoSlots } from './action-playback.mjs';
 import { createToyRenderer } from './toy-renderer.mjs';
 import { measureVisibleHitRegions } from './hit-test.mjs';
 import { characterHitRegion } from './layout.mjs';
-import { createQuoteThrottle } from './quote-throttle.mjs';
+import { bubbleRemaining, createQuoteThrottle } from './quote-throttle.mjs';
 import { contextTooltip, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
 import { createSoundPlayer } from '../sidecars/gemini_chan/sfx.mjs';
 import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
@@ -50,6 +50,7 @@ const motion = matchMedia('(prefers-reduced-motion: reduce)');
 const playToy = createToyRenderer(toy, character, motion, api.toyNear);
 const images = new Map();
 const quotes = createQuoteThrottle(showQuote);
+let quoteSeen = 0;
 let state;
 let reportContent;
 let activeQuote;
@@ -269,7 +270,7 @@ function renderReport(kind) {
     quotes.reset();
     hideQuote();
   } else if (!kind && !reportWasHidden && deferredQuote) {
-    offerQuote(deferredQuote);
+    quotes.offer(deferredQuote);
     deferredQuote = undefined;
   }
   if (kind === 'context') {
@@ -305,7 +306,9 @@ function renderReport(kind) {
 }
 
 function offerQuote(quote) {
-  if (quote && state?.showPet && (state.showBubble || quote.interactive)) quotes.offer(quote);
+  if (!quote || quote.id <= quoteSeen || !state?.showPet || (!state.showBubble && !quote.interactive)) return;
+  quoteSeen = quote.id;
+  quotes.offer(quote);
 }
 
 function hideQuote() {
@@ -319,11 +322,12 @@ function hideQuote() {
 
 function showQuote(quote) {
   const { text, style, interactive, expiresAt } = quote;
-  const remaining = expiresAt - Date.now();
-  if (remaining <= 0 || !state?.showPet) return;
+  const remaining = bubbleRemaining(expiresAt);
+  if (!remaining || !state?.showPet || (!state.showBubble && !interactive) ||
+      (quote.dream && state.action.id !== 'sleeping')) return false;
   if (!report.hidden) {
     if (interactive) deferredQuote = quote;
-    return;
+    return false;
   }
   activeQuote = quote;
   line.textContent = text;
@@ -432,10 +436,17 @@ function render(next) {
     if (activeQuote?.dream) hideQuote();
     if (deferredQuote?.dream) deferredQuote = undefined;
   }
-  if (languageChanged || visibilityChanged || conversationChanged || (previous?.showBubble && !state.showBubble)) {
+  if (conversationChanged) {
+    quotes.discardPending();
+    deferredQuote = undefined;
+  }
+  if (languageChanged || visibilityChanged) {
     quotes.reset();
-    if (languageChanged || visibilityChanged || conversationChanged) deferredQuote = undefined;
-    if (languageChanged || visibilityChanged || conversationChanged || !activeQuote?.interactive) hideQuote();
+    deferredQuote = undefined;
+    hideQuote();
+  } else if (previous?.showBubble && !state.showBubble) {
+    quotes.discardPending();
+    if (!activeQuote?.interactive) hideQuote();
   }
   playToy.render(next.toy);
   if (previous?.toy && !next.toy) {

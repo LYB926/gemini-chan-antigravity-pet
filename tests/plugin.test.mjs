@@ -8,10 +8,10 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../scripts/context-display.mjs';
-import { createPoseScheduler, leasedWork, minPoseDwellMs, workLeaseMs, workToIdleHoldMs } from '../scripts/pose-scheduler.mjs';
+import { createPoseScheduler, leasedWork, minPoseDwellMs, workLeaseMs, workPoseMs, workToIdleHoldMs } from '../scripts/pose-scheduler.mjs';
 import { createCompactionTracker, createContextEngine, findAppDataDirs } from '../scripts/context-engine.mjs';
 import { createContextReader, parseContext } from '../sidecars/gemini_chan/context.mjs';
-import { createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
+import { createConversationBubbles, createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
 import { clearDesktopRecord, createDesktopController, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
@@ -31,7 +31,7 @@ import { bindRingPopover, contextRingReadout } from '../desktop/ring-popover.mjs
 import { characterHitRegion, desktopWindowSize, petNearHorizontalEdge, placeDesktopWindow, positionForSideChange, sidebarWidth } from '../desktop/layout.mjs';
 import { createLogger } from '../desktop/logger.mjs';
 import { formatQuotaReport, trackQuotaStep } from '../desktop/quota.mjs';
-import { createQuoteThrottle, minDisplayMs } from '../desktop/quote-throttle.mjs';
+import { bubbleRemaining, createQuoteThrottle, minDisplayMs } from '../desktop/quote-throttle.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
@@ -41,7 +41,12 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
   assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
   assert.equal(plugin.name, 'gemini-chan');
   assert.equal(plugin.displayName, 'Gemini-chan');
-  assert.equal(plugin.version, '1.0.0');
+  assert.equal(plugin.version, '1.0.1');
+  assert.equal(read('package.json').version, plugin.version);
+  assert.equal(read('desktop/package.json').version, plugin.version);
+  const desktopLock = read('desktop/package-lock.json');
+  assert.equal(desktopLock.version, plugin.version);
+  assert.equal(desktopLock.packages[''].version, plugin.version);
   assert.equal(plugin.logo, 'assets/logo.png');
   assert.deepEqual(plugin.author, { name: 'OrangeOrcaDraws', url: 'https://x.com/OrangeOrcaDraws' });
   assert.match(plugin.repository, /^https:\/\/github.com\//);
@@ -337,6 +342,41 @@ test('foreground lease uses server time and expires at five seconds even for a b
   assert.equal(readActiveConversation(path, hook, now + 3605_001), 'hook-chat');
 });
 
+test('alternating sidebar heartbeats keep each conversation notice stable until its hold ends', t => {
+  runSidecarTest(t, `
+    const { updateHookState } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const foreground = routes.get('POST /api/conversation/visible');
+    const pet = routes.get('POST /api/action');
+    const now = Date.now();
+    const active = { conversationId: 'active-chat', activatedAt: now };
+    const background = { conversationId: 'background-chat' };
+    const hook = (id, fields) => updateHookState(id, old => ({ ...old, ...fields,
+      conversationId: id, updatedAt: Date.now() }));
+    hook(active.conversationId, { state: 'coding', turnId: 'active-turn', eventId: 'start' });
+    hook(background.conversationId, { state: 'reading', turnId: 'background-turn', eventId: 'read' });
+    const original = foreground(active).notice;
+    assert.equal(original.action, 'coding');
+    const other = state(background).notice;
+    assert.equal(other.action, 'reading');
+    assert.deepEqual(foreground(active).notice, original);
+    hook(active.conversationId, { state: 'error', eventId: 'error', errorUntil: now + 8000,
+      bubbleEvents: [{ id: 'error', eventId: 'error', until: now + 6000 }] });
+    for (const offset of [250, 1000, 2000, 3000, 4000]) {
+      globalThis.advanceClock = offset;
+      assert.deepEqual(state(background).notice, other);
+      assert.deepEqual(foreground(active).notice, original);
+    }
+    globalThis.advanceClock = 5100;
+    const error = foreground(active).notice;
+    assert.equal(error.action, 'error');
+    assert.notEqual(error.id, original.id);
+    globalThis.advanceClock = 5350;
+    assert.equal(pet({ ...background, action: 'pet' }).notice.interactive, true);
+    assert.deepEqual(foreground(active).notice, error);
+  `, { controlledClock: true });
+});
+
 test('sidecar status selects actions in both modes and restores Auto with its own button', async () => {
   const html = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
   assert.match(html, /<button id="mode"[^>]+popovertarget="actions"/);
@@ -398,6 +438,9 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
     settings: { autoMode: true, showBubble: true }, quota: emptyQuota,
     display: { showPet: true, showContextRing: true }, desktopPet: { active: false }
   };
+  let uiTime = 0;
+  let flushQuote;
+  let quotePicks = 0;
   const fetch = async (path, options) => {
     requests.push(path);
     if (path === '/api/conversation/visible') reports.push(JSON.parse(options.body));
@@ -406,7 +449,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
       if (snapshot.desktopPet.active && !snapshot.display.showPet) snapshot.display.showPet = true;
       else snapshot.desktopPet.active = !snapshot.desktopPet.active;
     }
-    if (path === '/api/actions') return Response.json({ actions: catalog, ambient: [] });
+    if (path === '/api/actions') return Response.json({ actions: catalog, quoteBooks: { en: {} } });
     if (path === '/assets/videos/coding.webm') return new Response('video');
     if (path === '/api/action') {
       const { action } = JSON.parse(options.body);
@@ -419,8 +462,14 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   const browserScript = readFileSync(join(root, 'sidecars/gemini_chan/app.js'), 'utf8')
     .replace(/^import .+;$/gm, '');
   runInNewContext(browserScript, {
-    actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer,
-    contextReadouts, contextTokenCount, renderContextBreakdown,
+    actionLabel, contextTooltip, normalizeLanguage, t: translate, createSoundPlayer,
+    createQuotePicker: () => () => 'Picked ' + ++quotePicks,
+    contextReadouts, contextTokenCount, renderContextBreakdown, bubbleRemaining,
+    createQuoteThrottle: display => createQuoteThrottle(display, {
+      now: () => uiTime,
+      schedule(callback) { flushQuote = callback; return callback; },
+      cancel() { flushQuote = undefined; }
+    }),
     document, window: { fetch, sidecar, addEventListener: windowEvents.addEventListener.bind(windowEvents) }, performance,
     IntersectionObserverEntry: class { get isVisible() { return true; } },
     IntersectionObserver: class {
@@ -565,6 +614,40 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   tick();
   await flush();
   assert.equal(get('quote').hidden, true);
+  for (let id = 2; id <= 5; id++) {
+    uiTime += 1000;
+    snapshot.notice = { id, action: 'coding', expiresAt: Date.now() + 6200 };
+    tick();
+    await flush();
+    assert.equal(get('quote').hidden, true);
+    assert.equal(get('quote-line').textContent, 'Hello');
+  }
+  assert.equal(quotePicks, 0);
+  uiTime = 5000;
+  flushQuote();
+  assert.equal(get('quote-line').textContent, 'Picked 1');
+  tick();
+  await flush();
+  assert.equal(quotePicks, 1);
+  snapshot.conversationId = backgroundId;
+  snapshot.notice = { id: 6, text: 'Automatic after switching', expiresAt: Date.now() + 6200 };
+  tick();
+  await flush();
+  assert.equal(get('quote-line').textContent, 'Picked 1');
+  snapshot.notice = { id: 7, interactive: true, text: 'Headpat', expiresAt: Date.now() + 6200 };
+  tick();
+  await flush();
+  assert.equal(get('quote-line').textContent, 'Headpat');
+  assert.equal(flushQuote, undefined);
+  snapshot.notice = { ...snapshot.notice, text: 'Duplicate response' };
+  tick();
+  await flush();
+  assert.equal(get('quote-line').textContent, 'Headpat');
+  snapshot.noticeStream = 'restarted';
+  snapshot.notice = { id: 1, interactive: true, text: 'Headpat after restart', expiresAt: Date.now() + 6200 };
+  tick();
+  await flush();
+  assert.equal(get('quote-line').textContent, 'Headpat after restart');
 });
 
 test('all six lifecycle handlers use the documented flat and matcher formats', () => {
@@ -684,6 +767,7 @@ function quoteTimeline() {
     shown,
     offer: (text, interactive) => throttle.offer({ text, interactive }),
     reset: throttle.reset,
+    discardPending: throttle.discardPending,
     advance(to) {
       for (const [timer, { callback, at }] of timers) {
         if (at > to) continue;
@@ -748,6 +832,25 @@ test('hiding desktop quotes clears the pending message and releases the lock', (
   offer('reopened');
   advance(1200);
   assert.deepEqual(shown, [[0, 'visible'], [100, 'reopened']]);
+});
+
+test('a desktop conversation change drops queued speech while keeping the visible quote protected', () => {
+  const { advance, offer, discardPending, shown } = quoteTimeline();
+  offer('active');
+  advance(750);
+  offer('old conversation');
+  discardPending();
+  offer('new conversation');
+  advance(4999);
+  assert.deepEqual(shown, [[0, 'active']]);
+  advance(5000);
+  assert.deepEqual(shown, [[0, 'active'], [5000, 'new conversation']]);
+});
+
+test('delayed bubble delivery protects the full time after display and discards stale messages', () => {
+  assert.equal(bubbleRemaining(6200, 0), 6200);
+  assert.equal(bubbleRemaining(6200, 5200), 5000);
+  assert.equal(bubbleRemaining(6200, 6200), 0);
 });
 
 test('custom quotes extend known pools and ignore malformed or repeated entries', () => {
@@ -1177,7 +1280,7 @@ test('only new work, done and error hooks interrupt a preview', t => {
   });
   const playback = createActionPlayback({ lockAction: false, pinned: null }, () => now);
   const selected = () => playback.resolve(desktop.snapshot(false));
-  for (const state of ['thinking', 'coding', 'reading', 'wrench', 'searching', 'sweat', 'done', 'proud', 'error']) {
+  for (const state of ['thinking', 'coding', 'reading', 'wrench', 'searching', 'done', 'proud', 'error']) {
     now += minPoseDwellMs;
     playback.select('music');
     hook.seed({ state: 'idle', event: 'SessionStart', updatedAt: ++now });
@@ -1497,16 +1600,29 @@ test('failed tools and canceled turns publish a bounded error reaction', t => {
   assert.equal(failed.errorTool, 'run_command');
   assert.equal(failed.errorUntil - failed.updatedAt, 3200);
   assert.doesNotMatch(JSON.stringify(failed), /private data/);
+  assert.equal(failed.recoveryUntil - failed.errorUntil, workPoseMs);
   assert.equal(hook('PreInvocation').errorUntil, failed.errorUntil);
-  assert.equal(hook('PostToolUse', { toolCall, exitCode: 2 }).state, 'error');
-  const retry = hook('PreToolUse', { toolCall });
-  assert.equal(retry.state, 'sweat');
+  const again = hook('PostToolUse', { toolCall, exitCode: 2 });
+  assert.equal(again.state, 'error');
+  const search = { toolCall: { name: 'search_web' } };
+  const retry = hook('PreToolUse', search);
+  assert.equal(retry.state, 'searching');
   assert.equal(retry.turnId, failed.turnId);
-  assert.equal(hook('PostToolUse', { toolCall, exitCode: 0 }).state, 'sweat');
+  assert.equal(retry.recoveryUntil, again.recoveryUntil);
+  assert.equal(hook('PostToolUse', search).recoveryUntil, again.recoveryUntil);
+  assert.equal(hook('PreInvocation').state, 'searching');
+
+  hook.seed({ ...retry, errorUntil: Date.now() - 2, recoveryUntil: Date.now() - 1 });
+  const healthy = hook('PostToolUse', search);
+  assert.equal(healthy.state, 'searching');
+  assert.equal(healthy.turnId, failed.turnId);
+  assert.equal(healthy.errorUntil, null);
+  assert.equal(healthy.recoveryUntil, null);
   for (const terminationReason of ['USER_CANCELED', 'ERROR', 'MAX_INVOCATIONS']) {
     const stopped = hook('Stop', { terminationReason });
     assert.equal(stopped.state, 'error');
     assert.equal(stopped.resumeState, 'idle');
+    assert.equal(stopped.recoveryUntil, null);
   }
   assert.equal(hook('PreToolUse', { toolCall }).state, 'wrench');
 });
@@ -2041,6 +2157,19 @@ test('quiet task bubbles preserve new turns, completions, errors and quota along
   assert.deepEqual(call('idle', 7600, { quotaAlert: '10%', quotaLow: true }), { id: 'low_quota', text: '10%' });
 });
 
+test('changing the supplied conversation does not replay hooks or reroll a work bubble', () => {
+  const bubbles = createConversationBubbles();
+  const first = { state: 'thinking', turnId: 'one', bubbleEvents: [
+    { id: 'thinking', eventId: 'start-one', turnId: 'one', until: 6000 }
+  ] };
+  const second = { state: 'reading', turnId: 'two' };
+  assert.deepEqual(bubbles('first').nextEvent(first, 0), { id: 'thinking' });
+  assert.deepEqual(bubbles('second').nextEvent(second, 250), { id: 'reading' });
+  assert.equal(bubbles('first').nextEvent({ ...first, state: 'coding', eventId: 'tool' }, 1000), null);
+  assert.equal(bubbles('second').nextEvent(second, 2000), null);
+  assert.deepEqual(bubbles('first').nextEvent({ ...first, turnId: 'three' }, 5000), { id: 'thinking' });
+});
+
 test('short turns leave ordered bubble events even when hooks overwrite the current pose between polls', t => {
   const hook = bridge(t);
   const start = hook('PreInvocation');
@@ -2439,31 +2568,60 @@ test('parallel PreToolUse hooks preserve every tool call in the turn counter', a
   assert.equal(stopped.state, 'spin');
 });
 
-test('work phases rotate within their pools at both ends of the beat and exclude the current pose', () => {
+test('continuous work visits all four poses in each pool on a five-second beat', () => {
+  assert.equal(workPoseMs, 5000);
   const phases = {
     thinking: ['brainstorm', 'notes', 'holo_panels'],
-    coding: ['holo_desk', 'holo_panels'],
-    wrench: ['holo_panels', 'coding', 'sweat'],
-    reading: ['notes', 'searching'],
-    searching: ['notes', 'reading', 'holo_panels']
+    searching: ['reading', 'notes', 'holo_panels'],
+    reading: ['notes', 'thinking', 'holo_panels'],
+    coding: ['holo_desk', 'holo_panels', 'thinking'],
+    wrench: ['holo_panels', 'coding', 'notes']
   };
   for (const [phase, choices] of Object.entries(phases)) {
-    for (const [index, expected] of choices.entries()) {
-      const random = index === 0 ? 0 : index === choices.length - 1 ? 1 - Number.EPSILON : index / choices.length;
-      const beat = random < 0.65 ? 5000 : 10000;
-      const schedule = createPoseScheduler(() => random);
-      assert.equal(schedule(phase, 0), phase);
-      assert.equal(schedule(phase, beat - 1), phase);
-      assert.equal(schedule(phase, beat), expected);
-      assert.notEqual(schedule(phase, beat * 2), expected);
+    const schedule = createPoseScheduler();
+    const cycle = [phase, ...choices];
+    for (let now = 0; now <= 25_000; now += 250) {
+      assert.equal(schedule(phase, now), cycle[Math.floor(now / workPoseMs) % cycle.length], phase);
     }
   }
+});
+
+test('desktop recovers to search and rotates while fresh same-category hooks keep arriving', t => {
+  const hook = bridge(t);
+  const toolCall = { name: 'search_web' };
+  const failure = hook('PostToolUse', { toolCall, exitCode: 1 });
+  const retry = hook('PreToolUse', { toolCall });
+  let now = retry.updatedAt;
+  const desktop = createAntigravityAdapter(loadCharacter({ ...characterPack, customQuotesPath: undefined }), {
+    stateFile: join(hook.runtime, 'state.json'), quotaFile: join(hook.runtime, 'quota-snapshot.json'),
+    clock: () => now
+  });
+  const snap = () => desktop.snapshot(false, undefined, false);
+  assert.equal(snap().pose, 'error');
+  now = failure.errorUntil;
+  assert.equal(snap().pose, 'sweat');
+  assert.equal(snap().work, 'searching');
+  now = failure.recoveryUntil - 1;
+  assert.equal(snap().pose, 'sweat');
+  now++;
+  assert.equal(snap().pose, 'searching');
+  assert.equal(snap().work, 'searching');
+
+  for (let elapsed = 1000; elapsed <= 20_000; elapsed += 1000) {
+    now = failure.recoveryUntil + elapsed;
+    hook.seed({ ...retry, event: elapsed % 2000 ? 'PreToolUse' : 'PostToolUse',
+      eventId: 'search-' + elapsed, updatedAt: now, errorUntil: null, recoveryUntil: null });
+    const snapshot = snap();
+    assert.equal(snapshot.pose, ['searching', 'reading', 'notes', 'holo_panels'][Math.floor(elapsed / workPoseMs) % 4]);
+    assert.equal(snapshot.work, 'searching');
+  }
+  assert.equal(leasedWork({ ...retry, state: 'sweat', turnHadError: true }, now), 'searching');
 });
 
 test('pose gate commits the latest phase at 2.8s and suppresses brief idle gaps', () => {
   assert.equal(minPoseDwellMs, 2800);
   assert.equal(workToIdleHoldMs, 2200);
-  const schedule = createPoseScheduler(() => 0);
+  const schedule = createPoseScheduler();
   assert.equal(schedule('coding', 0), 'coding');
   assert.equal(schedule('reading', 800), 'coding');
   assert.equal(schedule('wrench', 1600), 'coding');
@@ -2505,7 +2663,7 @@ test('desktop shares the 90s work lease and keeps logical work separate from sil
   assert.equal(announce(get(), now).id, 'thinking');
   now += 5000;
   const rotated = get();
-  assert.equal(playback.resolve(rotated), 'notes');
+  assert.equal(playback.resolve(rotated), 'brainstorm');
   assert.equal(rotated.work, 'thinking');
   assert.equal(announce(rotated, now), null);
   for (const [language, thinkingLine] of [['en', /thinking/], ['zh', /思路/], ['ja', /考え中/]]) {
@@ -2671,6 +2829,28 @@ test('sidebar holds sweat, headpats and spin through polling, hook changes and l
     assert.equal(tick(4200).oneShotToken, spin.oneShotToken);
     assert.equal(finish({ token: spin.oneShotToken }).state, 'thinking');
     assert.equal(state().state, 'thinking');
+  `, { controlledClock: true });
+});
+
+test('sidebar resumes reading after a bounded automatic Crunching reaction', t => {
+  runSidecarTest(t, `
+    const { hookStatePath } = await import('./scripts/runtime-paths.mjs');
+    const state = routes.get('GET /api/state');
+    const finish = routes.get('POST /api/action/finished');
+    const tick = ms => { globalThis.advanceClock += ms; return state(); };
+    const errorUntil = Date.now() + 3200;
+    const recoveryUntil = errorUntil + 5000;
+    writeJson(hookStatePath, { state: 'reading', turnId: 'turn', eventId: 'read',
+      updatedAt: Date.now(), errorUntil, recoveryUntil });
+    const error = state();
+    assert.equal(error.state, 'error');
+    assert.equal(tick(5000).state, 'error');
+    const recovering = finish({ token: error.oneShotToken });
+    assert.equal(recovering.state, 'sweat');
+    assert.equal(recovering.work, 'reading');
+    assert.equal(tick(3000).state, 'sweat');
+    assert.equal(tick(350).state, 'reading');
+    assert.equal(tick(5000).state, 'notes');
   `, { controlledClock: true });
 });
 

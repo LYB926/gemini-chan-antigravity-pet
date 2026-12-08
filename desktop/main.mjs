@@ -16,7 +16,8 @@ import { baseSize, desktopAnchorPoint, petNearHorizontalEdge, placeDesktopWindow
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
 import { formatQuotaReport } from './quota.mjs';
-import { bubbleDurationMs, createEventBubbles, createPetPokes, createSleepTaps, createToyPlay, isWorking, minBubbleDisplayMs } from '../sidecars/gemini_chan/interactions.mjs';
+import { createConversationBubbles, createPetPokes, createSleepTaps, createToyPlay, isWorking } from '../sidecars/gemini_chan/interactions.mjs';
+import { bubbleDurationMs, minDisplayMs } from './quote-throttle.mjs';
 import { actionLabel, languages, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
 import { createClipPlayback, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { completionCue, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
@@ -74,7 +75,7 @@ async function start() {
   let lastToyRequest;
   let lastCompletion;
   const playback = createActionPlayback(settings, Date.now, { actions: character.actions });
-  let eventBubble = createEventBubbles();
+  const conversationBubbles = createConversationBubbles();
   let visibleConversation;
   const petPokes = createPetPokes();
   const clips = createClipPlayback();
@@ -96,6 +97,7 @@ async function start() {
   let sleepyTapCount = 0;
   let current;
   let currentQuote;
+  let quoteId = 0;
   let quoteReadyAt = 0;
   let quotaRowsKey;
   let quotaRows;
@@ -251,11 +253,9 @@ async function start() {
     if (snapshot.conversationId !== visibleConversation) {
       pendingFeeding = false;
       visibleConversation = snapshot.conversationId;
-      eventBubble = createEventBubbles();
       sleepTaps.reset();
       petPokes.reset();
       lastCompletion = undefined;
-      if (currentQuote) currentQuote = undefined;
     }
     if (compaction && compaction.id !== snapshot.context?.conversationId) {
       compaction = undefined;
@@ -351,7 +351,7 @@ async function start() {
     lastCompletion = completion;
     if (window.isVisible()) {
       const feeding = id === 'eat_tokens' && next.playbackToken !== undefined;
-      const announcement = eventBubble({
+      const announcement = conversationBubbles(visibleConversation).nextEvent({
         ...snapshot, idleEligible: !drag && !toy.kind && !playback.selected && normal !== 'petting'
       }, now, settings.quietBubbles, {
         enabled: next.showPet && next.showBubble,
@@ -376,8 +376,9 @@ async function start() {
   function sendQuote(quote) {
     if (!presentation.showPet || !quote.text) return;
     const now = Date.now();
-    quoteReadyAt = now + minBubbleDisplayMs;
-    currentQuote = { ...quote, expiresAt: now + bubbleDurationMs };
+    if (!quote.interactive && (!presentation.showBubble || now < quoteReadyAt)) return;
+    quoteReadyAt = now + minDisplayMs;
+    currentQuote = { ...quote, id: ++quoteId, expiresAt: now + bubbleDurationMs };
     page.send('pet:quote', currentQuote);
   }
 
@@ -580,7 +581,7 @@ async function start() {
     update({ interactive: true });
     if (toy.kind === 'feather') playSound('bell');
     if (reaction.text) {
-      sendQuote({ text: reaction.text, style: 'love', interactive: true });
+      sendQuote({ text: reaction.text, style: 'love', interactive: manual === true });
       if (toy.kind === 'yarn') playSound('pet');
     }
   });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join } from 'node:path';
-import { createPoseScheduler, isWorkPhase, leasedWork } from '../../scripts/pose-scheduler.mjs';
+import { createPoseScheduler, isWorkRecovering, isWorkPhase, leasedWork } from '../../scripts/pose-scheduler.mjs';
 import { createContextEngine } from '../../scripts/context-engine.mjs';
 import {
   contextSnapshotPath, customQuotesPath, hookStatePath, isConversationId, quotaRefreshPath, quotaSnapshotPath,
@@ -50,7 +50,7 @@ export function createAntigravityAdapter(character, {
 
   const idleState = createIdleCycle(character.actions, random);
   const hookOneShots = createHookOneShots();
-  let schedulePose = createPoseScheduler(random);
+  let schedulePose = createPoseScheduler();
   let previousConversation;
   let activityAt = clock();
   let lastWorkAt = 0;
@@ -76,7 +76,7 @@ export function createAntigravityAdapter(character, {
       if (conversationId !== previousConversation) {
         previousConversation = conversationId;
         lastWorkAt = 0;
-        schedulePose = createPoseScheduler(random);
+        schedulePose = createPoseScheduler();
       }
       const hookWork = leasedWork(hook, now);
       const hookOneShot = hookOneShots.resolve(hook, now);
@@ -103,7 +103,7 @@ export function createAntigravityAdapter(character, {
       const work = isWorkPhase(state) ? state : null;
       if (work) lastWorkAt = now;
       return {
-        state, work, conversationId, pose: schedulePose(state, now, { work }),
+        state, work, conversationId, pose: schedulePose(state, now, { work, recovering: isWorkRecovering(hook, now) }),
         hookOneShotToken: state === hookOneShot?.state ? hookOneShot.token : undefined,
         errorUntil: hook?.errorUntil, resetUntil: recent?.resetUntil, event: hook?.event, eventId: hook?.eventId, activityAt: lastActivity,
         turnId: hookWork ? hook.turnId : undefined,

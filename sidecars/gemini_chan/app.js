@@ -1,5 +1,6 @@
 import { actionLabel, normalizeLanguage, t } from './i18n.mjs';
 import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../../scripts/context-display.mjs';
+import { bubbleRemaining, createQuoteThrottle } from '../../desktop/quote-throttle.mjs';
 import { createQuotePicker } from './quotes.mjs';
 import { createSoundPlayer } from './sfx.mjs';
 
@@ -30,7 +31,8 @@ let revision = 0;
 let pending = 0;
 let mutations = Promise.resolve();
 
-let noticeSeen;
+let noticeSeen = 0;
+const quotes = createQuoteThrottle(showNoticeBubble);
 let quoteFadeTimer;
 let visibleNotice;
 let copyReset;
@@ -251,10 +253,11 @@ function hideQuote() {
 
 function showNoticeBubble(notice) {
   const { action, text, expiresAt, ambient, language: noticeLanguage } = notice;
-  if (noticeLanguage && noticeLanguage !== language) return;
+  const remaining = bubbleRemaining(expiresAt);
+  if (!remaining || document.hidden || noticeLanguage && noticeLanguage !== language ||
+      !data.settings.showBubble && !notice.interactive || notice.dream && data.state !== 'sleeping') return false;
   const quote = text || pickers?.[language]?.(action, ambient);
-  const remaining = expiresAt - Date.now();
-  if (!quote || remaining <= 0 || document.hidden) return;
+  if (!quote) return false;
   visibleNotice = notice;
   const bubble = $('quote');
   $('quote-line').textContent = quote;
@@ -367,20 +370,25 @@ function render(snapshot) {
   const newLanguage = normalizeLanguage(snapshot.language) !== language;
   if (newLanguage) {
     setLanguage(snapshot.language);
+    quotes.reset();
     hideQuote();
   }
   const { state, settings, hook, activeCount, pinned, petCount, quota } = snapshot;
   const action = actions.get(state) || actions.get('idle');
   const changed = shown !== action?.id || shownOneShot !== snapshot.oneShotToken;
-  if ((!settings.showBubble && !snapshot.notice?.interactive) || (state !== 'sleeping' && visibleNotice?.dream)) hideQuote();
+  const streamChanged = previous?.noticeStream !== snapshot.noticeStream;
+  if (streamChanged) noticeSeen = 0;
+  if (streamChanged || previous?.conversationId !== snapshot.conversationId || !settings.showBubble) quotes.discardPending();
+  if ((!settings.showBubble && visibleNotice && !visibleNotice.interactive) ||
+      (state !== 'sleeping' && visibleNotice?.dream)) hideQuote();
   if (action && changed) {
     shown = action.id;
     shownOneShot = snapshot.oneShotToken;
     animate(snapshot.ambientVideo ? { ...action, playbackRate: 1 } : action, shownOneShot);
   }
-  if (snapshot.notice && (newLanguage || snapshot.notice.id !== noticeSeen)) {
+  if (!document.hidden && snapshot.notice?.id > noticeSeen) {
     noticeSeen = snapshot.notice.id;
-    if (settings.showBubble || snapshot.notice.interactive) showNoticeBubble(snapshot.notice);
+    if (settings.showBubble || snapshot.notice.interactive) quotes.offer(snapshot.notice);
   }
   if (previous && petCount > previous.petCount) makeHearts();
   if (previous && snapshot.sleepyTapCount > previous.sleepyTapCount && !motion.matches) {

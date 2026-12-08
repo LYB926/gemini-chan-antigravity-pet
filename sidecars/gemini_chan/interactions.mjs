@@ -1,8 +1,6 @@
 import { isWorkPhase } from '../../scripts/pose-scheduler.mjs';
 import { oneShotMs } from './idle.mjs';
 
-export const bubbleDurationMs = 6200;
-export const minBubbleDisplayMs = 5000;
 const workPokeWindowMs = 2400;
 const idlePokeWindowMs = 6000;
 export const toyCooldownMs = 3200;
@@ -55,7 +53,7 @@ const toyReplies = {
 };
 
 export function isWorking(state) {
-  return isWorkPhase(state);
+  return state === 'sweat' || isWorkPhase(state);
 }
 
 export function createPetPokes() {
@@ -105,6 +103,19 @@ export function createPetPokes() {
 
 const outcomes = new Set(['done', 'proud', 'spin', 'error', 'reset_hype']);
 const idlePoses = new Set(['idle', 'low_quota']);
+
+// Foreground and background panes can ask about different conversations in
+// alternating polls. Keep each recent conversation's notice and event history.
+export function createConversationBubbles() {
+  const recent = new Map();
+  return id => {
+    const bubbles = recent.get(id) ?? { nextEvent: createEventBubbles(), readyAt: -Infinity };
+    recent.delete(id);
+    recent.set(id, bubbles);
+    if (recent.size > 16) recent.delete(recent.keys().next().value);
+    return bubbles;
+  };
+}
 
 export function createEventBubbles(random = Math.random) {
   let prior;

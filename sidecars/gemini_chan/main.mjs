@@ -3,7 +3,8 @@ import { mkdirSync, readFileSync, watchFile, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDesktopController } from '../../scripts/desktop-pet.mjs';
-import { createPoseScheduler, leasedWork } from '../../scripts/pose-scheduler.mjs';
+import { createPoseScheduler, isWorkRecovering, leasedWork } from '../../scripts/pose-scheduler.mjs';
+import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
@@ -12,7 +13,7 @@ import {
   readJson, setUnifiedConfig, settingsPath, toggleDesktopMask, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
 import { createContextSource } from './context.mjs';
-import { bubbleDurationMs, createEventBubbles, createPetPokes, createSleepTaps, isWorking, minBubbleDisplayMs } from './interactions.mjs';
+import { createConversationBubbles, createPetPokes, createSleepTaps, isWorking } from './interactions.mjs';
 import { createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from './idle.mjs';
 import { resolveVideo, withVideo } from './video-assets.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
@@ -85,20 +86,21 @@ let preferences = {
 };
 const contextSource = createContextSource({ pollMs: 750 });
 const hostAppDataDir = findHostAppDataDir();
-let eventBubble = createEventBubbles();
+const conversationBubbles = createConversationBubbles();
 const sleepTaps = createSleepTaps();
 const petPokes = createPetPokes();
 let visibleConversation;
 let sleepyTapCount = 0;
-let notice;
+const noticeStream = randomUUID();
 let noticeId = 0;
 const clips = createClipPlayback();
 let finishedReset;
 let finishedError;
 let lastWorkAt = 0;
 
-function announce(event, now) {
-  notice = event && { ...event, id: ++noticeId, expiresAt: now + bubbleDurationMs };
+function announce(bubbles, event, now, language) {
+  bubbles.notice = { ...event, language, id: ++noticeId, expiresAt: now + bubbleDurationMs };
+  bubbles.readyAt = now + minDisplayMs;
 }
 let manualOneShot;
 
@@ -227,12 +229,11 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     manualOneShot = undefined;
     visibleConversation = conversation;
     schedulePose = createPoseScheduler();
-    eventBubble = createEventBubbles();
     sleepTaps.reset();
     petPokes.reset();
     lastWorkAt = 0;
-    notice = undefined;
   }
+  const bubbles = conversationBubbles(conversation);
   const hookWork = leasedWork(hook, now);
   const hookOneShot = hookOneShots.resolve(hook, now);
   const stoppedWithError = hook?.event === 'Stop' && hook.state === 'error' && now - hook.updatedAt < 6000;
@@ -245,6 +246,8 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     quietBubbles: presentation.quietBubbles, showQuota: presentation.showSidecarQuotaCard
   };
   const { language } = presentation;
+  if (bubbles.notice && (bubbles.notice.language !== language ||
+      !settings.showBubble && !bubbles.notice.interactive)) bubbles.notice = undefined;
   const globalBusy = foreground === undefined && activeCount > 0;
   const followTask = settings.autoMode || pinned === 'sleeping' && Boolean(hookWork);
   const error = followTask && hook?.errorUntil > now;
@@ -262,7 +265,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   const completion = settings.autoMode
     ? completionCue(state, state === 'reset_hype' ? resetUntil : hook?.eventId, !!hookOneShot?.token) : null;
   const taskState = work || hookOneShot?.token || ['error', 'reset_hype', 'sleeping'].includes(state);
-  const announcement = eventBubble({
+  const announcement = bubbles.nextEvent({
     state: settings.autoMode && taskState ? state : 'idle',
     eventId: hook?.eventId,
     turnId: settings.autoMode && hookWork ? hook.turnId : undefined,
@@ -271,11 +274,12 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     idleEligible: settings.autoMode && !clips.active && !manualOneShot
   }, now, settings.quietBubbles, {
     enabled: settings.showBubble,
-    ready: !poke?.token && announceEvents && (!notice || now >= notice.expiresAt - bubbleDurationMs + minBubbleDisplayMs)
+    ready: !poke?.token && announceEvents && now >= bubbles.readyAt
   });
-  if (announcement) announce({ action: announcement.id, text: announcement.text, ambient: announcement.ambient }, now);
+  if (announcement) announce(bubbles, { action: announcement.id, text: announcement.text, ambient: announcement.ambient }, now, language);
   const autoPose = schedulePose(state, now, {
-    work: followTask && isWorking(state) ? work : null, immediate: !followTask
+    work: followTask && isWorking(state) ? work : null, immediate: !followTask,
+    recovering: isWorkRecovering(hook, now)
   });
   if (manualOneShot?.until <= now || error) manualOneShot = undefined;
   if (error) petPokes.reset();
@@ -310,11 +314,12 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   state = clip?.id ?? (candidate && candidate.id === autoPose ? 'idle' : autoPose);
   if (state !== 'sleeping') {
     sleepTaps.reset();
-    if (notice?.dream) notice = undefined;
+    if (bubbles.notice?.dream) bubbles.notice = undefined;
   }
   return {
     state, work, pinned, petCount, sleepyTapCount, settings, activeCount,
-    notice: notice?.expiresAt > now ? notice : null,
+    conversationId: conversation, noticeStream,
+    notice: bubbles.notice?.expiresAt > now ? bubbles.notice : null,
     language, display: presentation, completion, showContext: presentation.showSidecarContextCard,
     context: context ?? contextFor(data, hook, now),
     oneShotToken: clip?.token,
@@ -392,7 +397,8 @@ function browserAppBundle() {
     .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, '');
   return () => {
     try {
-      const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', '../../scripts/context-display.mjs', 'app.js']
+      const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', '../../scripts/context-display.mjs',
+        '../../desktop/quote-throttle.mjs', 'app.js']
         .map(file => strip(readFileSync(new URL('./' + file, import.meta.url), 'utf8')));
       const body = '(() => {\n"use strict";\n' + parts.join('\n') + '\n})();\n';
       return new Response(body, { contentType: mime['.js'], headers: noStore });
@@ -441,7 +447,6 @@ function saveShared(data, patch) {
   if (!setUnifiedConfig(patch)) return jsonResponse({ error: 'Invalid setting or storage busy.' }, 400);
   const config = readUnifiedConfig();
   if (displayKeys.some(key => Object.hasOwn(patch, key))) reconcileDesktop(config);
-  if (!config.showBubble && !notice?.interactive) notice = null;
   return snapshot(data);
 }
 
@@ -496,20 +501,21 @@ app.api('/api/action', data => {
   if (action === 'pet') {
     const now = Date.now();
     const current = snapshot(data, now, false);
+    const bubbles = conversationBubbles(current.conversationId);
     if (current.state === 'sleeping' && !sleepTaps.tap(now)) {
       sleepyTapCount++;
-      announce({ action: 'sleeping', interactive: true, dream: true }, now);
+      announce(bubbles, { action: 'sleeping', interactive: true, dream: true }, now, current.language);
       return snapshot(data, now, false);
     }
     const reaction = petPokes.react(current.work, now, current.language);
     if (!reaction) return current;
     if (reaction.id === 'petting') {
       save({ petCount: preferences.petCount + 1 });
-      announce({ action: 'petting', interactive: true }, now);
+      announce(bubbles, { action: 'petting', interactive: true }, now, current.language);
     } else {
       const text = reaction.reason
         ? (localizedQuotes[current.language] ?? builtInQuotes).pout[reaction.reason] : reaction.text;
-      announce({ action: reaction.id, text, language: current.language, interactive: true }, now);
+      announce(bubbles, { action: reaction.id, text, interactive: true }, now, current.language);
     }
     return { ...snapshot(data, interact(), false), sfxCue: reaction.id === 'petting' ? 'pet' : 'poke' };
   } else if (oneShotIds.has(action)) {

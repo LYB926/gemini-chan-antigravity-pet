@@ -1,18 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isConversationId, updateHookState } from './runtime-paths.mjs';
-import { isWorkPhase } from './pose-scheduler.mjs';
+import { hookWorkPhase, toolWorkPhase, workPoseMs } from './pose-scheduler.mjs';
 
 const errorMs = 3200;
 const doneMs = 6000;
-
-function toolState(tool) {
-  if (/write|edit|patch|^(?:replace_file_content|multi_replace_file_content|create_file|delete_files?)$/.test(tool)) return 'coding';
-  if (/^(?:exec|run_|command_|shell|terminal|send_command_input$)/.test(tool)) return 'wrench';
-  if (/^(?:view_file$|read_|list_|view_code_item$|lookup_skills$|get_skill_resources$|quick_outline$|open_(?:url|page))|browse|webfetch/.test(tool)) return 'reading';
-  if (/search|grep|find|glob|query|^call_mcp_tool$/.test(tool)) return 'searching';
-  return 'thinking';
-}
 
 function failed(payload) {
   const exitCode = payload.exitCode ?? payload.exitStatus ?? payload.toolResult?.exitCode;
@@ -35,9 +27,9 @@ function nextState(payload, previous, now) {
   const tool = typeof rawTool === 'string' && /^[\w.:/-]{1,160}$/.test(rawTool)
     ? rawTool.toLowerCase().replace(/^(?:client:|mcp:[^:]+:|default_api:|cortex_step_type_)+/, '') : null;
   const relevantTool = tool || (event === 'PreToolUse' ? null : old?.tool) || null;
-  const previousWork = old?.resumeState || old?.state;
-  const work = relevantTool ? toolState(relevantTool)
-    : event !== 'PreToolUse' && isWorkPhase(previousWork) ? previousWork : 'thinking';
+  const previousWork = hookWorkPhase(old);
+  const work = relevantTool ? toolWorkPhase(relevantTool)
+    : (event !== 'PreToolUse' && previousWork) || 'thinking';
   const stopReason = String(payload.terminationReason || '').toUpperCase()
     .replace(/^EXECUTOR_TERMINATION_REASON_/, '');
   const state = {
@@ -45,10 +37,11 @@ function nextState(payload, previous, now) {
     turnId: old?.turnId ?? null,
     turnStartedAt: old?.turnStartedAt ?? null,
     turnToolCount: old?.turnToolCount ?? 0,
-    turnHadError: old?.turnId ? old.turnHadError === true : false,
     bubbleEvents: (old?.bubbleEvents ?? []).filter(item => item.until > now).slice(-7),
     until: null, errorUntil: old?.errorUntil > now ? old.errorUntil : null,
-    errorTool: old?.errorUntil > now ? old.errorTool : null, welcome: false
+    errorTool: old?.errorUntil > now ? old.errorTool : null,
+    recoveryUntil: old?.turnId && old.recoveryUntil > now ? old.recoveryUntil : null,
+    welcome: false
   };
 
   const turnId = state.turnId ?? state.eventId;
@@ -61,29 +54,29 @@ function nextState(payload, previous, now) {
       record(id, true);
       state.turnStartedAt = now;
       state.turnToolCount = 0;
-      state.errorUntil = state.errorTool = null;
+      state.errorUntil = state.errorTool = state.recoveryUntil = null;
     }
   };
-  const recoveringWork = state.turnHadError ? 'sweat' : work;
 
   switch (event) {
     case 'SessionStart':
-      return { ...state, turnId: null, turnStartedAt: null, turnToolCount: 0, turnHadError: false, bubbleEvents: [], welcome: true, state: 'wave', until: now + doneMs, errorUntil: null, errorTool: null };
+      return { ...state, turnId: null, turnStartedAt: null, turnToolCount: 0, bubbleEvents: [], welcome: true, state: 'wave', until: now + doneMs, errorUntil: null, errorTool: null, recoveryUntil: null };
     case 'PreInvocation':
       start('thinking');
-      return { ...state, turnId, state: state.turnHadError ? 'sweat' : 'thinking' };
+      return { ...state, turnId, state: (old?.turnId && previousWork) || 'thinking', tool: old?.turnId ? old.tool : null };
     case 'PreToolUse':
       start(work);
-      return { ...state, turnId, state: recoveringWork, tool, turnToolCount: state.turnToolCount + 1 };
+      return { ...state, turnId, state: work, tool, turnToolCount: state.turnToolCount + 1 };
     case 'PostToolUse':
     case 'PostInvocation': {
       start(work);
       const error = failed(payload);
       if (error) record('error');
       return {
-        ...state, turnId, state: recoveringWork, tool: relevantTool,
+        ...state, turnId, state: work, tool: relevantTool,
         ...(error && {
-          state: 'error', turnHadError: true, resumeState: recoveringWork, errorUntil: now + errorMs, errorTool: relevantTool
+          state: 'error', resumeState: work, errorUntil: now + errorMs, errorTool: relevantTool,
+          recoveryUntil: now + errorMs + workPoseMs
         })
       };
     }
@@ -91,12 +84,12 @@ function nextState(payload, previous, now) {
       if (old?.event === 'Stop' && now - old.updatedAt < doneMs) return null;
       if (failed(payload) || /ERROR|CANCEL|FAIL|^MAX_|TERMINAL_CUSTOM_HOOK/.test(stopReason)) {
         record('error');
-        return { ...state, turnId: null, state: 'error', resumeState: 'idle', errorUntil: now + errorMs, errorTool: relevantTool };
+        return { ...state, turnId: null, recoveryUntil: null, state: 'error', resumeState: 'idle', errorUntil: now + errorMs, errorTool: relevantTool };
       }
       const reward = old?.turnId && state.turnToolCount >= 4 ? 'spin'
         : old?.turnId && state.turnStartedAt !== null && now - state.turnStartedAt >= 20_000 ? 'proud' : 'done';
       record(reward);
-      return { ...state, turnId: null, completedTurnId: state.errorUntil ? undefined : old?.turnId,
+      return { ...state, turnId: null, recoveryUntil: null, completedTurnId: state.errorUntil ? undefined : old?.turnId,
         state: reward, until: now + doneMs };
     }
     default:

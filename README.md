@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/gemini-chan-preview.gif" width="520" alt="Gemini-chan animation preview" />
+  <img src="docs/images/gemini-chan-preview.gif" width="640" alt="Gemini-chan in the Antigravity sidebar and on the desktop, showing live usage meters, headpats, and animated reactions" />
 </p>
 
 ## Highlights
@@ -112,9 +112,9 @@ node scripts/setup-desktop.mjs
 
 ## Animation States
 
-![A six-by-three grid illustrating 18 Gemini-chan poses](docs/images/states-showcase.png)
+![All 29 Gemini-chan animated states in a six-column, five-row grid](docs/images/states-showcase.png)
 
-*Preview of 18 core poses — all 29 animated states are listed below.*
+*One keyframe from each of Gemini-chan’s 29 animations.*
 
 | State | When you’ll see it in Auto |
 | --- | --- |
@@ -125,7 +125,7 @@ node scripts/setup-desktop.mjs
 | `holo_panels` | Gemini-chan swipes through floating panels during work. |
 | `reading` | The agent reads files or lists directories. |
 | `wrench` | A terminal command is running. |
-| `notes` | Taking notes while reading, searching or idling. |
+| `notes` | Taking notes while thinking, reading, searching, running commands, or idling. |
 | `brainstorm` | A flash of inspiration during thinking time. |
 | `dangling` | The pet is being dragged. |
 | `eat_tokens` | Feed Tokens or a completed turn that adds at least 15,000 context tokens. |
@@ -138,16 +138,18 @@ node scripts/setup-desktop.mjs
 | `pout_turn` | Three quick taps while she works, or five within six seconds while she is idle. |
 | `reset_hype` | A previously low model pool refills to 90% or more. |
 | `searching` | The agent uses a search, find, grep, query, or MCP lookup tool. |
-| `sweat` | The agent resumes work after a tool error in the same turn. |
+| `sweat` | A brief Crunching reaction after a tool error while work continues, or when you tap her while she is busy. |
 | `sleeping` | The pane has been idle for five minutes without agent activity or interaction. |
 | `proud` | A successful turn took at least 20 seconds. |
 | `spin` | A successful turn used four or more tools. |
 | `wave` | Gemini-chan greets you at session start. |
 | `coffee`, `music`, `waiting`, `magic` | Short poses during quiet breaks or relevant work phases. |
 
-Long work phases rotate through related poses every 4.5–6.5 seconds without opening another bubble. Rapid tool changes are grouped so each work pose stays visible for at least 2.8 seconds. When you take out the Feather Wand, move the cursor near Gemini-chan to get her attention, then bring it closer or flick it for a pounce and a bell chime when sound is enabled.
+The sidebar and desktop pet cycle through four related poses about every five seconds during sustained thinking, searching, reading, coding, or terminal work. Repeated calls in the same category keep the cycle going silently. Switching work categories gives the current pose at least 2.8 seconds on screen. After a tool error, Crunching has a single five-second recovery window, then the current work cycle resumes.
 
-**Quiet Bubbles** is on by default and spaces idle remarks about 90–150 seconds apart. Both settings announce task starts, finishes, errors and quota alerts. Turn off **Automatic Bubbles** to mute those announcements and idle remarks. Petting and toy reactions still respond to clicks. Click either desktop ring to open or close its details, or click the other ring to switch.
+When you take out the Feather Wand, move the cursor near Gemini-chan to get her attention, then bring it closer or flick it for a pounce and a bell chime when sound is enabled.
+
+**Quiet Bubbles** is on by default and spaces idle remarks about 90–150 seconds apart. Automatic task and quota announcements are deduplicated per conversation, and each bubble gets five seconds on screen before another automatic bubble can replace it. Petting and toy reactions can still respond immediately. Turn off **Automatic Bubbles** to mute announcements and idle remarks. Click either desktop ring to open or close its details, or click the other ring to switch.
 
 ## Adding Your Own Quotes
 
