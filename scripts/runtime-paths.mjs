@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { languages, normalizeLanguage } from '../sidecars/gemini_chan/i18n.mjs';
 import { isQuotaSelection } from '../sidecars/gemini_chan/quota.mjs';
+import { leasedWork } from './pose-scheduler.mjs';
 
 // Use the same home-relative path in both processes. Plugin hooks and sidecars
 // receive different environment variables from the host.
@@ -40,6 +41,11 @@ function activeSessions(stored, now) {
   return entries.filter(([id, state]) => (id === '' || isConversationId(id)) &&
     Number.isFinite(state?.updatedAt) && now - state.updatedAt < sessionExpiryMs)
     .sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+}
+
+export function countRunningHookSessions(stored, now = Date.now()) {
+  return activeSessions(stored, now).filter(([, state]) =>
+    state.updatedAt <= now && leasedWork(state, now)).length;
 }
 
 export function readHookState(path = hookStatePath, activePath, now = Date.now(), requestedId) {

@@ -8,7 +8,7 @@ import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
-  customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
+  countRunningHookSessions, customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
   desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
   readJson, setUnifiedConfig, settingsPath, toggleDesktopMask, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
@@ -19,7 +19,7 @@ import { resolveVideo, withVideo } from './video-assets.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
 import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
-import { countRunning, emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
+import { emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
 import { fetchAgyQuota } from './quota-client.mjs';
 
 try {
@@ -108,7 +108,7 @@ let manualOneShot;
 let resetUntil = 0;
 let quota = emptyQuota;
 let lastAvailableQuota = emptyQuota;
-let activeCount = null;
+let activeCount = 0;
 let quotaRequest;
 let quotaRefreshQueued = false;
 let lastActivity = Date.now();
@@ -117,33 +117,12 @@ let quotaUpdatedAt = 0;
 let quotaChecked = false;
 const resetMs = 8000;
 
-const address = process.env.ANTIGRAVITY_LS_ADDRESS;
-const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-const conversationsService = '/product.v1.ConversationService/ListConversations';
-
 const storedQuota = readJson(quotaSnapshotPath);
 quota = freshQuota(storedQuota?.quota, storedQuota?.quotaUpdatedAt);
 if (quota.available) {
   lastAvailableQuota = quota;
   quotaUpdatedAt = storedQuota.quotaUpdatedAt;
   quotaChecked = true;
-}
-
-async function rpc(path, headers, payload) {
-  // Only send the host-provided credentials back to the local language server.
-  if (!csrf || !/^(?:localhost|127\.0\.0\.1|\[::1\]):\d+$/i.test(address || '')) return null;
-  try {
-    const response = await fetch('http://' + address + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify(payload),
-      redirect: 'error',
-      signal: AbortSignal.timeout(3500)
-    });
-    return response.ok ? await response.json() : null;
-  } catch {
-    return null;
-  }
 }
 
 function refreshQuota() {
@@ -170,12 +149,10 @@ function refreshQuota() {
   return quotaRequest;
 }
 
-async function refreshConversations() {
-  const data = await rpc(conversationsService, {
-    'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf
-  }, { pageSize: 10, includeArchived: false });
-  const count = countRunning(data);
-  if (count > 0 || activeCount > 0) lastBusy = Date.now();
+function refreshConversations(stored = readJson(hookStatePath)) {
+  const now = Date.now();
+  const count = countRunningHookSessions(stored, now);
+  if (count > 0 || activeCount > 0) lastBusy = now;
   activeCount = count;
   publishQuotaSnapshot();
 }
@@ -571,15 +548,16 @@ await app.run();
 watchFile(quotaRefreshPath, { interval: 1000, persistent: false }, current => {
   if (current.mtimeMs) void refreshQuota();
 });
-watchFile(hookStatePath, { interval: 500, persistent: false }, current => {
-  if (!current.mtimeMs) return;
-  const stopId = readJson(hookStatePath)?.lastStopEvent?.id;
+watchFile(hookStatePath, { interval: 500, persistent: false }, () => {
+  const stored = readJson(hookStatePath);
+  refreshConversations(stored);
+  const stopId = stored?.lastStopEvent?.id;
   if (stopId && stopId !== lastStopId) {
     lastStopId = stopId;
     void refreshQuota();
   }
 });
+refreshConversations();
 void refreshQuota();
-void refreshConversations();
 setInterval(refreshQuota, quotaRefreshIntervalMs).unref();
 setInterval(refreshConversations, 5000).unref();

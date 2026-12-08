@@ -20,7 +20,7 @@ import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHo
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
 import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
 import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
-import { countRunning, emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
+import { emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
 import { fetchAgyQuota, resolveAgyExecutable } from '../sidecars/gemini_chan/quota-client.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
@@ -177,7 +177,7 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
   `], {
     cwd: pluginDir,
     env: { ...process.env, HOME: runtime, USERPROFILE: runtime,
-      GEMINI_CHAN_DATA_DIR: runtime, ANTIGRAVITY_LS_ADDRESS: '',
+      GEMINI_CHAN_DATA_DIR: runtime,
       ANTIGRAVITY_EXECUTABLE_DATA_DIR: scopedHost ? join(runtime, 'host', 'sidecar_data', 'gemini-chan') : '' },
     encoding: 'utf8',
     timeout: 5000
@@ -1916,15 +1916,41 @@ test('countdown and percentage render readable thresholds', () => {
   assert.equal(formatPercent(1), '100%');
 });
 
-test('only running conversations count toward the active fallback', () => {
-  assert.equal(countRunning({ conversations: [
-    { runState: 'RUN_STATE_RUNNING' }, { runState: 'RUN_STATE_IDLE' },
-    null, { runState: 'RUN_STATE_RUNNING' }
-  ] }), 2);
-  assert.equal(countRunning({ conversations: [] }), 0);
-  assert.equal(countRunning(null), null);
-});
+test('sidecar counts local work leases and scopes actions to the foreground conversation', t => {
+  runSidecarTest(t, `
+    const { hookStatePath, quotaSnapshotPath, reportVisibleConversation, updateHookState } = await import('./scripts/runtime-paths.mjs');
+    const { setTimeout: delay } = await import('node:timers/promises');
+    const state = routes.get('GET /api/state');
+    const now = Date.now();
+    function update(id, state) {
+      updateHookState(id, () => ({ conversationId: id, updatedAt: now, ...state }));
+    }
+    update('chat-a', { event: 'PreInvocation', state: 'thinking', turnId: 'a' });
+    update('chat-b', { event: 'PostToolUse', state: 'error', resumeState: 'coding', turnId: 'b' });
+    update('chat-c', { event: 'Stop', state: 'done', turnId: null });
+    update('chat-old', { event: 'PreInvocation', state: 'thinking', turnId: 'old', updatedAt: now - 90_001 });
+    update('chat-future', { event: 'PreInvocation', state: 'thinking', turnId: 'future', updatedAt: now + 10_000 });
+    update('chat-visible', { event: 'SessionStart', state: 'idle', turnId: null });
+    reportVisibleConversation({ conversationId: 'chat-visible', activatedAt: now });
+    await delay(650);
+    assert.equal(state().activeCount, 2);
+    assert.equal(state().conversationId, 'chat-visible');
+    assert.equal(state().work, null);
+    assert.equal(readJson(quotaSnapshotPath).activeCount, 2);
 
+    update('chat-b', { event: 'Stop', state: 'error', resumeState: 'idle', turnId: null });
+    await delay(650);
+    assert.equal(state().activeCount, 1);
+    update('chat-a', { event: 'Stop', state: 'done', turnId: null });
+    await delay(650);
+    assert.equal(state().activeCount, 0);
+
+    // An older flat hook record can still provide a running session.
+    writeJson(hookStatePath, { conversationId: 'legacy', event: 'PreToolUse', state: 'running', updatedAt: Date.now() });
+    await delay(650);
+    assert.equal(state().activeCount, 1);
+  `);
+});
 
 const planner = (input, options = {}) => JSON.stringify({
   type: 'PLANNER_RESPONSE', input_tokens: input, ...options

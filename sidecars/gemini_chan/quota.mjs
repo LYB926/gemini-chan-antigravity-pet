@@ -76,8 +76,3 @@ export function quotaSignals(previous, current) {
     reset: readings.some(([before, pool]) => before?.fraction < 0.25 && pool?.fraction >= 0.9)
   };
 }
-
-export function countRunning(payload) {
-  if (!Array.isArray(payload?.conversations)) return null;
-  return payload.conversations.filter(row => row?.runState === 'RUN_STATE_RUNNING').length;
-}
