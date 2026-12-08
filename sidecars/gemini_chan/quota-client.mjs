@@ -56,7 +56,7 @@ export function resolveAgyExecutable({
 }
 
 export async function fetchAgyQuota({
-  executable, runFile = execFileAsync, timeoutMs = 15_000, env = process.env, home = homedir(), platform = process.platform
+  executable, runFile = execFileAsync, timeoutMs, env = process.env, home = homedir(), platform = process.platform
 } = {}) {
   const command = executable ?? resolveAgyExecutable({ env, home, platform });
   if (!isAbsolutePath(command)) return emptyQuota;
@@ -70,10 +70,22 @@ export async function fetchAgyQuota({
   childEnv.PATH = pathDirs.join(separator);
   try {
     const { stdout } = await runFile(command, ['usage', '--json'], {
-      env: childEnv, timeout: timeoutMs, maxBuffer: 256 * 1024, windowsHide: true
+      env: childEnv, timeout: timeoutMs ?? 15_000, maxBuffer: 256 * 1024, windowsHide: true
     });
     return parseQuota(JSON.parse(stdout));
-  } catch {
-    return emptyQuota;
+  } catch (error) {
+    const detail = `${error?.stderr || ''} ${error?.message || ''}`;
+    const unsupportedUsage = !error?.killed &&
+      typeof error?.code === 'number' &&
+      /(?:unexpected argument|unknown (?:command|subcommand)|unrecognized (?:command|subcommand)).*usage/i.test(detail);
+    if (!unsupportedUsage) return emptyQuota;
+    try {
+      const { stdout } = await runFile(command, ['-p', '/usage', '--output-format', 'json'], {
+        env: childEnv, timeout: timeoutMs ?? 45_000, maxBuffer: 512 * 1024, windowsHide: true
+      });
+      return parseQuota(JSON.parse(stdout));
+    } catch {
+      return emptyQuota;
+    }
   }
 }

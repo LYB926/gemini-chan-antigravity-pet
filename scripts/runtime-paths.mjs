@@ -86,11 +86,14 @@ export function isDesktopSide(side) {
 
 export const displayKeys = ['showPet', 'showQuotaRing', 'showContextRing'];
 export const desktopScales = [0.6, 0.8, 1, 1.2, 1.4];
+const ringDisplayModes = ['always', 'click', 'hidden'];
+const isRingDisplay = value => ringDisplayModes.includes(value);
 const allDesktopItems = (1 << displayKeys.length) - 1;
 const booleanDefaults = {
   showPet: true, showQuotaRing: true, showContextRing: true,
-  sfxEnabled: false, showBubble: true, quietBubbles: true, alwaysOnTop: true,
-  showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true, autoMode: true
+  sfxEnabled: false, showBubble: true, quietBubbles: true, alwaysOnTop: true, showDockIcon: false,
+  showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true, autoMode: true,
+  ignoreReducedMotion: false
 };
 const pinnableActions = new Set(JSON.parse(readFileSync(new URL('../sidecars/gemini_chan/actions.json', import.meta.url), 'utf8'))
   .filter(action => action.oneShot !== true).map(action => action.id));
@@ -101,12 +104,22 @@ const validators = {
   scale: value => desktopScales.includes(value),
   quotaSelection: isQuotaSelection,
   pinned: value => value === null || pinnableActions.has(value),
-  contextRingMode: value => value === 'percent' || value === 'tokens'
+  contextRingMode: value => value === 'percent' || value === 'tokens',
+  quotaRingDisplay: isRingDisplay,
+  contextRingDisplay: isRingDisplay,
+  edgeInset: value => Number.isInteger(value) && value >= 0 && value <= 96
 };
 const lockWait = new Int32Array(new SharedArrayBuffer(4));
 
 export function desktopMask(config) {
   return displayKeys.reduce((mask, key, index) => mask | (config[key] ? 1 << index : 0), 0);
+}
+
+function normalizeRingDisplay(mode, visible) {
+  if (!isRingDisplay(mode)) return visible ? 'always' : 'hidden';
+  if (!visible && mode === 'always') return 'hidden';
+  if (visible && mode === 'hidden') return 'always';
+  return mode;
 }
 
 function normalizeConfig(data) {
@@ -116,6 +129,8 @@ function normalizeConfig(data) {
   const savedMask = data?.lastActiveDesktopMask;
   return {
     ...visibility,
+    quotaRingDisplay: normalizeRingDisplay(data?.quotaRingDisplay, visibility.showQuotaRing),
+    contextRingDisplay: normalizeRingDisplay(data?.contextRingDisplay, visibility.showContextRing),
     pinned: pinnableActions.has(data?.pinned) ? data.pinned : null,
     lastActiveDesktopMask: mask || (Number.isInteger(savedMask) && savedMask > 0 && savedMask <= allDesktopItems
       ? savedMask : allDesktopItems),
@@ -124,6 +139,7 @@ function normalizeConfig(data) {
     scale: validators.scale(data?.scale) ? data.scale : 1,
     quotaSelection: isQuotaSelection(data?.quotaSelection) ? data.quotaSelection : 'gemini:5h',
     contextRingMode: validators.contextRingMode(data?.contextRingMode) ? data.contextRingMode : 'percent',
+    edgeInset: validators.edgeInset(data?.edgeInset) ? data.edgeInset : 0,
     revision: Number.isSafeInteger(data?.revision) && data.revision > 0 ? data.revision : 1
   };
 }
@@ -258,7 +274,17 @@ export function setUnifiedConfig(patch, path = unifiedConfigPath) {
   if (!entries.length || !entries.every(([key, value]) => Object.hasOwn(validators, key) && validators[key](value))) {
     return false;
   }
-  return changeConfig(path, () => patch);
+  return changeConfig(path, current => {
+    const next = { ...patch };
+    for (const [modeKey, boolKey] of [['quotaRingDisplay', 'showQuotaRing'], ['contextRingDisplay', 'showContextRing']]) {
+      if (Object.hasOwn(next, modeKey)) {
+        next[boolKey] = next[modeKey] !== 'hidden';
+      } else if (Object.hasOwn(next, boolKey) && !Object.hasOwn(next, modeKey)) {
+        next[modeKey] = next[boolKey] ? (current[modeKey] === 'click' ? 'click' : 'always') : 'hidden';
+      }
+    }
+    return next;
+  });
 }
 
 export function toggleDesktopMask(path = unifiedConfigPath) {

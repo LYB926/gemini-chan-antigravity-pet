@@ -147,8 +147,21 @@
     </header>
     <fieldset data-desktop-control><legend data-text="Desktop Display">Desktop Display</legend>
       <label><span data-text="Show Pet">Show Pet</span><input type="checkbox" id="pref-showPet"></label>
-      <label><span data-text="Show Quota Ring">Show Quota Ring</span><input type="checkbox" id="pref-showQuotaRing"></label>
-      <label><span data-text="Show Context Ring">Show Context Ring</span><input type="checkbox" id="pref-showContextRing"></label>
+      <label><span data-text="Show Quota Ring">Show Quota Ring</span>
+        <select id="pref-quotaRingDisplay">
+          <option value="always" data-text="Always Show">Always Show</option>
+          <option value="click" data-text="Click to Show">Click to Show</option>
+          <option value="hidden" data-text="Hide">Hide</option>
+        </select>
+      </label>
+      <label><span data-text="Show Context Ring">Show Context Ring</span>
+        <select id="pref-contextRingDisplay">
+          <option value="always" data-text="Always Show">Always Show</option>
+          <option value="click" data-text="Click to Show">Click to Show</option>
+          <option value="hidden" data-text="Hide">Hide</option>
+        </select>
+      </label>
+      <label><span data-text="Show Dock / Taskbar Icon">Show Dock / Taskbar Icon</span><input type="checkbox" id="pref-showDockIcon"></label>
       <label><span data-text="Always on Top">Always on Top</span><input type="checkbox" id="pref-alwaysOnTop"></label>
       <label><span data-text="Layout Side">Layout Side</span>
         <select id="pref-side">
@@ -164,6 +177,12 @@
           <option value="1.2" data-text="Large (120%)">Large (120%)</option>
           <option value="1.4" data-text="Extra Large (140%)">Extra Large (140%)</option>
         </select>
+      </label>
+      <label><span data-text="Edge Inset">Edge Inset</span>
+        <span class="range-control">
+          <input type="range" id="pref-edgeInset" min="0" max="96" step="4" value="0">
+          <output id="pref-edgeInset-value" for="pref-edgeInset">0px</output>
+        </span>
       </label>
       <label><span data-text="Context Ring Readout">Context Ring Readout</span>
         <select id="pref-contextRingMode">
@@ -194,10 +213,12 @@
       <label><span data-text="Automatic Bubbles">Automatic Bubbles</span><input type="checkbox" id="pref-showBubble"></label>
       <label><span data-text="Quiet Bubbles">Quiet Bubbles</span><input type="checkbox" id="pref-quietBubbles"></label>
       <label><span data-text="Sound Effects">Sound Effects</span><input type="checkbox" id="pref-sfxEnabled"></label>
+      <label><span data-text="Ignore Reduced Motion">Ignore Reduced Motion</span><input type="checkbox" id="pref-ignoreReducedMotion"></label>
       <label><span data-text="Language">Language</span>
         <select id="pref-language">
           <option value="en">English</option>
-          <option value="zh">中文</option>
+          <option value="zh">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
           <option value="ja">日本語</option>
         </select>
       </label>

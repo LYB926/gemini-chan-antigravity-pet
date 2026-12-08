@@ -10,7 +10,19 @@ const actionButtons = new Map();
 const imageCache = new Map();
 const videoCache = new Map();
 const placeholder = $('sprite').querySelector('.placeholder').cloneNode(true);
-const motion = matchMedia('(prefers-reduced-motion: reduce)');
+const reducedMotionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+const motionListeners = new Set();
+const motion = {
+  get matches() { return !data?.display?.ignoreReducedMotion && reducedMotionQuery.matches; },
+  addEventListener(type, listener) {
+    if (type === 'change') motionListeners.add(listener);
+    reducedMotionQuery.addEventListener(type, listener);
+  },
+  removeEventListener(type, listener) {
+    if (type === 'change') motionListeners.delete(listener);
+    reducedMotionQuery.removeEventListener(type, listener);
+  }
+};
 const quotaRows = new Map();
 let data;
 let shown;
@@ -19,9 +31,9 @@ let pickers;
 const label = (key, values) => t(language, key, values);
 const sound = createSoundPlayer(window.AudioContext, () => Boolean(data?.settings.sfxEnabled));
 const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
-const settingSwitches = [...displaySwitches, 'alwaysOnTop', 'showSidecarDesktopControls', 'showSidecarContextCard',
-  'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled'];
-const settingChoices = ['side', 'scale', 'contextRingMode', 'quotaSelection', 'language'];
+const settingSwitches = ['showPet', 'alwaysOnTop', 'showDockIcon', 'showSidecarDesktopControls', 'showSidecarContextCard',
+  'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled', 'ignoreReducedMotion'];
+const settingChoices = ['quotaRingDisplay', 'contextRingDisplay', 'side', 'scale', 'edgeInset', 'contextRingMode', 'quotaSelection', 'language'];
 let contextKey;
 let quoteTimer;
 let clearVisual;
@@ -384,6 +396,10 @@ function setLanguage(value) {
 function render(snapshot) {
   const previous = data;
   data = snapshot;
+  const ignoreReducedMotion = Boolean(snapshot.display?.ignoreReducedMotion);
+  const motionChanged = Boolean(previous?.display?.ignoreReducedMotion) !== ignoreReducedMotion;
+  document.documentElement.toggleAttribute?.('data-ignore-reduced-motion', ignoreReducedMotion);
+  if (motionChanged) for (const listener of motionListeners) listener();
   const newLanguage = normalizeLanguage(snapshot.language) !== language;
   if (newLanguage) {
     setLanguage(snapshot.language);
@@ -551,6 +567,10 @@ $('update-dismiss').addEventListener('click', () => {
 function renderSettings(config) {
   for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
   for (const key of settingChoices) $('pref-' + key).value = String(config[key] ?? '');
+  $('pref-quotaRingDisplay').value = config.showQuotaRing === false ? 'hidden' : config.quotaRingDisplay ?? 'always';
+  $('pref-contextRingDisplay').value = config.showContextRing === false ? 'hidden' : config.contextRingDisplay ?? 'always';
+  const edgeValue = $('pref-edgeInset-value');
+  if (edgeValue) edgeValue.textContent = (config.edgeInset ?? 0) + 'px';
   document.documentElement.dataset.desktopControls = String(config.showSidecarDesktopControls !== false);
   const active = data?.desktopPet?.active === true;
   const visible = active && displaySwitches.some(key => config[key]);
@@ -815,8 +835,14 @@ $('settings-button').addEventListener('click', () => {
 });
 for (const key of [...settingSwitches, ...settingChoices]) {
   const control = $('pref-' + key);
+  if (key === 'edgeInset') {
+    control.addEventListener('input', () => {
+      const edgeValue = $('pref-edgeInset-value');
+      if (edgeValue) edgeValue.textContent = control.value + 'px';
+    });
+  }
   control.addEventListener('change', () => {
-    const value = settingSwitches.includes(key) ? control.checked : key === 'scale' ? Number(control.value) : control.value;
+    const value = settingSwitches.includes(key) ? control.checked : key === 'scale' || key === 'edgeInset' ? Number(control.value) : control.value;
     if (key === 'sfxEnabled' && value) void sound.unlock();
     void update('/api/presentation', { key, value }).then(() => {
       if (data?.display) renderSettings(data.display);

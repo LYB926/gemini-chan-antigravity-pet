@@ -15,7 +15,7 @@ import { createContextReader, parseContext } from '../sidecars/gemini_chan/conte
 import { createConversationBubbles, createEventBubbles, createSleepTaps, createToyPlay, createPetPokes, toyCooldownMs } from '../sidecars/gemini_chan/interactions.mjs';
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
-import { clearDesktopRecord, createDesktopController, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { clearDesktopRecord, createDesktopController, electronArgs, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
   reportVisibleConversation, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, writeJson } from '../scripts/runtime-paths.mjs';
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
@@ -28,7 +28,8 @@ import { characterPack, createAntigravityAdapter } from '../desktop/adapters/ant
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
-import { hitsInteractiveRegion, measureVisibleHitRegions, windowHitShape } from '../desktop/hit-test.mjs';
+import { hitsInteractiveRegion, measureVisibleHitRegions, usesWindowShape, windowHitShape, windowVisualShape } from '../desktop/hit-test.mjs';
+import { connectX11InputShape, encodeQueryExtension, encodeResetInputShape, encodeSetupRequest, encodeShapeInputRectangles, parseX11Display, parseXauthority, selectXauthority } from '../desktop/x11-input-shape.mjs';
 import { bindRingPopover, contextRingReadout } from '../desktop/ring-popover.mjs';
 import { characterHitRegion, desktopWindowSize, petNearHorizontalEdge, placeDesktopWindow, positionForSideChange, sidebarWidth } from '../desktop/layout.mjs';
 import { createLogger } from '../desktop/logger.mjs';
@@ -90,7 +91,7 @@ test('all five desktop sizes appear in the drawer and size the window and its zo
   assert.match(main, /submenu: desktopScales\.map/);
   for (const [index, [, scale, label]] of options.entries()) {
     assert.ok(main.includes("'" + label + "'"));
-    for (const language of ['zh', 'ja']) assert.notEqual(translate(language, label), label);
+    for (const language of ['zh', 'zh-TW', 'ja']) assert.notEqual(translate(language, label), label);
     assert.deepEqual(desktopWindowSize(Number(scale), { width: 1024, height: 768 }), {
       scale: Number(scale), width: 384 + index * 128, height: 192 + index * 64
     });
@@ -614,7 +615,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
   assert.ok(toggles.at(-1).activatedAt > focusReport.activatedAt);
   snapshot.display.showPet = false;
   for (const [language, tooltip] of [
-    ['en', 'Show the desktop pet'], ['zh', '点击显示桌宠'], ['ja', 'クリックしてデスクトップペットを表示する']
+    ['en', 'Show the desktop pet'], ['zh', '点击显示桌宠'], ['zh-TW', '點擊顯示桌寵'], ['ja', 'クリックしてデスクトップペットを表示する']
   ]) {
     snapshot.language = language;
     tick();
@@ -1934,6 +1935,19 @@ exit 2
   assert.equal(parsed.available, true);
   assert.deepEqual(quotaPool(parsed, 'gemini:5h'), { name: 'Gemini · 5h', fraction: 0.75, resetTime: late });
 
+  // Older agy versions reject `usage` with exit code 2; fallback invokes `-p /usage --output-format json`.
+  writeFileSync(fakeAgy, `#!/bin/sh
+if [ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ]; then
+  printf '%s\\n' '${JSON.stringify(expectedPayload)}'
+  exit 0
+fi
+echo 'Error: unexpected argument "usage".' >&2
+exit 2
+`, { mode: 0o755 });
+  const fallbackParsed = await fetchAgyQuota({ executable: fakeAgy });
+  assert.equal(fallbackParsed.available, true);
+  assert.deepEqual(quotaPool(fallbackParsed, 'gemini:5h'), { name: 'Gemini · 5h', fraction: 0.75, resetTime: late });
+
   writeFileSync(fakeAgy, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   assert.deepEqual(await fetchAgyQuota({ executable: fakeAgy }), emptyQuota);
 
@@ -2563,15 +2577,16 @@ test('all 29 actions and interaction pools have English, Chinese and Japanese co
   const actions = read('sidecars/gemini_chan/actions.json');
   const en = read('sidecars/gemini_chan/quotes.json');
   const zh = read('sidecars/gemini_chan/quotes-zh.json');
+  const zhTw = read('sidecars/gemini_chan/quotes-zh-TW.json');
   const ja = read('sidecars/gemini_chan/quotes-ja.json');
   const custom = {
     states: { idle: ['Custom purr'] }, ambient: ['Custom whisper'],
-    languages: { ja: { states: { idle: ['追加の台詞'] } } }
+    languages: { 'zh-TW': { states: { idle: ['追加台詞'] } }, ja: { states: { idle: ['追加の台詞'] } } }
   };
-  const books = mergeLocalizedQuotes(actions.map(action => action.id), en, { zh, ja }, custom);
+  const books = mergeLocalizedQuotes(actions.map(action => action.id), en, { zh, 'zh-TW': zhTw, ja }, custom);
   for (const [language, book] of Object.entries(books)) {
     assert.equal(Object.keys(book.states).length, 29);
-    const script = { en: /[a-z]/i, zh: /\p{Script=Han}/u, ja: /\p{Script=Hiragana}/u }[language];
+    const script = { en: /[a-z]/i, zh: /\p{Script=Han}/u, 'zh-TW': /\p{Script=Han}/u, ja: /\p{Script=Hiragana}/u }[language];
     assert.ok(book.ambient.length >= 8);
     assert.match(book.ambient.join(' '), script);
     for (const action of actions) {
@@ -2595,11 +2610,12 @@ test('all 29 actions and interaction pools have English, Chinese and Japanese co
   }
   assert.ok(books.en.states.idle.includes('Custom purr'));
   assert.ok(books.en.ambient.includes('Custom whisper'));
+  assert.ok(books['zh-TW'].states.idle.includes('追加台詞'));
   assert.ok(books.ja.states.idle.includes('追加の台詞'));
   assert.ok(!books.zh.states.idle.includes('Custom purr'));
-  assert.deepEqual(Object.keys(languages), ['en', 'zh', 'ja']);
+  assert.deepEqual(Object.keys(languages), ['en', 'zh', 'zh-TW', 'ja']);
   assert.deepEqual(Object.keys(languages).map(lang => translate(lang, 'Desktop Pet')),
-    ['Desktop Pet', '桌宠', 'デスクトップペット']);
+    ['Desktop Pet', '桌宠', '桌寵', 'デスクトップペット']);
   assert.equal(normalizeLanguage('EN'), 'en');
 });
 
@@ -2616,6 +2632,7 @@ test('unified configuration migrates legacy files once and preserves all eight v
   writeJson(join(directory, 'quota-selection.json'), { id: 'claude:weekly' });
   assert.deepEqual(readUnifiedConfig(path), {
     showPet: false, showQuotaRing: true, showContextRing: false, lastActiveDesktopMask: 2,
+    quotaRingDisplay: 'always', contextRingDisplay: 'hidden', edgeInset: 0, ignoreReducedMotion: false, showDockIcon: false,
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
     side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
     showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
@@ -3008,7 +3025,7 @@ test('desktop shares the 90s work lease and keeps logical work separate from sil
   assert.equal(playback.resolve(rotated), 'brainstorm');
   assert.equal(rotated.work, 'thinking');
   assert.equal(announce(rotated, now), null);
-  for (const [language, thinkingLine] of [['en', /thinking/], ['zh', /思路/], ['ja', /考え中/]]) {
+  for (const [language, thinkingLine] of [['en', /thinking/], ['zh', /思路/], ['zh-TW', /思路/], ['ja', /考え中/]]) {
     const reaction = createPetPokes().react(rotated.work, now, language);
     assert.equal(reaction.id, 'sweat');
     assert.match(reaction.text, thinkingLine);
@@ -3057,6 +3074,7 @@ test('idle rotation offers right-facing edge peek only near the screen’s left 
 
 test('feeding is a localized one-shot and errors take priority', () => {
   assert.equal(translate('zh', 'Feed Tokens'), '投喂 Token');
+  assert.equal(translate('zh-TW', 'Feed Tokens'), '投餵 Token');
   assert.equal(translate('ja', 'Feed Tokens'), 'トークンをあげる');
   const playback = createActionPlayback({ lockAction: true, pinned: 'coding' }, () => 100);
   const { oneShot } = actions.find(action => action.id === 'eat_tokens');
@@ -3684,6 +3702,7 @@ test('compaction announces only increases within one conversation and uses local
   assert.equal(sample('b', 10, 540_000), undefined);
   assert.equal(sample('a', 2, 113_300), undefined);
   assert.equal(contextRingReadout({ available: true, usedPct: 50, usedTokens: 92_000 }, 'percent', 'zh').secondary, '92k · 上下文');
+  assert.equal(contextRingReadout({ available: true, usedPct: 50, usedTokens: 92_000 }, 'percent', 'zh-TW').secondary, '92k · 上下文');
   assert.equal(contextRingReadout({ available: true, usedPct: 50, usedTokens: 92_000 }, 'percent', 'ja').secondary, '92k · 文脈');
 });
 
@@ -3765,7 +3784,7 @@ test('desktop setup prepares an independent runtime and launches the installed p
       assert.equal(file, executable);
       assert.equal(options.cwd, sibling);
       assert.equal(options.env.GEMINI_CHAN_HOST_PID, String(hostPid));
-      assert.deepEqual(args, ['.']);
+      assert.deepEqual(args, ['--ozone-platform=x11', '.']);
       writeJson(pidPath, { pid: 7216, startedAt: 1 });
       const child = new EventEmitter();
       child.unref = () => {};
@@ -3777,7 +3796,7 @@ test('desktop setup prepares an independent runtime and launches the installed p
 
 test('sidebar renders desktop control and update preferences and wires their actions', async t => {
   assert.deepEqual(Object.keys(languages).map(lang => translate(lang, 'Show Desktop Controls')), [
-    'Show Desktop Controls', '显示桌宠控件', 'デスクトップ操作を表示'
+    'Show Desktop Controls', '显示桌宠控件', '顯示桌寵控制項', 'デスクトップ操作を表示'
   ]);
   const html = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
   assert.match(html, /id="pref-showSidecarDesktopControls"/);
@@ -4036,7 +4055,7 @@ test('sidebar renders desktop control and update preferences and wires their act
   await flush();
   assert.deepEqual(selections, ['gemini:weekly', 'gemini:5h']);
 
-  await t.test('update banner, actions, and manual status render in three languages', async () => {
+  await t.test('update banner, actions, and manual status render in four languages', async () => {
     assert.match(html, /<section id="update-banner"[^>]+hidden>/);
     assert.match(html, /id="update-release"[^>]+target="_blank"[^>]+rel="noopener noreferrer"/);
     assert.match(html, /<legend data-text="Sidebar">[\s\S]*?id="pref-checkUpdates"[\s\S]*?id="update-now"/);
@@ -4049,11 +4068,11 @@ test('sidebar renders desktop control and update preferences and wires their act
     assert.equal(get('update-command').hidden, false);
     assert.equal(get('update-command').value, update.command);
 
-    const switchLabel = ['Check for updates', '检查新版本', 'アップデート確認'];
-    const manualLabel = ['Check now', '立即检查', '今すぐ確認'];
-    const available = ['New version 1.0.4', '发现新版本 1.0.4', '新バージョン 1.0.4'];
-    const latest = ['You’re up to date.', '已是最新版本。', '最新版です。'];
-    const failure = ['Update check failed.', '检查失败。', 'アップデートを確認できませんでした。'];
+    const switchLabel = ['Check for updates', '检查新版本', '檢查新版本', 'アップデート確認'];
+    const manualLabel = ['Check now', '立即检查', '立即檢查', '今すぐ確認'];
+    const available = ['New version 1.0.4', '发现新版本 1.0.4', '發現新版本 1.0.4', '新バージョン 1.0.4'];
+    const latest = ['You’re up to date.', '已是最新版本。', '已是最新版本。', '最新版です。'];
+    const failure = ['Update check failed.', '检查失败。', '檢查失敗。', 'アップデートを確認できませんでした。'];
     for (const [index, lang] of Object.keys(languages).entries()) {
       get('pref-language').value = lang;
       get('pref-language').dispatch('change');
@@ -4267,4 +4286,283 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
       AbortSignal.timeout = delay => { timeoutMs = delay; return originalTimeout(delay); };
     `
   });
+});
+
+test('ignoreReducedMotion defaults to false, validates booleans, and has ja/zh translations', ctx => {
+  const { runtime } = bridge(ctx);
+  const configPath = join(runtime, 'unified-config.json');
+  assert.equal(readUnifiedConfig(configPath).ignoreReducedMotion, false);
+  assert.equal(setUnifiedConfig({ ignoreReducedMotion: 'yes' }, configPath), false);
+  assert.equal(setUnifiedConfig({ ignoreReducedMotion: true }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).ignoreReducedMotion, true);
+  assert.equal(translate('ja', 'Ignore Reduced Motion'), 'OS のアニメーション設定を無視');
+  assert.equal(translate('zh', 'Ignore Reduced Motion'), '忽略系统减少动画设置');
+});
+
+test('edgeInset defaults to 0, validates 0..96 integers, shifts edges, and has ja/zh translations', ctx => {
+  const { runtime } = bridge(ctx);
+  const configPath = join(runtime, 'unified-config.json');
+  assert.equal(readUnifiedConfig(configPath).edgeInset, 0);
+  assert.equal(setUnifiedConfig({ edgeInset: -1 }, configPath), false);
+  assert.equal(setUnifiedConfig({ edgeInset: 97 }, configPath), false);
+  assert.equal(setUnifiedConfig({ edgeInset: 12.5 }, configPath), false);
+  assert.equal(setUnifiedConfig({ edgeInset: 64 }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).edgeInset, 64);
+
+  const area = { x: 0, y: 0, width: 1920, height: 1040 };
+  const base = placeDesktopWindow({ x: 2000, y: 500 }, area, { side: 'left', scale: 1, showPet: true, showQuotaRing: true, showContextRing: true, edgeInset: 0 });
+  const inset = placeDesktopWindow({ x: 2000, y: 500 }, area, { side: 'left', scale: 1, showPet: true, showQuotaRing: true, showContextRing: true, edgeInset: 64 });
+  assert.equal(inset.x - base.x, -64);
+  assert.equal(translate('ja', 'Edge Inset'), '画面端の余白詰め');
+  assert.equal(translate('zh', 'Edge Inset'), '贴边缩进');
+});
+
+test('desktop setup runs Electron 45 install.js when npm install omits the binary', { skip: process.platform === 'win32' }, t => {
+  const { runtime } = bridge(t);
+  const binaries = join(runtime, 'bin');
+  const marker = join(runtime, 'installer-ran');
+  mkdirSync(binaries);
+  const executableName = process.platform === 'darwin' ? join('Electron.app', 'Contents', 'MacOS', 'Electron') : 'electron';
+  const fakeNpm = `#!${process.execPath}
+const { mkdirSync, writeFileSync } = require('node:fs');
+mkdirSync('node_modules/.bin', { recursive: true });
+mkdirSync('node_modules/electron', { recursive: true });
+writeFileSync('node_modules/.bin/electron', '');
+writeFileSync('node_modules/electron/install.js', [
+  "const { mkdirSync, writeFileSync } = require('node:fs');",
+  "const { join } = require('node:path');",
+  "writeFileSync(process.env.GEMINI_CHAN_INSTALLER_MARKER, 'ran');",
+  "if (process.env.GEMINI_CHAN_INSTALLER_FAIL === '1') process.exit(1);",
+  "const name = " + JSON.stringify(${JSON.stringify(executableName)}) + ";",
+  "const binary = join(__dirname, 'dist', name);",
+  "mkdirSync(require('node:path').dirname(binary), { recursive: true });",
+  "writeFileSync(join(__dirname, 'path.txt'), name);",
+  "writeFileSync(binary, '', { mode: 0o755 });"
+].join('\\n'));
+`;
+  writeFileSync(join(binaries, 'npm'), fakeNpm, { mode: 0o755 });
+
+  const ok = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
+    env: { ...process.env, PATH: binaries, GEMINI_CHAN_DATA_DIR: runtime, GEMINI_CHAN_INSTALLER_MARKER: marker },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.ifError(ok.error);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(readFileSync(marker, 'utf8'), 'ran');
+  const runtimeDir = join(runtime, 'desktop-runtime');
+  assert.equal(electronExecutable(runtimeDir), join(runtimeDir, 'node_modules', 'electron', 'dist', executableName));
+
+  const runtimeFail = bridge(t).runtime;
+  const failBins = join(runtimeFail, 'bin');
+  const failMarker = join(runtimeFail, 'installer-ran');
+  mkdirSync(failBins);
+  writeFileSync(join(failBins, 'npm'), fakeNpm, { mode: 0o755 });
+  const failed = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
+    env: {
+      ...process.env, PATH: failBins, GEMINI_CHAN_DATA_DIR: runtimeFail,
+      GEMINI_CHAN_INSTALLER_MARKER: failMarker, GEMINI_CHAN_INSTALLER_FAIL: '1'
+    },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Download Electron by running node/);
+});
+
+test('Linux desktop launches pass --ozone-platform=x11 and Wayland sessions use padded window shapes', () => {
+  assert.deepEqual(electronArgs('linux'), ['--ozone-platform=x11', '.']);
+  assert.deepEqual(electronArgs('darwin'), ['.']);
+  assert.deepEqual(electronArgs('win32'), ['.']);
+
+  assert.equal(usesWindowShape('linux', { WAYLAND_DISPLAY: 'wayland-1' }), true);
+  assert.equal(usesWindowShape('linux', { XDG_SESSION_TYPE: 'wayland' }), true);
+  assert.equal(usesWindowShape('linux', { DISPLAY: ':0', XDG_SESSION_TYPE: 'x11' }), false);
+  assert.equal(usesWindowShape('darwin', { WAYLAND_DISPLAY: 'wayland-1' }), false);
+  assert.equal(usesWindowShape('win32', { XDG_SESSION_TYPE: 'wayland' }), false);
+
+  const shape = windowVisualShape([
+    { x: 184, y: 240, width: 52, height: 52, circle: true },
+    { x: 320, y: 50, width: 228, height: 254, cornerRadius: 48 },
+    { x: 10, y: 20, width: 220, height: 80, cornerRadius: 14 }
+  ], 0.8, { width: 512, height: 256 });
+  assert.equal(shape.length, 3);
+  for (const rect of shape) {
+    assert.ok(Number.isInteger(rect.x) && Number.isInteger(rect.y));
+    assert.ok(Number.isInteger(rect.width) && Number.isInteger(rect.height));
+    assert.ok(rect.x >= 0 && rect.y >= 0);
+    assert.ok(rect.x + rect.width <= 512 && rect.y + rect.height <= 256);
+    assert.ok(rect.width > 0 && rect.height > 0);
+  }
+  assert.ok(shape[1].width > Math.ceil(228 * 0.8));
+  assert.equal(shape[2].x, 0);
+  assert.equal(shape[2].y, 1);
+});
+
+test('X11 input shape client parses display and Xauthority and encodes SHAPE ShapeInput requests', async () => {
+  assert.deepEqual(parseX11Display(':0'), { socketPath: '/tmp/.X11-unix/X0', host: '', displayNumber: '0' });
+  assert.deepEqual(parseX11Display('unix:2.1'), { socketPath: '/tmp/.X11-unix/X2', host: '', displayNumber: '2' });
+  assert.equal(parseX11Display('127.0.0.1:10.0'), null);
+  assert.equal(parseX11Display('invalid'), null);
+
+  function authEntry(family, address, number, name, data) {
+    const parts = [address, number, name].map(text => Buffer.from(text, 'utf8'));
+    parts.push(Buffer.from(data));
+    const total = 2 + parts.reduce((sum, part) => sum + 2 + part.length, 0);
+    const buffer = Buffer.alloc(total);
+    buffer.writeUInt16BE(family, 0);
+    let offset = 2;
+    for (const part of parts) {
+      buffer.writeUInt16BE(part.length, offset);
+      part.copy(buffer, offset + 2);
+      offset += 2 + part.length;
+    }
+    return buffer;
+  }
+  const cookieA = Buffer.from([1, 2, 3, 4]);
+  const cookieB = Buffer.from([5, 6, 7, 8]);
+  const rawAuth = Buffer.concat([
+    authEntry(65535, '', '0', 'MIT-MAGIC-COOKIE-1', cookieA),
+    authEntry(256, 'workstation', '0', 'MIT-MAGIC-COOKIE-1', cookieB)
+  ]);
+  const parsedAuth = parseXauthority(rawAuth);
+  assert.equal(parsedAuth.length, 2);
+  assert.deepEqual(selectXauthority(parsedAuth, parseX11Display(':0'), 'workstation').data, cookieB);
+  assert.deepEqual(selectXauthority(parsedAuth, parseX11Display(':0'), 'other-host').data, cookieA);
+
+  const setup = encodeSetupRequest({ name: 'MIT-MAGIC-COOKIE-1', data: cookieB });
+  assert.equal(setup[0], 0x6c);
+  assert.equal(setup.readUInt16LE(2), 11);
+  assert.equal(setup.readUInt16LE(6), 18);
+  assert.equal(setup.readUInt16LE(8), 4);
+  assert.equal(setup.length % 4, 0);
+
+  const query = encodeQueryExtension('SHAPE');
+  assert.equal(query[0], 98);
+  assert.equal(query.readUInt16LE(4), 5);
+  assert.equal(query.subarray(8, 13).toString('ascii'), 'SHAPE');
+
+  const rectPacket = encodeShapeInputRectangles(129, 0x2000003, [{ x: 10, y: 20, width: 30, height: 40 }]);
+  assert.equal(rectPacket[0], 129);
+  assert.equal(rectPacket[1], 1);
+  assert.equal(rectPacket.readUInt16LE(2), 6);
+  assert.equal(rectPacket[4], 0); // ShapeSet
+  assert.equal(rectPacket[5], 2); // ShapeInput
+  assert.equal(rectPacket.readUInt32LE(8), 0x2000003);
+  assert.deepEqual([
+    rectPacket.readInt16LE(16), rectPacket.readInt16LE(18),
+    rectPacket.readUInt16LE(20), rectPacket.readUInt16LE(22)
+  ], [10, 20, 30, 40]);
+
+  const resetPacket = encodeResetInputShape(129, 0x2000003);
+  assert.equal(resetPacket[0], 129);
+  assert.equal(resetPacket[1], 2); // X_ShapeMask
+  assert.equal(resetPacket[5], 2); // ShapeInput
+  assert.equal(resetPacket.readUInt32LE(16), 0); // None
+
+  // Handshake against a mock X11 socket
+  const writes = [];
+  const socket = new EventEmitter();
+  socket.write = data => {
+    writes.push(Buffer.from(data));
+    if (writes.length === 1) {
+      const header = Buffer.alloc(8);
+      header[0] = 1;
+      header.writeUInt16LE(5, 6); // 20-byte body
+      const body = Buffer.alloc(20);
+      body.writeUInt16LE(1024, 18); // maxRequestWords
+      socket.emit('data', Buffer.concat([header, body]));
+    } else if (writes.length === 2) {
+      const reply = Buffer.alloc(32);
+      reply[0] = 1;
+      reply[8] = 1; // SHAPE present
+      reply[9] = 131; // major opcode
+      socket.emit('data', reply);
+    }
+  };
+  socket.end = () => socket.emit('close');
+  socket.destroy = () => socket.emit('close');
+  const pending = connectX11InputShape({
+    env: { DISPLAY: ':0' },
+    connect() {
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    }
+  });
+  const client = await pending;
+  assert.ok(client);
+  assert.equal(client.maxRects, 510);
+  assert.equal(client.setRectangles(0x2000003, [{ x: 1, y: 2, width: 3, height: 4 }]), true);
+  assert.equal(writes[2][0], 131);
+  assert.equal(writes[2][1], 1);
+  assert.equal(writes[2][5], 2);
+  assert.equal(client.setRectangles(0x2000003, null), true);
+  assert.equal(writes[3][0], 131);
+  assert.equal(writes[3][1], 2);
+  client.close();
+  assert.equal(client.setRectangles(0x2000003, null), false);
+});
+
+test('showDockIcon hides macOS Dock by default, validates booleans, and wires Dock/Taskbar toggles', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-dock-toggle-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const configPath = join(directory, 'unified-config.json');
+  assert.equal(readUnifiedConfig(configPath).showDockIcon, false);
+  assert.equal(setUnifiedConfig({ showDockIcon: 'yes' }, configPath), false);
+  assert.equal(setUnifiedConfig({ showDockIcon: true }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).showDockIcon, true);
+
+  const sidecarHtml = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
+  assert.ok(sidecarHtml.includes('id="pref-showDockIcon"'));
+
+  const desktopMain = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
+  assert.match(desktopMain, /app\.dock\?\.hide\(\)/);
+  assert.match(desktopMain, /app\.dock\?\.show\(\)/);
+  assert.match(desktopMain, /window\.setSkipTaskbar\(!show\)/);
+  assert.match(desktopMain, /skipTaskbar: !presentation\.showDockIcon/);
+
+  for (const lang of ['en', 'zh', 'ja']) {
+    assert.ok(translate(lang, 'Show Dock Icon').length > 0);
+    assert.ok(translate(lang, 'Show Taskbar Icon').length > 0);
+    assert.ok(translate(lang, 'Show Dock / Taskbar Icon').length > 0);
+  }
+});
+
+test('3-state ring display supports always/click/hidden, two-way syncs booleans, and coexists with single-click headpat', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-ring-click-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const configPath = join(directory, 'unified-config.json');
+  const defaults = readUnifiedConfig(configPath);
+  assert.equal(defaults.quotaRingDisplay, 'always');
+  assert.equal(defaults.contextRingDisplay, 'always');
+  assert.equal(setUnifiedConfig({ quotaRingDisplay: 'sometimes' }, configPath), false);
+  assert.equal(setUnifiedConfig({ contextRingDisplay: 1 }, configPath), false);
+
+  assert.equal(setUnifiedConfig({ quotaRingDisplay: 'click', contextRingDisplay: 'hidden' }, configPath), true);
+  const updated = readUnifiedConfig(configPath);
+  assert.equal(updated.quotaRingDisplay, 'click');
+  assert.equal(updated.showQuotaRing, true);
+  assert.equal(updated.contextRingDisplay, 'hidden');
+  assert.equal(updated.showContextRing, false);
+
+  assert.equal(setUnifiedConfig({ showContextRing: true }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).contextRingDisplay, 'always');
+  assert.equal(setUnifiedConfig({ showQuotaRing: false }, configPath), true);
+  assert.equal(readUnifiedConfig(configPath).quotaRingDisplay, 'hidden');
+
+  const sidecarHtml = readFileSync(join(root, 'sidecars/gemini_chan/index.html'), 'utf8');
+  assert.ok(sidecarHtml.includes('id="pref-quotaRingDisplay"'));
+  assert.ok(sidecarHtml.includes('id="pref-contextRingDisplay"'));
+  assert.match(sidecarHtml, /<option value="click" data-text="Click to Show">/);
+
+  const desktopMain = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
+  assert.match(desktopMain, /\['Always Show', 'always'\], \['Click to Show', 'click'\], \['Hide', 'hidden'\]/);
+
+  const desktopRenderer = readFileSync(join(root, 'desktop/renderer.js'), 'utf8');
+  assert.match(desktopRenderer, /function togglePetRings\(\)/);
+  assert.match(desktopRenderer, /togglePetRings\(\);\s*api\.headpat\(\);/);
+
+  for (const lang of ['en', 'zh', 'ja']) {
+    assert.ok(translate(lang, 'Always Show').length > 0);
+    assert.ok(translate(lang, 'Click to Show').length > 0);
+    assert.ok(translate(lang, 'Hide').length > 0);
+  }
 });

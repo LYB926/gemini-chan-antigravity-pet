@@ -11,7 +11,8 @@ import { createCompactionTracker } from '../scripts/context-engine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
 import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
 import { loadCharacter } from './character-loader.mjs';
-import { hitsInteractiveRegion } from './hit-test.mjs';
+import { hitsInteractiveRegion, usesWindowShape, windowHitShape, windowVisualShape } from './hit-test.mjs';
+import { connectX11InputShape } from './x11-input-shape.mjs';
 import { baseSize, desktopAnchorPoint, petNearHorizontalEdge, placeDesktopWindow, sidebarWidth } from './layout.mjs';
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
@@ -27,6 +28,7 @@ const localFile = path => fileURLToPath(new URL(path, import.meta.url));
 const log = createLogger(join(dirname(preferencesPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
+const shapedInput = usesWindowShape(process.platform, process.env);
 const visibilityShortcut = 'CommandOrControl+Shift+G';
 const sides = [['Left', 'left'], ['Right', 'right']];
 const sizeLabels = ['Small (60%)', 'Compact (80%)', 'Normal (100%)', 'Large (120%)', 'Extra Large (140%)'];
@@ -36,6 +38,7 @@ const groups = [
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (x11) app.commandLine.appendSwitch('ozone-platform', 'x11');
+if (mac && !readUnifiedConfig().showDockIcon) app.dock?.hide();
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on('uncaughtExceptionMonitor', (error, origin) => log(origin, error));
@@ -108,13 +111,17 @@ async function start() {
   let exiting = false;
   let rects = [];
   let windowScale;
+  let displayScaleFactor = 1;
+  let windowSize = baseSize;
   let ignoringMouse;
+  let appliedShapeKey;
+  const inputShape = shapedInput ? await connectX11InputShape() : null;
 
   const window = new BrowserWindow({
     ...baseSize, title: character.name, icon: character.logoPath,
     transparent: true, backgroundColor: '#00000000', frame: false, hasShadow: false,
     resizable: false, maximizable: false, fullscreenable: false,
-    focusable: false, thickFrame: false, skipTaskbar: true, show: false,
+    focusable: false, thickFrame: false, skipTaskbar: !presentation.showDockIcon, show: false,
     ...(mac && { type: 'panel', enableLargerThanScreen: true }),
     webPreferences: { preload: localFile('./preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false }
   });
@@ -138,7 +145,19 @@ async function start() {
     window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   }
   setAlwaysOnTop();
-  setMouseIgnored(true);
+  if (!shapedInput) setMouseIgnored(true);
+
+  async function syncDockVisibility(show) {
+    if (mac) {
+      if (show) {
+        try { await app.dock?.show(); }
+        catch (error) { log('Could not show Dock icon', error); }
+      } else app.dock?.hide();
+      if (exiting || window.isDestroyed() || presentation.showDockIcon !== show) return;
+      window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+      setAlwaysOnTop();
+    } else window.setSkipTaskbar(!show);
+  }
 
   function setAlwaysOnTop() {
     if (settings.alwaysOnTop) window.setAlwaysOnTop(true, 'screen-saver', 1);
@@ -152,8 +171,35 @@ async function start() {
     ignoringMouse = value;
   }
 
+  function syncShape() {
+    if (window.isDestroyed() || !shapedInput) return;
+    const full = drag || current?.toy === 'feather' || !rects.length || !windowScale;
+    if (inputShape) {
+      const handle = window.getNativeWindowHandle();
+      const xid = handle.length >= 4 ? handle.readUInt32LE(0) : 0;
+      const shape = full ? null : windowHitShape(rects, windowScale * displayScaleFactor);
+      const key = shape === null ? 'x11:full' : 'x11:' + JSON.stringify(shape);
+      if (key === appliedShapeKey) return;
+      if (inputShape.setRectangles(xid, shape)) appliedShapeKey = key;
+      return;
+    }
+    if (typeof window.setShape !== 'function') return;
+    const shape = full
+      ? [{ x: 0, y: 0, width: windowSize.width, height: windowSize.height }]
+      : windowVisualShape(rects, windowScale, windowSize);
+    const key = 'win:' + JSON.stringify(shape);
+    if (key === appliedShapeKey) return;
+    appliedShapeKey = key;
+    window.setShape(shape);
+  }
+
   function syncInput(cursor) {
-    if (!window.isDestroyed() && !drag && window.isVisible() && position) {
+    if (window.isDestroyed() || !window.isVisible() || !position) return;
+    if (shapedInput) {
+      syncShape();
+      return;
+    }
+    if (!drag) {
       setMouseIgnored(!hitsInteractiveRegion(cursor ?? screen.getCursorScreenPoint(), position, windowScale, rects));
     }
   }
@@ -169,8 +215,9 @@ async function start() {
 
   function pollInput() {
     if (window.isDestroyed() || !window.isVisible() || drag) return;
+    if (shapedInput && current?.toy !== 'feather') return;
     const cursor = screen.getCursorScreenPoint();
-    syncInput(cursor);
+    if (!shapedInput) syncInput(cursor);
     if (current?.toy === 'feather') pushCursor(cursor);
   }
 
@@ -179,6 +226,8 @@ async function start() {
       ? screen.getDisplayNearestPoint(desktopAnchorPoint(target, fromSide, fromScale ?? settings.scale, presentation))
       : screen.getPrimaryDisplay();
     const { x, y, scale, width, height, side } = placeDesktopWindow(target, display.workArea, presentation, fromSide, fromScale);
+    windowSize = { width, height };
+    displayScaleFactor = display.scaleFactor || 1;
     window.setBounds({ x, y, width, height });
     const changedSide = layoutSide !== side;
     layoutSide = side;
@@ -209,6 +258,7 @@ async function start() {
         (!presentation.showBubble && !currentQuote?.interactive)) currentQuote = undefined;
     if (previous.showPet && !presentation.showPet) toy.select(null);
     if (previous.side !== presentation.side || previous.scale !== presentation.scale ||
+        previous.edgeInset !== presentation.edgeInset ||
         displayKeys.some(key => previous[key] !== presentation[key])) {
       settings.side = presentation.side;
       settings.scale = presentation.scale;
@@ -222,6 +272,9 @@ async function start() {
     if (settings.alwaysOnTop !== presentation.alwaysOnTop) {
       settings.alwaysOnTop = presentation.alwaysOnTop;
       setAlwaysOnTop();
+    }
+    if (previous.showDockIcon !== presentation.showDockIcon) {
+      syncDockVisibility(presentation.showDockIcon);
     }
     settings.showBubble = presentation.showBubble;
     settings.quietBubbles = presentation.quietBubbles;
@@ -244,7 +297,7 @@ async function start() {
     if (exiting || window.isDestroyed() || page.isCrashed()) return;
     syncConfig(forceConfig);
     syncToy();
-    const { showPet, showQuotaRing, showContextRing: showContext, language, sfxEnabled, contextRingMode } = presentation;
+    const { showPet, showQuotaRing, showContextRing: showContext, language, sfxEnabled, contextRingMode, ignoreReducedMotion } = presentation;
     // Desktop playback schedules its own idle actions while the adapter tracks work and quotas.
     const snapshot = source.snapshot(false, quotaSelection, true);
     const now = Date.now();
@@ -334,7 +387,8 @@ async function start() {
       quotaRows = rows;
     }
     const next = { action, side: layoutSide, conversationId: visibleConversation, showBubble: settings.showBubble,
-      showPet, showQuotaRing, language, sfxEnabled, patCount, sleepyTapCount, compaction,
+      showPet, showQuotaRing, language, sfxEnabled, ignoreReducedMotion, patCount, sleepyTapCount, compaction,
+      quotaRingDisplay: presentation.quotaRingDisplay, contextRingDisplay: presentation.contextRingDisplay,
       playbackToken: clip?.token,
       quotaFraction: snapshot.primaryPool?.fraction,
       quotaLabel: snapshot.primaryPool?.name ?? quotaEntries.find(entry => entry.id === quotaSelection)?.name, quotaRows,
@@ -342,8 +396,10 @@ async function start() {
       toy: showPet && !drag && (toyEligible || playingToy && !error) ? toy.kind : null,
       toyBurst: toy.burst };
     if (!current || Object.keys(next).some(key => current[key] !== next[key])) {
+      const toyChanged = current?.toy !== next.toy;
       page.send('pet:update', next);
       current = next;
+      if (shapedInput && toyChanged) syncShape();
     }
     const completion = completionCue(snapshot.state, snapshot.state === 'reset_hype'
       ? snapshot.resetUntil : snapshot.eventId, !!snapshot.hookOneShotToken);
@@ -422,6 +478,7 @@ async function start() {
     else {
       place();
       window.showInactive();
+      syncDockVisibility(presentation.showDockIcon);
       syncInput();
     }
     update();
@@ -461,8 +518,13 @@ async function start() {
         }
       } },
       shared('Show Pet', 'showPet'),
-      shared('Show Quota Ring', 'showQuotaRing'),
-      shared('Show Context Ring', 'showContextRing'),
+      ...[['Show Quota Ring', 'quotaRingDisplay'], ['Show Context Ring', 'contextRingDisplay']].map(([key, setting]) => ({
+        label: label(key), submenu: [['Always Show', 'always'], ['Click to Show', 'click'], ['Hide', 'hidden']].map(([text, mode]) => ({
+          label: label(text), type: 'radio', checked: prefs[setting] === mode,
+          click: () => changePresentation(setting, mode)
+        }))
+      })),
+      shared(mac ? 'Show Dock Icon' : 'Show Taskbar Icon', 'showDockIcon'),
       { label: label('Quota Ring'), submenu: quotaEntries.map(({ id, name }) => ({
         label: quotaName(language, name), type: 'radio', checked: prefs.quotaSelection === id,
         click: () => changePresentation('quotaSelection', id)
@@ -481,6 +543,7 @@ async function start() {
       ] },
       shared('Automatic Bubbles', 'showBubble'),
       shared('Sound Effects', 'sfxEnabled'),
+      shared('Ignore Reduced Motion', 'ignoreReducedMotion'),
       { label: label('Language'), submenu: Object.entries(languages).map(([id, name]) => ({
         label: name, type: 'radio', checked: id === language, click: () => changePresentation('language', id)
       })) },
@@ -592,7 +655,18 @@ async function start() {
     catch (error) { log('Could not request quota refresh', error); }
   });
   listen('pet:menu', () => {
-    buildMenu().popup({ window });
+    if (window.isDestroyed()) return;
+    const win32 = process.platform === 'win32';
+    if (win32) {
+      window.setFocusable(true);
+      window.focus();
+    }
+    buildMenu().popup({
+      window,
+      callback: () => {
+        if (win32 && !window.isDestroyed()) window.setFocusable(false);
+      }
+    });
   });
   listen('pet:hit-regions', regions => {
     if (!Array.isArray(regions) || regions.length > 6 || !regions.every(rect =>
@@ -607,7 +681,8 @@ async function start() {
     const [x, y] = window.getPosition();
     drag = { cursor: screen.getCursorScreenPoint(), position: { x, y }, moving: false,
       side: layoutSide, scale: windowScale, character: character === true, before: current?.action.id };
-    setMouseIgnored(false);
+    if (shapedInput) syncShape();
+    else setMouseIgnored(false);
   });
   listen('pet:drag-move', moveDrag);
   listen('pet:drag-cancel', endDrag);
@@ -630,6 +705,7 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
     stopWatchdog?.();
+    inputShape?.close();
     save();
   });
   window.on('close', event => {
@@ -641,10 +717,13 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
   });
-  window.on('show', () => syncInput());
+  window.on('show', () => {
+    appliedShapeKey = undefined;
+    syncInput();
+  });
   window.on('hide', () => {
     endDrag();
-    setMouseIgnored(true);
+    if (!shapedInput) setMouseIgnored(true);
   });
 
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
@@ -676,6 +755,7 @@ async function start() {
   place();
   log('Desktop pet started', { platform: process.platform, scale: windowScale, position });
   window.showInactive();
+  syncDockVisibility(presentation.showDockIcon);
   syncInput();
   configMonitor = watchUnifiedConfig(() => update());
   update();
