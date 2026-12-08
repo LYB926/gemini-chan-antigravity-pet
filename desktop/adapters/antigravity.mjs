@@ -8,7 +8,7 @@ import {
   readActiveConversation, readContextSnapshot, readConversationAppData, readHookState, readJson, writeJson
 } from '../../scripts/runtime-paths.mjs';
 import { createHookOneShots, createIdleCycle } from '../../sidecars/gemini_chan/idle.mjs';
-import { emptyQuota, quotaPool, quotaSignals } from '../../sidecars/gemini_chan/quota.mjs';
+import { emptyQuota, freshQuota, quotaPool, quotaSignals } from '../../sidecars/gemini_chan/quota.mjs';
 import { createQuotePicker } from '../../sidecars/gemini_chan/quotes.mjs';
 import { trackQuotaStep } from '../quota.mjs';
 
@@ -82,8 +82,7 @@ export function createAntigravityAdapter(character, {
       const hookOneShot = hookOneShots.resolve(hook, now);
       const status = readJson(quotaFile);
       const recent = now - status?.updatedAt < 15_000 ? status : null;
-      const quota = now - status?.quotaUpdatedAt < 75_000 && Array.isArray(status.quota?.pools)
-        ? status.quota : emptyQuota;
+      const quota = freshQuota(status?.quota, status?.quotaUpdatedAt, now);
       const primaryPool = quotaPool(quota, quotaSelection);
       const step = trackQuotaStep(quotaBaseline, primaryPool);
       quotaBaseline = step.baseline;

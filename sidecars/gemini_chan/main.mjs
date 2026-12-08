@@ -8,7 +8,7 @@ import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
-  customQuotesPath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
+  customQuotesPath, hookStatePath, quotaRefreshPath, quotaSnapshotPath, isConversationId,
   desktopMask, desktopRuntimeDir, desktopToyPath, displayKeys, readActiveConversation, readContextSnapshot, readHookState, readUnifiedConfig, reportVisibleConversation,
   readJson, setUnifiedConfig, settingsPath, toggleDesktopMask, writeContextSnapshot, writeJson
 } from '../../scripts/runtime-paths.mjs';
@@ -19,7 +19,8 @@ import { resolveVideo, withVideo } from './video-assets.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
 import { completionCue, soundForAction } from './sfx.mjs';
 import { formatCountdown, formatPercent } from './quota-format.mjs';
-import { countRunning, emptyQuota, parseQuota, quotaGroups, quotaPool, quotaSignals } from './quota.mjs';
+import { countRunning, emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
+import { fetchAgyQuota } from './quota-client.mjs';
 
 try {
   const runtimeDir = dirname(desktopRuntimeDir);
@@ -109,16 +110,24 @@ let quota = emptyQuota;
 let lastAvailableQuota = emptyQuota;
 let activeCount = null;
 let quotaRequest;
+let quotaRefreshQueued = false;
 let lastActivity = Date.now();
 let lastBusy = 0;
 let quotaUpdatedAt = 0;
+let quotaChecked = false;
 const resetMs = 8000;
 
 const address = process.env.ANTIGRAVITY_LS_ADDRESS;
 const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-const quotaService = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
-const quotaSummaryService = '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary';
 const conversationsService = '/product.v1.ConversationService/ListConversations';
+
+const storedQuota = readJson(quotaSnapshotPath);
+quota = freshQuota(storedQuota?.quota, storedQuota?.quotaUpdatedAt);
+if (quota.available) {
+  lastAvailableQuota = quota;
+  quotaUpdatedAt = storedQuota.quotaUpdatedAt;
+  quotaChecked = true;
+}
 
 async function rpc(path, headers, payload) {
   // Only send the host-provided credentials back to the local language server.
@@ -138,19 +147,25 @@ async function rpc(path, headers, payload) {
 }
 
 function refreshQuota() {
-  quotaRequest ??= (async () => {
-    const headers = { 'x-codeium-csrf-token': csrf };
-    const [status, summary] = await Promise.all([
-      rpc(quotaService, headers, {}),
-      rpc(quotaSummaryService, { ...headers, 'Connect-Protocol-Version': '1' }, {})
-    ]);
-    quota = parseQuota(status, summary);
-    quotaUpdatedAt = Date.now();
-    if (quota.available) {
-      if (quotaSignals(lastAvailableQuota, quota).reset) resetUntil = Date.now() + resetMs;
-      lastAvailableQuota = quota;
-    }
-    publishQuotaSnapshot();
+  if (quotaRequest) {
+    quotaRefreshQueued = true;
+    return quotaRequest;
+  }
+  quotaRequest = (async () => {
+    do {
+      quotaRefreshQueued = false;
+      const next = await fetchAgyQuota();
+      const now = Date.now();
+      if (next.available) {
+        if (quotaSignals(lastAvailableQuota, next).reset) resetUntil = now + resetMs;
+        quota = lastAvailableQuota = next;
+        quotaUpdatedAt = now;
+      } else {
+        quota = freshQuota(lastAvailableQuota, quotaUpdatedAt, now);
+      }
+      quotaChecked = true;
+      publishQuotaSnapshot();
+    } while (quotaRefreshQueued);
   })().finally(() => { quotaRequest = null; });
   return quotaRequest;
 }
@@ -166,7 +181,7 @@ async function refreshConversations() {
 }
 
 function publishQuotaSnapshot() {
-  if (!quotaUpdatedAt) return;
+  if (!quotaChecked) return;
   try {
     writeJson(quotaSnapshotPath, { quota, quotaUpdatedAt, activeCount, lastBusy, resetUntil, updatedAt: Date.now() });
   } catch {
@@ -248,6 +263,8 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   const { language } = presentation;
   if (bubbles.notice && (bubbles.notice.language !== language ||
       !settings.showBubble && !bubbles.notice.interactive)) bubbles.notice = undefined;
+  const currentQuota = freshQuota(quota, quotaUpdatedAt, now);
+  const quotaLow = quotaSignals(emptyQuota, currentQuota).low;
   const globalBusy = foreground === undefined && activeCount > 0;
   const followTask = settings.autoMode || pinned === 'sleeping' && Boolean(hookWork);
   const error = followTask && hook?.errorUntil > now;
@@ -257,7 +274,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   else if (hookOneShot) state = hookOneShot.state;
   else if (resetUntil > now && finishedReset !== resetUntil) state = 'reset_hype';
   else if (hookWork || (!stoppedWithError && globalBusy)) state = hookWork || 'thinking';
-  else if (!clips.active) state = idleState(now, activityAt, true, quotaSignals(emptyQuota, quota).low);
+  else if (!clips.active) state = idleState(now, activityAt, true, quotaLow);
   const work = followTask ? hookWork || (globalBusy && !stoppedWithError ? 'thinking' : null)
     : isWorking(pinned) ? pinned : null;
   const poke = petPokes.resolve(work, now);
@@ -270,7 +287,7 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     eventId: hook?.eventId,
     turnId: settings.autoMode && hookWork ? hook.turnId : undefined,
     bubbleEvents: settings.autoMode ? hook?.bubbleEvents : undefined,
-    quotaLow: quotaSignals(emptyQuota, quota).low, activityAt,
+    quotaLow, activityAt,
     idleEligible: settings.autoMode && !clips.active && !manualOneShot
   }, now, settings.quietBubbles, {
     enabled: settings.showBubble,
@@ -328,12 +345,11 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
     desktopSide: presentation.side,
     quotaSelection: presentation.quotaSelection,
     quota: {
-      plan: quota.plan,
-      available: quota.available,
+      available: currentQuota.available,
       groups: quotaGroups.map(({ name, entries }) => ({
         name,
         rows: entries.map(({ id, period }) => {
-          const pool = quotaPool(quota, id);
+          const pool = quotaPool(currentQuota, id);
           return {
             id, period,
             fraction: pool?.fraction ?? null,
@@ -549,11 +565,31 @@ app.api('/api/quota/refresh', async data => {
   return snapshot(data);
 });
 
+const completionIds = new Set(['done', 'proud', 'spin', 'error']);
+
+function latestStopId() {
+  const stored = readJson(hookStatePath);
+  const latest = stored?.sessions && typeof stored.sessions === 'object'
+    ? stored.sessions[stored.latestConversationId ?? ''] : undefined;
+  if (latest?.event === 'Stop') return latest.eventId;
+  return latest?.bubbleEvents?.findLast(item => completionIds.has(item?.id))?.eventId;
+}
+
+let lastStopId = latestStopId();
+
 await app.run();
 watchFile(quotaRefreshPath, { interval: 1000, persistent: false }, current => {
   if (current.mtimeMs) void refreshQuota();
 });
+watchFile(hookStatePath, { interval: 500, persistent: false }, current => {
+  if (!current.mtimeMs) return;
+  const stopId = latestStopId();
+  if (stopId && stopId !== lastStopId) {
+    lastStopId = stopId;
+    void refreshQuota();
+  }
+});
 void refreshQuota();
 void refreshConversations();
-setInterval(refreshQuota, 30_000).unref();
+setInterval(refreshQuota, quotaRefreshIntervalMs).unref();
 setInterval(refreshConversations, 5000).unref();
