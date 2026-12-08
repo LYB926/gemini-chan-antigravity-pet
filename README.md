@@ -160,9 +160,18 @@ When you take out the Feather Wand, move the cursor near Gemini-chan to get her 
 
 **Quiet Bubbles** is on by default and spaces idle remarks about 90–150 seconds apart. Automatic task and quota announcements are deduplicated per conversation, and each bubble gets five seconds on screen before another automatic bubble can replace it. Petting and toy reactions can still respond immediately. Turn off **Automatic Bubbles** to mute announcements and idle remarks. Click either desktop ring to open or close its details, or click the other ring to switch.
 
-## Privacy
+## Privacy & Scope
 
-Gemini-chan reads quota through the official Antigravity CLI. Context estimates use local Antigravity records. When counting configured MCP servers for CTX, the plugin uses the server names and their `disabled` flags from the local `mcp_config.json`.
+Gemini-chan runs locally and read-only: quota comes from the official `agy` CLI, context comes from local Antigravity files, and MCP counts read only server names and `disabled` flags from `mcp_config.json`. It never calls internal host RPCs, reads host credentials, or uploads user data.
+
+The project stays focused on being a lightweight WebM companion—it will not take over sending messages, starting chats, intercepting tool approvals, or bundle 3D/Live2D runtimes. For a heavier mini control center, feel free to fork this MIT repo.
+
+## Roadmap
+
+- **Time-of-day routines:** Local morning / daytime / evening / late-night greetings and idle rhythm.
+- **Local voice lines:** Optional pre-recorded short clips with independent volume, cooldowns, and custom voice packs.
+- **More WebM animations:** Expanded daily-life, idle, emotional, and quota-tier poses.
+- **Optional skin packs:** Lightweight local override packs (e.g. late-night pajamas, seasonal outfits).
 
 ## Adding Your Own Quotes
 
