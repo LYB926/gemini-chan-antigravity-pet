@@ -1824,6 +1824,46 @@ exit 2
   assert.deepEqual(await fetchAgyQuota({ executable: fakeAgy, timeoutMs: 80 }), emptyQuota);
 });
 
+test('agy prefers the official install, rejects relative candidates, and receives only allowed environment variables', async t => {
+  const { runtime } = bridge(t);
+  const windows = process.platform === 'win32';
+  const name = windows ? 'agy.exe' : 'agy';
+  const separator = windows ? ';' : ':';
+  const officialDir = windows ? join(runtime, 'AppData', 'Local', 'agy', 'bin') : join(runtime, '.local', 'bin');
+  const customDir = join(runtime, 'custom');
+  for (const directory of [officialDir, customDir]) {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, name), '', { mode: 0o755 });
+  }
+
+  const path = ['scripts', '.', customDir].join(separator);
+  const official = join(officialDir, name);
+  assert.equal(resolveAgyExecutable({ env: { PATH: path }, home: runtime }), official);
+  assert.equal(resolveAgyExecutable({ env: { PATH: customDir }, home: 'relative' }), join(customDir, name));
+  assert.equal(resolveAgyExecutable({ env: { PATH: 'scripts', LOCALAPPDATA: 'relative' }, home: 'relative' }), undefined);
+
+  const allowed = {
+    HOME: runtime, USERPROFILE: runtime, SystemRoot: 'system',
+    LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://proxy.invalid', NO_PROXY: 'localhost'
+  };
+  if (!windows) delete allowed.SystemRoot;
+  const env = {
+    ...allowed, PATH: path, ANTIGRAVITY_CSRF_TOKEN: 'test-token', ANTIGRAVITY_LS_ADDRESS: 'test-host',
+    OPENAI_API_KEY: 'test-key', NODE_OPTIONS: 'test-options'
+  };
+  let calls = 0;
+  const runFile = async (command, args, options) => {
+    calls++;
+    assert.equal(command, official);
+    assert.deepEqual(args, ['usage', '--json']);
+    assert.deepEqual(options.env, { ...allowed, PATH: customDir });
+    return { stdout: JSON.stringify(usagePayload({ buckets: [usageBucket('gemini-5h', 0.75)] })) };
+  };
+  assert.equal((await fetchAgyQuota({ env, home: runtime, runFile })).available, true);
+  assert.deepEqual(await fetchAgyQuota({ executable: name, env, runFile }), emptyQuota);
+  assert.equal(calls, 1);
+});
+
 test('quota alarms fire below 25% and only matching pools can trigger a refill', () => {
   const below = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.249)] }));
   const edge = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.25)] }));
