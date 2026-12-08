@@ -20,7 +20,8 @@ import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHo
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
 import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
 import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
-import { countRunning, emptyQuota, parseQuota, quotaPool, quotaSignals } from '../sidecars/gemini_chan/quota.mjs';
+import { countRunning, emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
+import { fetchAgyQuota, resolveAgyExecutable } from '../sidecars/gemini_chan/quota-client.mjs';
 import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
@@ -89,7 +90,7 @@ test('all five desktop sizes appear in the drawer and size the window and its zo
   });
 });
 
-function runSidecarTest(t, script, { scopedHost = false, controlledClock = false, simulateWindows = false } = {}) {
+function runSidecarTest(t, script, { scopedHost = false, controlledClock = false, simulateWindows = false, beforeImport = '' } = {}) {
   const runtime = mkdtempSync(join(tmpdir(), 'gemini-side-'));
   t.after(() => rmSync(runtime, { recursive: true }));
   let pluginDir = root;
@@ -131,11 +132,22 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
       };
     }
   `;
+  const quotaClient = `
+    export async function fetchAgyQuota() {
+      return typeof globalThis.mockQuota === 'function'
+        ? await globalThis.mockQuota()
+        : (globalThis.mockQuota ?? { available: false, windows: {} });
+    }
+  `;
   const loader = `
     export function resolve(name, context, next) {
       if (name === '../../scripts/desktop-pet.mjs' && context.parentURL &&
           new URL(context.parentURL).pathname.endsWith('/sidecars/gemini_chan/main.mjs')) {
         return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(desktopController))}, shortCircuit: true };
+      }
+      if (name === './quota-client.mjs' && context.parentURL &&
+          new URL(context.parentURL).pathname.endsWith('/sidecars/gemini_chan/main.mjs')) {
+        return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(quotaClient))}, shortCircuit: true };
       }
       if (name !== 'sidecar_sdk') return next(name, context);
       return { url: ${JSON.stringify('data:text/javascript,' + encodeURIComponent(sdk))}, shortCircuit: true };
@@ -154,6 +166,7 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
       Date.now = () => clock() + globalThis.advanceClock;
     }
     if (${simulateWindows}) Object.defineProperty(process, 'platform', { value: 'win32' });
+    ${beforeImport}
     await import('./sidecars/gemini_chan/main.mjs');
     ${script}
   `], {
@@ -1211,7 +1224,7 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   const resetTime = new Date(now + 91 * 60_000).toISOString();
   const writeQuota = (fraction, extra = {}) => writeFileSync(quotaFile, JSON.stringify({
     quota: {
-      available: true, plan: 'Ultra', pools: [{ name: 'Gemini', fraction, resetTime }],
+      available: true,
       windows: { gemini5h: { fraction, resetTime } }
     },
     updatedAt: now, quotaUpdatedAt: now, ...extra
@@ -1230,16 +1243,17 @@ test('desktop adapter follows atomic hook writes and tracks fresh quota snapshot
   assert.notEqual(desktop.pickQuote('idle', false), line);
   desktop.refreshQuotas();
   assert.equal(JSON.parse(readFileSync(refreshFile, 'utf8')).requestedAt, now);
-  now += 76_000;
+  writeQuota(0.5, { quotaUpdatedAt: now + 10_000 });
+  assert.equal(desktop.snapshot(false).quota.available, false);
+  writeQuota(0.5);
+  now += quotaSnapshotMaxAgeMs;
   assert.equal(desktop.snapshot(false).quota.available, false);
   assert.equal(desktop.snapshot(false).primaryPool, undefined);
 });
 
 test('desktop quota report lists only measured shared windows, with rounded percentages', () => {
   const resetTime = '2026-12-06T14:56:00Z';
-  const legacyGemini = { name: 'Gemini', fraction: 0.89, resetTime };
-  const openAI = { name: 'OpenAI', fraction: 0.12 };
-  const quota = windows => ({ available: true, pools: [legacyGemini, openAI], windows });
+  const quota = (windows = {}) => ({ available: true, windows });
   const complete = quota({
     geminiWeekly: { fraction: 0.929, resetTime },
     gemini5h: { fraction: 0.959, resetTime },
@@ -1259,7 +1273,6 @@ test('desktop quota report lists only measured shared windows, with rounded perc
   assert.deepEqual(quotaPool(complete, 'claude:weekly'), { name: 'Claude / GPT · Weekly', fraction: 0.639, resetTime });
   assert.deepEqual(quotaPool(complete, 'claude:5h'), { name: 'Claude / GPT · 5h', fraction: 1, resetTime });
   assert.equal(quotaPool(quota({ gemini5h: complete.windows.gemini5h }), 'gemini:weekly'), undefined);
-  assert.deepEqual(quotaPool(quota(), 'gemini:5h'), { ...legacyGemini, name: 'Gemini · 5h' });
   assert.equal(quotaPool(emptyQuota, 'gemini:5h'), undefined);
 });
 
@@ -1513,99 +1526,194 @@ test('failed tools and canceled turns publish a bounded error reaction', t => {
 
 const early = '2026-12-06T14:21:30.000Z';
 const late = '2026-12-06T18:21:30.000Z';
-const quotaRow = (label, remainingFraction, resetTime = early) => ({ label, quotaInfo: { remainingFraction, resetTime } });
-const payload = (...clientModelConfigs) => ({
-  userStatus: {
-    planStatus: { planInfo: { planName: 'Ultra' } },
-    cascadeModelConfigData: { clientModelConfigs }
+const usageBucket = (id, remaining_fraction, reset_time = early, extra = {}) => ({
+  id, remaining_fraction, reset_time, ...extra
+});
+const usagePayload = (...groups) => ({
+  status: 'SUCCESS',
+  command: {
+    name: 'usage',
+    data: { groups }
   }
 });
 
-test('quota folds repeated models into families and keeps the limiting model reset time', () => {
-  const quota = parseQuota(payload(
-    quotaRow('Gemini Pro', 0.81), quotaRow('Gemini Flash', 0.24, late), quotaRow('Gemini Low', 0.5),
-    quotaRow('Claude Opus', 0.98, late), quotaRow('Claude Sonnet', 0.98),
-    quotaRow('GPT OSS', 0.65), quotaRow('Other model A', 0.24, late), quotaRow('Other model B', 0.6)
+test('quota parses canonical agy usage --json buckets, normalizes epoch-zero reset times, skips disabled buckets, and keeps limiting windows', () => {
+  const quota = parseQuota(usagePayload(
+    {
+      name: 'Gemini Models',
+      buckets: [
+        usageBucket('gemini-weekly', 0.929, late),
+        usageBucket('gemini-5h', 0.81, late),
+        usageBucket('gemini-5h', 0.24, early),
+        usageBucket('gemini-5h', 0, early, { disabled: true })
+      ]
+    },
+    {
+      name: 'Claude and GPT models',
+      buckets: [
+        usageBucket('3p-weekly', 0.639, late),
+        usageBucket('3p-5h', 1, '1970-01-01T00:00:00Z')
+      ]
+    },
+    {
+      name: 'Other',
+      buckets: [usageBucket('gemini-argon-wtu-weekly', 0.12, early)]
+    }
   ));
   assert.equal(quota.available, true);
-  assert.equal(quota.plan, 'Ultra');
-  assert.deepEqual(quota.pools, [
-    { id: 'gemini:5h', name: 'Gemini', fraction: 0.24, resetTime: late },
-    { id: 'claude:5h', name: 'Claude', fraction: 0.65, resetTime: early }
-  ]);
-});
-
-test('quota handles zero, unavailable data and malformed fields', () => {
-  assert.deepEqual(parseQuota(null), emptyQuota);
-  assert.equal(parseQuota(payload(null, quotaRow('Gemini', 1.2), { label: 'Claude' })).available, false);
-  const quota = parseQuota(payload(quotaRow('Gemini', undefined), quotaRow('Claude', 0, 'invalid')));
-  assert.deepEqual(quota.pools, [
-    { id: 'gemini:5h', name: 'Gemini', fraction: 0, resetTime: early },
-    { id: 'claude:5h', name: 'Claude', fraction: 0, resetTime: null }
-  ]);
-});
-
-test('quota uses the current user tier before the legacy plan name', () => {
-  const status = payload(quotaRow('Gemini', 0.8));
-  status.userStatus.planStatus.planInfo.planName = 'Pro';
-  assert.equal(parseQuota(status).plan, 'Pro');
-  for (const [name, expected] of [
-    ['Google AI Ultra', 'Ultra'], ['Google AI Pro', 'Pro'], ['Workspace Enterprise', 'Workspace Enterprise']
-  ]) {
-    status.userStatus.userTier = { name };
-    assert.equal(parseQuota(status).plan, expected);
-  }
-});
-
-test('quota exposes a weekly pool only when the upstream model label identifies it', () => {
-  const quota = parseQuota(payload(
-    quotaRow('Gemini Pro', 0.959),
-    quotaRow('Gemini Weekly quota', 0.749, late)
-  ));
-  assert.deepEqual(quota.pools, [
-    { id: 'gemini:weekly', name: 'Gemini · Weekly', fraction: 0.749, resetTime: late },
-    { id: 'gemini:5h', name: 'Gemini', fraction: 0.959, resetTime: early }
-  ]);
-});
-
-test('quota stores only the target shared buckets from the live quota summary shape', () => {
-  const bucket = (bucketId, remainingFraction, resetTime = early) => ({ bucketId, remainingFraction, resetTime });
-  const summary = { response: { groups: [
-    { displayName: 'Gemini Models', buckets: [bucket('gemini-weekly', 0.929, late), bucket('gemini-5h', 0.959)] },
-    { displayName: 'Claude and GPT models', buckets: [bucket('3p-weekly', 0.639, late), bucket('3p-5h', 1, null)] },
-    { displayName: 'Gemini Argon', buckets: [bucket('gemini-argon-wtu-weekly', 0.12)] }
-  ] } };
-  const status = payload(quotaRow('Gemini Pro', 0.31));
-  const quota = parseQuota(status, summary);
-  assert.equal(quota.available, true);
-  assert.equal(quota.plan, 'Ultra');
-  assert.deepEqual(quota.pools, parseQuota(status).pools);
+  assert.equal('plan' in quota, false);
   assert.deepEqual(quota.windows, {
     geminiWeekly: { fraction: 0.929, resetTime: late },
-    gemini5h: { fraction: 0.959, resetTime: early },
+    gemini5h: { fraction: 0.24, resetTime: early },
     claudeWeekly: { fraction: 0.639, resetTime: late },
     claude5h: { fraction: 1, resetTime: null }
   });
-  assert.equal(quotaPool(quota, 'gemini:5h').fraction, 0.959);
+  assert.equal(quotaPool(quota, 'gemini:5h').fraction, 0.24);
   assert.equal(quotaPool(quota, 'gemini:weekly').fraction, 0.929);
   assert.equal(quotaPool(quota, 'claude:5h').resetTime, null);
   assert.equal(quotaPool(quota, 'claude:weekly').fraction, 0.639);
   assert.equal(quotaPool(quota, 'other:5h'), undefined);
-  assert.equal(quotaPool({ ...quota, windows: { claude5h: quota.windows.claude5h } }, 'gemini:weekly'), undefined);
-  assert.deepEqual(parseQuota(status, null), parseQuota(status));
-  assert.deepEqual(parseQuota(null, { response: { groups: [{ buckets: [
-    bucket('gemini-weekly', undefined, null), bucket('gemini-5h', 0, 'invalid'), bucket('3p-weekly', -1)
-  ] }] } }), {
-    available: true, plan: null, pools: [], windows: { gemini5h: { fraction: 0, resetTime: null } }
+});
+
+test('quota rejects non-usage payloads, failed CLI statuses, disabled-only groups, and out-of-range fractions', () => {
+  assert.deepEqual(parseQuota(null), emptyQuota);
+  assert.deepEqual(parseQuota({ status: 'ERROR', command: { name: 'usage', data: { groups: [{ buckets: [usageBucket('gemini-5h', 0.5)] }] } } }), emptyQuota);
+  assert.deepEqual(parseQuota({ status: 'SUCCESS', command: { name: 'other', data: { groups: [{ buckets: [usageBucket('gemini-5h', 0.5)] }] } } }), emptyQuota);
+  assert.deepEqual(parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 1.2), usageBucket('3p-5h', -0.1), usageBucket('gemini-weekly', undefined), usageBucket('gemini-5h', 0, early, { disabled: true })] })), emptyQuota);
+  const zeroQuota = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0, 'invalid')] }));
+  assert.deepEqual(zeroQuota, {
+    available: true,
+    windows: { gemini5h: { fraction: 0, resetTime: null } }
   });
 });
 
+test('sidecar hydrates cached quota, retains fresh readings on transient CLI failure, queues trailing refreshes, and refreshes on Stop hooks', t => {
+  runSidecarTest(t, `
+    const { setTimeout: delay } = await import('node:timers/promises');
+    const { hookStatePath, quotaSnapshotPath, updateHookState } = await import('./scripts/runtime-paths.mjs');
+    const { quotaSnapshotMaxAgeMs } = await import('./sidecars/gemini_chan/quota.mjs');
+    const state = routes.get('GET /api/state');
+    const refresh = routes.get('POST /api/quota/refresh');
+
+    // Startup hydration retained the <20m cached reading even though the startup CLI call returned unavailable
+    await delay(10);
+    assert.equal(globalThis.quotaCalls, 1);
+    assert.equal(state().quota.available, true);
+    assert.equal(state().quota.groups[0].rows[1].percentage, '20%');
+
+    // Sleep/expiry past quotaSnapshotMaxAgeMs drops stale quota immediately and repeated failed refreshes never resurrect it
+    globalThis.advanceClock = quotaSnapshotMaxAgeMs + 1000;
+    assert.equal(state().quota.available, false);
+    assert.equal((await refresh({})).quota.available, false);
+    assert.equal((await refresh({})).quota.available, false);
+    assert.equal(readJson(quotaSnapshotPath).quota.available, false);
+
+    // In-flight refresh queues a trailing pass when another refresh arrives mid-flight, and triggers reset_hype on refill
+    let releaseFirst;
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    const readings = [
+      async () => { await firstGate; return { available: true, windows: { gemini5h: { fraction: 0.22, resetTime: null } } }; },
+      async () => ({ available: true, windows: { gemini5h: { fraction: 0.96, resetTime: null } } })
+    ];
+    globalThis.mockQuota = () => {
+      globalThis.quotaCalls++;
+      return readings.shift()();
+    };
+    const first = refresh({});
+    await delay(5);
+    const trailing = refresh({});
+    releaseFirst();
+    const afterTrailing = await trailing;
+    await first;
+    assert.equal(globalThis.quotaCalls, 5);
+    assert.equal(afterTrailing.quota.groups[0].rows[1].percentage, '96%');
+    assert.equal(afterTrailing.state, 'reset_hype');
+    assert.equal(readJson(quotaSnapshotPath).quota.windows.gemini5h.fraction, 0.96);
+
+    // Stop hook write triggers exactly one background quota refresh
+    globalThis.mockQuota = async () => {
+      globalThis.quotaCalls++;
+      return { available: true, windows: { gemini5h: { fraction: 0.88, resetTime: null } } };
+    };
+    updateHookState('chat-1', () => ({
+      conversationId: 'chat-1', event: 'Stop', eventId: 'stop-evt-2', state: 'done', updatedAt: Date.now(),
+      bubbleEvents: [{ id: 'done', eventId: 'stop-evt-2', until: Date.now() + 6000 }]
+    }), Date.now());
+    await delay(650);
+    assert.equal(globalThis.quotaCalls, 6);
+    assert.equal(state().quota.groups[0].rows[1].percentage, '88%');
+  `, {
+    controlledClock: true,
+    beforeImport: `
+      const { join } = await import('node:path');
+      writeJson(join(process.env.GEMINI_CHAN_DATA_DIR, 'quota-snapshot.json'), {
+        quota: { available: true, windows: { gemini5h: { fraction: 0.2, resetTime: null } } },
+        quotaUpdatedAt: Date.now() - 1000,
+        updatedAt: Date.now() - 1000
+      });
+      writeJson(join(process.env.GEMINI_CHAN_DATA_DIR, 'state.json'), {
+        latestConversationId: 'chat-1',
+        sessions: { 'chat-1': { conversationId: 'chat-1', event: 'Stop', eventId: 'seeded-stop', state: 'done', updatedAt: Date.now() } }
+      });
+      globalThis.quotaCalls = 0;
+      globalThis.mockQuota = async () => {
+        globalThis.quotaCalls++;
+        return { available: false, windows: {} };
+      };
+    `
+  });
+});
+
+test('fetchAgyQuota resolves POSIX and Windows agy executables, invokes usage --json, and handles errors and timeouts', async t => {
+  const { runtime } = bridge(t);
+  const binDir = join(runtime, 'bin');
+  const winInstallDir = join(runtime, 'AppData', 'Local', 'agy', 'bin');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(winInstallDir, { recursive: true });
+  const fakeAgy = join(binDir, 'agy');
+  const fakeWinAgy = join(winInstallDir, 'agy.exe');
+  writeFileSync(fakeWinAgy, '');
+  const expectedPayload = usagePayload({
+    name: 'Gemini Models',
+    buckets: [usageBucket('gemini-5h', 0.75, late)]
+  });
+  writeFileSync(fakeAgy, `#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\\n' '${JSON.stringify(expectedPayload)}'
+  exit 0
+fi
+exit 2
+`, { mode: 0o755 });
+
+  assert.equal(resolveAgyExecutable({ env: { PATH: binDir }, home: runtime, platform: 'linux' }), fakeAgy);
+  assert.equal(resolveAgyExecutable({
+    env: { PATH: `"${join(runtime, 'missing')}";"${winInstallDir}"` },
+    home: runtime,
+    platform: 'win32'
+  }), fakeWinAgy);
+  assert.equal(resolveAgyExecutable({
+    env: { PATH: '', LOCALAPPDATA: join(runtime, 'AppData', 'Local') },
+    home: join(runtime, 'other-home'),
+    platform: 'win32'
+  }), fakeWinAgy);
+
+  const parsed = await fetchAgyQuota({ env: { PATH: binDir }, home: runtime, platform: 'linux' });
+  assert.equal(parsed.available, true);
+  assert.deepEqual(quotaPool(parsed, 'gemini:5h'), { name: 'Gemini · 5h', fraction: 0.75, resetTime: late });
+
+  writeFileSync(fakeAgy, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  assert.deepEqual(await fetchAgyQuota({ executable: fakeAgy }), emptyQuota);
+
+  writeFileSync(fakeAgy, '#!/bin/sh\nsleep 2\n', { mode: 0o755 });
+  assert.deepEqual(await fetchAgyQuota({ executable: fakeAgy, timeoutMs: 80 }), emptyQuota);
+});
+
 test('quota alarms fire below 25% and only matching pools can trigger a refill', () => {
-  const below = parseQuota(payload(quotaRow('Gemini', 0.249)));
-  const edge = parseQuota(payload(quotaRow('Gemini', 0.25)));
-  const almostReset = parseQuota(payload(quotaRow('Gemini', 0.899)));
-  const reset = parseQuota(payload(quotaRow('Gemini', 0.9)));
-  const otherPool = parseQuota(payload(quotaRow('Claude', 1)));
+  const below = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.249)] }));
+  const edge = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.25)] }));
+  const almostReset = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.899)] }));
+  const reset = parseQuota(usagePayload({ buckets: [usageBucket('gemini-5h', 0.9)] }));
+  const otherPool = parseQuota(usagePayload({ buckets: [usageBucket('3p-5h', 1)] }));
   assert.deepEqual(quotaSignals(emptyQuota, below), { low: true, reset: false });
   assert.deepEqual(quotaSignals(below, almostReset), { low: false, reset: false });
   assert.deepEqual(quotaSignals(below, reset), { low: false, reset: true });

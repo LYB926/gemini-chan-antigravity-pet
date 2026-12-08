@@ -1,13 +1,15 @@
-export const emptyQuota = { available: false, plan: null, pools: [] };
+export const emptyQuota = { available: false, windows: {} };
+export const quotaRefreshIntervalMs = 15 * 60_000;
+export const quotaSnapshotMaxAgeMs = 20 * 60_000;
 
 export const quotaGroups = [
   { name: 'Gemini Models', entries: [
     { id: 'gemini:weekly', key: 'geminiWeekly', bucket: 'gemini-weekly', name: 'Gemini · Weekly', period: 'Weekly limit' },
-    { id: 'gemini:5h', key: 'gemini5h', bucket: 'gemini-5h', name: 'Gemini · 5h', period: '5h limit', legacy: 'Gemini' }
+    { id: 'gemini:5h', key: 'gemini5h', bucket: 'gemini-5h', name: 'Gemini · 5h', period: '5h limit' }
   ] },
   { name: 'Claude and GPT models', entries: [
     { id: 'claude:weekly', key: 'claudeWeekly', bucket: '3p-weekly', name: 'Claude / GPT · Weekly', period: 'Weekly limit' },
-    { id: 'claude:5h', key: 'claude5h', bucket: '3p-5h', name: 'Claude / GPT · 5h', period: '5h limit', legacy: 'Claude' }
+    { id: 'claude:5h', key: 'claude5h', bucket: '3p-5h', name: 'Claude / GPT · 5h', period: '5h limit' }
   ] }
 ];
 
@@ -19,19 +21,19 @@ export function isQuotaSelection(id) {
   return entriesById.has(id);
 }
 
-function modelQuotaEntry(label, model) {
-  const text = label + ' ' + (typeof model === 'string' ? model : '');
-  const family = /gemini/i.test(text) ? 'gemini'
-    : /claude|gpt|openai|\bo[1-9]\b/i.test(text) ? 'claude' : null;
-  if (family) return entriesById.get(family + (/\bweekly\b/i.test(text) ? ':weekly' : ':5h'));
+export function freshQuota(quota, quotaUpdatedAt, now = Date.now()) {
+  const age = now - quotaUpdatedAt;
+  return quota?.available === true && quota.windows && typeof quota.windows === 'object' &&
+    !Array.isArray(quota.windows) && age >= 0 && age < quotaSnapshotMaxAgeMs
+    ? { available: true, windows: quota.windows } : emptyQuota;
 }
 
 function parseWindow(bucket) {
-  // ProtoJSON can omit a zero remaining fraction.
-  const fraction = bucket?.remainingFraction === undefined && bucket?.resetTime ? 0 : bucket?.remainingFraction;
+  if (bucket?.disabled === true) return undefined;
+  const fraction = bucket?.remaining_fraction;
   if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return undefined;
-  const parsed = Date.parse(bucket.resetTime);
-  return { fraction, resetTime: Number.isFinite(parsed) ? new Date(parsed).toISOString() : null };
+  const parsed = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN;
+  return { fraction, resetTime: Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : null };
 }
 
 function keepLimitingWindow(windows, entry, bucket) {
@@ -46,45 +48,24 @@ function keepLimitingWindow(windows, entry, bucket) {
   }
 }
 
-export function parseQuota(payload, summary) {
-  const user = payload?.userStatus;
-  const models = user?.cascadeModelConfigData?.clientModelConfigs;
-  const groups = summary?.response?.groups;
+export function parseQuota(payload) {
+  if (payload?.status !== 'SUCCESS' || payload?.command?.name !== 'usage') return emptyQuota;
+  const groups = payload.command.data?.groups;
   const windows = {};
   for (const group of Array.isArray(groups) ? groups : []) {
     for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
-      keepLimitingWindow(windows, entriesByBucket.get(bucket?.bucketId), bucket);
+      keepLimitingWindow(windows, entriesByBucket.get(bucket?.id), bucket);
     }
   }
-
-  const modelWindows = {};
-  for (const row of Array.isArray(models) ? models : []) {
-    const model = row?.model;
-    const id = typeof model === 'string' ? model : model?.model;
-    const entry = modelQuotaEntry(typeof row?.label === 'string' ? row.label : '', id);
-    keepLimitingWindow(modelWindows, entry, row?.quotaInfo);
-  }
-  const pools = quotaEntries.flatMap(entry => modelWindows[entry.key]
-    ? [{ ...modelWindows[entry.key], name: entry.legacy ?? entry.name, id: entry.id }] : []);
-  const tier = user?.userTier?.name;
-  const plan = typeof tier === 'string' && tier
-    ? tier.replace(/^Google AI (.+)$/, '$1') : user?.planStatus?.planInfo?.planName;
-  return {
-    available: pools.length > 0 || Object.keys(windows).length > 0,
-    plan: typeof plan === 'string' && plan ? plan : null,
-    pools,
-    ...(Object.keys(windows).length ? { windows } : {})
-  };
+  return Object.keys(windows).length > 0 ? { available: true, windows } : emptyQuota;
 }
 
-export function quotaPool(quota, id, { summaryOnly = false } = {}) {
+export function quotaPool(quota, id) {
   const entry = entriesById.get(id);
-  if (!entry || !quota.available) return undefined;
-  const pool = quota.windows?.[entry.key] ?? (!summaryOnly && quota.pools?.find(pool =>
-    pool.id === id || (entry.legacy && pool.name === entry.legacy) ||
-    (id === 'gemini:weekly' && pool.name === 'Weekly')));
+  if (!entry || !quota?.available) return undefined;
+  const pool = quota.windows?.[entry.key];
   if (Number.isFinite(pool?.fraction) && pool.fraction >= 0 && pool.fraction <= 1) {
-    return { name: entry.name, fraction: pool.fraction, resetTime: pool.resetTime };
+    return { name: entry.name, fraction: pool.fraction, resetTime: pool.resetTime ?? null };
   }
 }
 

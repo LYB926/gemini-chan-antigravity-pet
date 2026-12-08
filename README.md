@@ -32,7 +32,7 @@
 
 ## Quick Install
 
-Use the **Antigravity desktop app** with sidecar support and **Node.js 22 or later** on your PATH. Option 1 also requires the [Antigravity CLI](https://antigravity.google/docs/cli-plugins). Windows users: Use Option 3 (`.\scripts\install.ps1`) below — `agy plugin install` keeps the POSIX `./scripts/run-hook.sh` hook runner, whereas the Windows installer configures `hooks.json` for node.
+Use the **Antigravity desktop app** with sidecar support, **Node.js 22 or later**, and a signed-in **[Antigravity CLI](https://antigravity.google/docs/cli-plugins) (`v1.5.22` or later, for `agy usage` quota checks)** on your PATH. Windows users: Use Option 3 (`.\scripts\install.ps1`) below — `agy plugin install` keeps the POSIX `./scripts/run-hook.sh` hook runner, whereas the Windows installer configures `hooks.json` for node.
 
 ### 1. Install with the CLI · macOS and Linux
 
@@ -100,7 +100,7 @@ node scripts/setup-desktop.mjs
 
 ### Live Model Quotas & Context (CTX)
 
-- **Quota Ring:** Click any weekly or 5-hour row in the sidebar's **Model Quotas** card (or pick a group and period under **Quota Ring** in the desktop menu) to bind the desktop ring. Antigravity's background sidecar refreshes account quota summaries every 30 seconds.
+- **Quota Ring:** Click any weekly or 5-hour row in the sidebar's **Model Quotas** card (or pick a group and period under **Quota Ring** in the desktop menu) to bind the desktop ring. Antigravity's background sidecar refreshes account quota summaries via `agy usage --json` on startup, after completed turns, on manual refresh, and every 15 minutes.
 - **Context (CTX) Ring:** The sidebar **Context** card shows the current model, category breakdown, cache hit rate, and capacity, with a **CTX** toggle for the desktop ring. Click the ring to toggle its detail card, or switch its primary reading between percentage and tokens in **Settings**. CTX tracks the active sidebar conversation locally (including empty sessions at `0 / 512k`) and falls back to the latest local transcript until a sidebar reports one. Use **Settings → Sidebar** to hide either card independently.
 
 ### Interactions, Toys & Idle Rhythm
