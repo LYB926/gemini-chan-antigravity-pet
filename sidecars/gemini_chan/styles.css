@@ -22,7 +22,7 @@
 }
 
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
+[hidden], :root[data-desktop-controls="false"] [data-desktop-control] { display: none !important; }
 body { margin: 0; }
 button { color: inherit; font: inherit; cursor: pointer; }
 button:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
@@ -337,6 +337,9 @@ h1 span { color: var(--accent); }
   align-items: center;
   gap: 3px 6px;
 }
+:root[data-desktop-controls="false"] .context-header {
+  grid-template-columns: auto minmax(0, 1fr);
+}
 .context-header h2, .quota-header h2 { flex: none; font-size: 13px; }
 .model-badge {
   justify-self: start;
@@ -454,6 +457,10 @@ h1 span { color: var(--accent); }
   text-align: left;
 }
 .quota-card .pool:hover { background: var(--inset); }
+:root[data-desktop-controls="false"] .quota-group { gap: 4px 12px; }
+:root[data-desktop-controls="false"] .quota-group h3 { padding-inline: 0; }
+:root[data-desktop-controls="false"] .quota-card .pool { padding-inline: 0; }
+:root[data-desktop-controls="false"] .quota-card .pool:hover { background: transparent; }
 .quota-card .pool[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));

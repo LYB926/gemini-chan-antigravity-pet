@@ -12,6 +12,7 @@ const copy = {
   'Close': ['关闭', '閉じる'],
   'Sidebar': ['侧边栏', 'サイドバー'],
   'General': ['通用', '一般'],
+  'Show Desktop Controls': ['显示桌宠控件', 'デスクトップ操作を表示'],
   'Show Context Card': ['显示上下文卡片', 'コンテキストカードを表示'],
   'Context Ring Readout': ['上下文圆盘主读数', 'コンテキストメーターの主表示'],
   'Percentage': ['百分比', '割合'],
