@@ -210,10 +210,10 @@ export function connectX11InputShape({
       socket.write(encodeSetupRequest(auth));
     });
     socket.on('data', chunk => {
-      if (settled) return;
+      if (closed) return;
       chunks.push(chunk);
       buffered += chunk.length;
-      while (buffered >= needed && !settled) {
+      while (buffered >= needed && !closed) {
         if (phase === 'setup-header') {
           const header = take(8);
           if (header[0] !== 1) return fail();
@@ -229,6 +229,7 @@ export function connectX11InputShape({
           const reply = take(32);
           if (reply[0] !== 1 || reply[8] !== 1) return fail();
           const shapeOpcode = reply[9];
+          phase = 'shape-requests';
           socket.unref?.();
           const maxRects = Math.max(1, Math.floor((maxRequestWords - 4) / 2));
           finish({
@@ -248,6 +249,12 @@ export function connectX11InputShape({
               try { socket.destroy(); } catch {}
             }
           });
+        } else {
+          const frame = take(32);
+          // Shape requests have no replies. Any protocol error invalidates
+          // this connection's cached shapes and switches every window to polling.
+          const type = frame[0] & 0x7f;
+          if (type === 0 || type === 1 || type === 35) return fail();
         }
       }
     });

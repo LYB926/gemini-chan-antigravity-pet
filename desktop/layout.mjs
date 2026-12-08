@@ -22,7 +22,8 @@ const pngSilhouette = [
   [94, 132, 286, 206], [104, 206, 281, 228], [155, 228, 271, 252], [168, 252, 253, 265]
 ];
 const videoSilhouette = [
-  [174, 71, 257, 85], [144, 85, 257, 103], [128, 103, 246, 157],
+  [179, 78, 197, 85], [169, 85, 203, 92], [246, 80, 256, 89], [236, 86, 249, 94],
+  [148, 92, 245, 95], [139, 95, 244, 103], [128, 103, 246, 157],
   [116, 157, 263, 228], [133, 228, 258, 240], [146, 240, 258, 252],
   [164, 252, 256, 266], [170, 266, 247, 276]
 ];
@@ -109,6 +110,7 @@ export function dockedRingPoint(kind, characterBounds, side, scale, config) {
   };
 }
 
+const ringRadius = { quota: 26, context: 28 };
 const ringWindowSize = { width: 340, height: 424 };
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
@@ -116,7 +118,7 @@ export function placeRingWindow(kind, target, workArea, preferredScale, edgeInse
   const scale = Math.min(preferredScale, workArea.width / ringWindowSize.width, workArea.height / ringWindowSize.height);
   const width = Math.round(ringWindowSize.width * scale);
   const height = Math.round(ringWindowSize.height * scale);
-  const radius = kind === 'quota' ? 26 : 28;
+  const radius = ringRadius[kind];
   const pad = Math.ceil((radius + 10) * scale);
   const inset = Math.min(Math.round(edgeInset * scale), Math.floor(workArea.width / 2) - pad);
   const center = {
@@ -129,6 +131,36 @@ export function placeRingWindow(kind, target, workArea, preferredScale, edgeInse
     bounds: { x, y, width, height }, center, scale,
     ring: { x: (center.x - x) / scale, y: (center.y - y) / scale }
   };
+}
+
+// Only separate rings when clamping introduced the collision. The caller
+// keeps the requested positions, so reconnecting a display restores them.
+export function placeRingPair(quota, context, preferredScale, edgeInset) {
+  const place = ({ kind, target, workArea }, point = target) =>
+    placeRingWindow(kind, point, workArea, preferredScale, edgeInset);
+  const placements = [place(quota), place(context)];
+  const [first, second] = placements;
+  if (quota.displayId !== context.displayId) return placements;
+
+  const spacing = Math.ceil(ringRadius.quota * first.scale + ringRadius.context * second.scale +
+    6 * Math.min(first.scale, second.scale));
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  if (distance(first.center, second.center) >= spacing) return placements;
+
+  const clamped = [quota, context].map(({ target }, index) => distance(placements[index].center, target) > 0);
+  const index = clamped[1] ? 1 : clamped[0] ? 0 : -1;
+  if (index < 0) return placements;
+  const anchor = placements[1 - index].center;
+  const original = placements[index].center;
+  const spec = index === 0 ? quota : context;
+  const candidates = [
+    { x: anchor.x, y: anchor.y - spacing }, { x: anchor.x, y: anchor.y + spacing },
+    { x: anchor.x - spacing, y: anchor.y }, { x: anchor.x + spacing, y: anchor.y }
+  ].map(point => place(spec, point))
+    .filter(candidate => distance(candidate.center, anchor) >= spacing)
+    .sort((left, right) => distance(left.center, original) - distance(right.center, original));
+  if (candidates.length) placements[index] = candidates[0];
+  return placements;
 }
 
 export function ringReportPlacement({ x, y }, radius, viewport, report) {

@@ -4505,8 +4505,31 @@ test('X11 input shape client parses display and Xauthority and encodes SHAPE Sha
   assert.equal(client.setRectangles(0x2000003, null), true);
   assert.equal(writes[3][0], 131);
   assert.equal(writes[3][1], 2);
-  client.close();
+  const nativeHandle = Buffer.alloc(4);
+  nativeHandle.writeUInt32LE(0x2000003);
+  const ignored = [];
+  const input = createOverlayInput({
+    isDestroyed: () => false, getNativeWindowHandle: () => nativeHandle,
+    setIgnoreMouseEvents: value => ignored.push(value)
+  }, client);
+  input.place({ x: 0, y: 0 }, 1, 1);
+  input.setRegions([{ x: 0, y: 0, width: 52, height: 52, circle: true }]);
+  input.poll({ x: 26, y: 26 });
+  assert.equal(input.nativeShapeActive, true);
+  // A fragmented BadWindow after QueryExtension. The socket stays connected
+  // until the whole error is present, then all native shapes become unusable.
+  const error = Buffer.alloc(32);
+  error[1] = 3;
+  error.writeUInt16LE(4, 2);
+  error.writeUInt32LE(0x2000003, 4);
+  socket.emit('data', error.subarray(0, 11));
+  assert.equal(input.nativeShapeActive, true);
+  socket.emit('data', error.subarray(11));
+  assert.equal(input.nativeShapeActive, false);
   assert.equal(client.setRectangles(0x2000003, null), false);
+  input.poll({ x: 26, y: 26 });
+  input.poll({ x: 1, y: 1 });
+  assert.deepEqual(ignored, [true, false, true]);
 });
 
 test('showDockIcon hides macOS Dock by default, validates booleans, and wires Dock/Taskbar toggles', t => {
@@ -4786,5 +4809,238 @@ test('sidebar launches from 000 when either ring is enabled in click mode and st
       assert.equal(hidden.display[key], 'hidden');
       assert.equal(desktopOperations.at(-1), 'stop');
     }
+  `);
+});
+
+
+test('all three desktop window titles have exact copy in each supported language', () => {
+  const titles = {
+    en: ['Desktop Pet', 'Quota Ring', 'Context Ring'],
+    zh: ['桌宠', '额度圆盘', '上下文圆盘'],
+    'zh-TW': ['桌寵', '額度圓盤', '上下文圓盤'],
+    ja: ['デスクトップペット', '利用枠メーター', 'コンテキストメーター']
+  };
+  for (const language of Object.keys(languages)) {
+    assert.deepEqual(titles.en.map(title => translate(language, title)), titles[language]);
+  }
+});
+
+test('video silhouette leaves the transparent space above and between the ears open', () => {
+  const stage = { x: 0, y: 0, width: 380, height: 296 };
+  const regions = characterHitRegions(stage, true);
+  const hit = (x, y) => hitsInteractiveRegion({ x, y }, stage, 1, regions);
+  assert.equal(hit(190, 76), false);
+  assert.equal(hit(220, 83), false);
+  assert.equal(hit(190, 79), true);
+  assert.equal(hit(252, 81), true);
+  assert.equal(hit(190, 96), true);
+});
+
+function runDesktopMain(t, config, scenario) {
+  const { runtime } = bridge(t);
+  const electron = `
+    import { EventEmitter } from 'node:events';
+    export const app = Object.assign(new EventEmitter(), {
+      commandLine: { appendSwitch() {} }, requestSingleInstanceLock: () => true,
+      whenReady: async () => {}, quit() {
+        if (this.quitting) return;
+        this.quitting = true;
+        this.emit('before-quit');
+      }, exit(code) { process.exit(code); }
+    });
+    const handlers = new Map();
+    export const ipcMain = Object.assign(new EventEmitter(), { handle: (name, handler) => handlers.set(name, handler) });
+    const primary = { id: 1, scaleFactor: 1, workArea: { x: 0, y: 24, width: 1200, height: 800 } };
+    const secondary = { id: 2, scaleFactor: 1, workArea: { x: 1200, y: 24, width: 900, height: 800 } };
+    export const screen = Object.assign(new EventEmitter(), {
+      primary, secondary, hasSecondary: true, point: { x: 600, y: 400 }, reads: 0,
+      getPrimaryDisplay: () => primary,
+      getDisplayNearestPoint: ({ x }) => screen.hasSecondary && x >= 1200 ? secondary : primary,
+      getCursorScreenPoint() { this.reads++; return this.point; }
+    });
+    export const windows = new Map();
+    export class BrowserWindow extends EventEmitter {
+      constructor({ webPreferences }) {
+        super();
+        this.kind = webPreferences.partition.replace('overlay-', '');
+        windows.set(this.kind, this);
+        this.id = windows.size;
+        this.visible = false;
+        this.loads = 0;
+        this.messages = new Map();
+        this.webContents = Object.assign(new EventEmitter(), {
+          isCrashed: () => Boolean(this.crashed), setWindowOpenHandler() {}, setZoomFactor: scale => { this.scale = scale; },
+          send: (name, value) => { this.messages.set(name, value); }, mainFrame: {}
+        });
+        this.event = { sender: this.webContents, senderFrame: this.webContents.mainFrame };
+      }
+      send(name, ...args) { return ipcMain.emit('pet:' + name, this.event, ...args); }
+      invoke(name, ...args) { return handlers.get('pet:' + name)(this.event, ...args); }
+      async loadFile() {
+        this.loads++;
+        if (this.failLoads) throw new Error('mock navigation failure');
+        this.crashed = false;
+        this.invoke('init');
+        this.send('ready');
+      }
+      crash() {
+        this.crashed = true;
+        this.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+      }
+      isDestroyed() { return false; }
+      isVisible() { return this.visible; }
+      showInactive() { this.visible = true; this.emit('show'); }
+      hide() { if (this.visible) { this.visible = false; this.emit('hide'); } }
+      setBounds(bounds) { this.bounds = bounds; }
+      getBounds() { return this.bounds; }
+      getNativeWindowHandle() { return Buffer.from([this.id, 0, 0, 0]); }
+      setIgnoreMouseEvents(value) { this.ignored = value; }
+      setMenuBarVisibility() {}
+      setAlwaysOnTop() {}
+      setSkipTaskbar() {}
+    }
+    export class Tray extends EventEmitter { setToolTip() {} setContextMenu() {} }
+    export const Menu = { buildFromTemplate: () => ({}) };
+    export const globalShortcut = { register: () => true, unregisterAll() {} };
+    export const nativeImage = { createFromPath: () => ({ resize: () => ({}) }) };
+  `;
+  const electronUrl = 'data:text/javascript,' + encodeURIComponent(electron);
+  const shapeUrl = 'data:text/javascript,' + encodeURIComponent(`
+    export async function connectX11InputShape() {
+      return { available: true, setRectangles: () => true, close() {} };
+    }
+  `);
+  const loader = `
+    export function resolve(name, context, next) {
+      if (name === 'electron') return { url: ${JSON.stringify(electronUrl)}, shortCircuit: true };
+      if (name === './x11-input-shape.mjs' && context.parentURL.endsWith('/desktop/main.mjs')) {
+        return { url: ${JSON.stringify(shapeUrl)}, shortCircuit: true };
+      }
+      return next(name, context);
+    }
+  `;
+  const script = `
+    import assert from 'node:assert/strict';
+    import { register } from 'node:module';
+    import { setTimeout as delay } from 'node:timers/promises';
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    register(${JSON.stringify('data:text/javascript,' + encodeURIComponent(loader))});
+    const { app, windows, screen } = await import('electron');
+    const { setUnifiedConfig, readUnifiedConfig, writeJson, readJson, desktopToyPath, desktopPidPath } =
+      await import('./scripts/runtime-paths.mjs');
+    assert.ok(setUnifiedConfig(${JSON.stringify(config)}));
+    const eventually = async condition => {
+      for (let i = 0; i < 100; i++) {
+        if (condition()) return;
+        await delay(15);
+      }
+      assert.fail('Expected desktop event did not arrive');
+    };
+    await import('./desktop/main.mjs');
+    await eventually(() => readJson(desktopPidPath));
+    const cat = windows.get('character'), quota = windows.get('quota'), context = windows.get('context');
+    try { ${scenario} } finally { app.quit(); }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: root, encoding: 'utf8', timeout: 7000,
+    env: { ...process.env, GEMINI_CHAN_DATA_DIR: runtime, GEMINI_CHAN_HOST_PID: '',
+      XDG_SESSION_TYPE: 'wayland' }
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(readJson(join(runtime, 'desktop-pet.pid')), null, 'normal exit removes the published PID');
+}
+
+test('feather gets cursor positions with native Wayland input in one-window and three-window modes', t => {
+  runDesktopMain(t, { showQuotaRing: false, showContextRing: false }, `
+    writeJson(desktopToyPath, { id: 'feather-smoke', kind: 'feather', requestedAt: Date.now() });
+    await eventually(() => cat.messages.has('pet:cursor'));
+    const verify = async point => {
+      cat.messages.delete('pet:cursor');
+      screen.point = point;
+      const reads = screen.reads;
+      await eventually(() => cat.messages.has('pet:cursor'));
+      assert.ok(screen.reads > reads);
+      assert.deepEqual(cat.messages.get('pet:cursor'), {
+        x: (point.x - cat.bounds.x) / cat.scale, y: (point.y - cat.bounds.y) / cat.scale
+      });
+    };
+    assert.equal(quota.visible || context.visible, false);
+    await verify({ x: 744, y: 700 });
+    assert.ok(setUnifiedConfig({ showQuotaRing: true, showContextRing: true }));
+    await eventually(() => quota.visible && context.visible);
+    await verify({ x: 640, y: 550 });
+  `);
+});
+
+test('desktop display events separate clamped rings and restore saved positions when the display returns', t => {
+  const quotaRingPosition = { x: 1435, y: 500 };
+  const contextRingPosition = { x: 1670, y: 505 };
+  runDesktopMain(t, { quotaRingPosition, contextRingPosition, edgeInset: 25 }, `
+    const center = win => {
+      const ring = win.messages.get('pet:ring-layout');
+      return { x: win.bounds.x + ring.x * win.scale, y: win.bounds.y + ring.y * win.scale };
+    };
+    const saved = [readUnifiedConfig().quotaRingPosition, readUnifiedConfig().contextRingPosition];
+    assert.deepEqual([center(quota), center(context)], saved);
+    const revision = readUnifiedConfig().revision;
+    screen.hasSecondary = false;
+    screen.emit('display-removed', {}, screen.secondary);
+    const [a, b] = [center(quota), center(context)];
+    const right = screen.primary.workArea.width;
+    assert.ok(a.x < right && b.x < right);
+    assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= 60);
+    assert.equal(readUnifiedConfig().revision, revision);
+    screen.hasSecondary = true;
+    screen.emit('display-added', {}, screen.secondary);
+    assert.deepEqual([center(quota), center(context)], saved);
+  `);
+});
+
+test('drag IPC keeps the gesture latched after an out-and-back move and ignores live cursor on release', t => {
+  runDesktopMain(t, { quotaRingPosition: { x: 640, y: 400 }, scale: 0.6 }, `
+    const original = readUnifiedConfig();
+    const point = { x: 640, y: 400 };
+    quota.send('drag-start', point);
+    screen.point = { x: 790, y: 480 }; // cursor is already elsewhere when the IPC is handled
+    assert.equal(quota.invoke('drag-end', point), false);
+    assert.equal(readUnifiedConfig().revision, original.revision);
+    quota.send('drag-start', point);
+    const ringX = () => quota.bounds.x + quota.messages.get('pet:ring-layout').x * quota.scale;
+    quota.send('drag-move', { x: 656, y: 400 });
+    assert.equal(ringX(), 656);
+    assert.equal(quota.invoke('drag-end', point), true);
+    assert.equal(ringX(), 640);
+    assert.deepEqual(readUnifiedConfig().quotaRingPosition, point);
+    quota.send('drag-start', point);
+    assert.equal(quota.invoke('drag-end', { x: 651, y: 407 }), true);
+    assert.deepEqual(readUnifiedConfig().quotaRingPosition, { x: 651, y: 407 });
+  `);
+});
+
+test('desktop reloads a crashed renderer twice and quits cleanly when the only requested window cannot recover', t => {
+  runDesktopMain(t, { showPet: false, showQuotaRing: true, showContextRing: false }, `
+    assert.equal(quota.visible, true);
+    assert.equal(cat.visible || context.visible, false);
+    quota.crash();
+    await eventually(() => quota.loads === 2 && quota.visible);
+    assert.equal(app.quitting, undefined);
+    quota.failLoads = true;
+    quota.crash();
+    await eventually(() => app.quitting);
+    assert.equal(quota.loads, 3);
+    assert.equal(quota.visible, false);
+  `);
+});
+
+test('a permanently crashed ring does not shut down another available window', t => {
+  runDesktopMain(t, { showPet: false }, `
+    quota.failLoads = true;
+    quota.crash();
+    await eventually(() => quota.loads === 3);
+    await delay(25);
+    assert.equal(app.quitting, undefined);
+    assert.equal(quota.visible, false);
+    assert.equal(context.visible, true);
   `);
 });

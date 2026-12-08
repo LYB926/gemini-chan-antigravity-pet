@@ -15,7 +15,7 @@ import { usesWindowShape } from './hit-test.mjs';
 import { createOverlayInput, popupOverlayMenu } from './overlay-input.mjs';
 import { connectX11InputShape } from './x11-input-shape.mjs';
 import { baseSize, desktopAnchorPoint, dockedRingPoint, petNearHorizontalEdge, placeDesktopWindow,
-  placeRingWindow, sidebarWidth, visibleDesktopElements } from './layout.mjs';
+  placeRingPair, placeRingWindow, sidebarWidth, visibleDesktopElements } from './layout.mjs';
 import { createLogger } from './logger.mjs';
 import { characterPack, createAntigravityAdapter } from './adapters/antigravity.mjs';
 import { formatQuotaReport } from './quota.mjs';
@@ -31,6 +31,8 @@ const log = createLogger(join(dirname(unifiedConfigPath), 'desktop.log'));
 const mac = process.platform === 'darwin';
 const x11 = process.platform === 'linux';
 const shapedInput = usesWindowShape(process.platform, process.env);
+const validScreenPoint = point => Number.isFinite(point?.x) && Number.isFinite(point?.y) &&
+  Math.abs(point.x) <= 1_000_000 && Math.abs(point.y) <= 1_000_000;
 const visibilityShortcut = 'CommandOrControl+Shift+G';
 const sides = [['Left', 'left'], ['Right', 'right']];
 const sizeLabels = ['Small (60%)', 'Compact (80%)', 'Normal (100%)', 'Large (120%)', 'Extra Large (140%)'];
@@ -127,16 +129,14 @@ async function start() {
     });
     const page = window.webContents;
     const input = createOverlayInput(window, inputShape);
-    const overlay = { kind, window, page, input };
+    const overlay = { kind, window, page, input, reloadAttempts: 0 };
     overlays.set(kind, overlay);
     page.on('will-navigate', event => event.preventDefault());
     page.setWindowOpenHandler(() => ({ action: 'deny' }));
     page.on('render-process-gone', (_event, details) => {
       log('render-process-gone', { kind, ...details });
-      input.setRegions([]);
-      if (drag?.overlay === overlay) endDrag();
-      input.poll();
-      window.hide();
+      overlay.rejectLoad?.(new Error('Renderer exited during load'));
+      if (windowsReady && !exiting && !overlay.recovering && !overlay.failed) void recoverOverlay(overlay);
     });
     page.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
       log('did-fail-load', { kind, code, description, url, isMainFrame });
@@ -165,6 +165,40 @@ async function start() {
 
   const pet = overlays.get('character');
   const { window, page } = pet;
+
+  async function loadOverlay(overlay) {
+    const ready = new Promise(resolve => { overlay.completeLoad = resolve; });
+    const aborted = new Promise((_resolve, reject) => { overlay.rejectLoad = reject; });
+    const timeout = setTimeout(() => overlay.rejectLoad(new Error('Renderer did not become ready')), 5000);
+    try {
+      await Promise.race([Promise.all([overlay.window.loadFile(localFile('./index.html')), ready]), aborted]);
+    } finally {
+      clearTimeout(timeout);
+      overlay.completeLoad = overlay.rejectLoad = undefined;
+    }
+  }
+
+  async function recoverOverlay(overlay) {
+    const { kind, window, page, input } = overlay;
+    overlay.recovering = true;
+    input.setRegions([]);
+    if (drag?.overlay === overlay) endDrag();
+    input.poll();
+    window.hide();
+    try {
+      while (!exiting && !window.isDestroyed() && overlay.reloadAttempts < 2) {
+        overlay.reloadAttempts++;
+        try {
+          await loadOverlay(overlay);
+          if (!page.isCrashed()) return;
+        } catch (error) { log('Could not reload desktop renderer', { kind, attempt: overlay.reloadAttempts, error }); }
+      }
+      overlay.failed = true;
+    } finally {
+      overlay.recovering = false;
+      syncVisibility();
+    }
+  }
 
   function syncWindowLevel(target) {
     if (mac) target.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
@@ -219,7 +253,7 @@ async function start() {
         input.poll(cursor ??= screen.getCursorScreenPoint());
       }
     }
-    if (feather) pushCursor(cursor);
+    if (feather) pushCursor(cursor ?? screen.getCursorScreenPoint());
   }
 
   function placeOverlay(overlay, bounds, scale, display) {
@@ -230,20 +264,20 @@ async function start() {
     if (overlay.scale !== scale) {
       page.setZoomFactor(scale);
       overlay.scale = scale;
-      page.send('pet:measure');
+      if (!page.isCrashed()) page.send('pet:measure');
     }
     input.poll(screen.getCursorScreenPoint());
     return actual;
   }
 
-  function placeRing(kind, target, display) {
+  function placeRing(kind, target, display, placement = placeRingWindow(kind, target, display.workArea,
+    presentation.scale, presentation.edgeInset)) {
     const overlay = overlays.get(kind);
-    const { bounds, center, scale, ring } = placeRingWindow(kind, target, display.workArea,
-      presentation.scale, presentation.edgeInset);
+    const { bounds, center, scale, ring } = placement;
     const actual = placeOverlay(overlay, bounds, scale, display);
     overlay.center = center;
     overlay.ring = { x: ring.x + (bounds.x - actual.x) / scale, y: ring.y + (bounds.y - actual.y) / scale };
-    overlay.page.send('pet:ring-layout', overlay.ring);
+    if (!overlay.page.isCrashed()) overlay.page.send('pet:ring-layout', overlay.ring);
   }
 
   function place(target = presentation.characterPosition, display, dragging = false) {
@@ -263,25 +297,37 @@ async function start() {
     position = placeOverlay(pet, { x, y, width, height }, windowScale, petDisplay);
     petAnchor = desktopAnchorPoint(position, side, windowScale, config);
     nearEdge = petNearHorizontalEdge(position, side, windowScale, config, workArea);
-    for (const kind of ringKinds) {
+    const rings = ringKinds.flatMap(kind => {
       const saved = presentation[desktopPositionKeys[kind]];
-      if (drag?.overlay.kind === kind || (dragging && saved)) continue;
-      const center = saved ?? dockedRingPoint(kind, position, side, windowScale, presentation);
-      placeRing(kind, center, saved ? screen.getDisplayNearestPoint(saved) : petDisplay);
+      if (drag?.overlay.kind === kind || (dragging && saved)) return [];
+      const target = saved ?? dockedRingPoint(kind, position, side, windowScale, presentation);
+      const display = saved ? screen.getDisplayNearestPoint(saved) : petDisplay;
+      return [{ kind, target, display, displayId: display.id, workArea: display.workArea }];
+    });
+    const placements = rings.length === 2 && presentation.showQuotaRing && presentation.showContextRing
+      ? placeRingPair(...rings, presentation.scale, presentation.edgeInset) : [];
+    for (const [index, { kind, target, display }] of rings.entries()) {
+      placeRing(kind, target, display, placements[index]);
     }
     return changedSide;
   }
 
   function syncVisibility() {
     if (!windowsReady || exiting) return;
-    const visible = visibleDesktopElements(presentation, ringsRevealed, overlayHidden);
+    const visible = visibleDesktopElements(presentation, ringsRevealed);
+    const requested = [...overlays.values()].filter(({ kind }) => visible[kind]);
+    if (requested.length && requested.every(({ failed, window }) => failed || window.isDestroyed())) {
+      app.quit();
+      return;
+    }
     for (const [kind, overlay] of overlays) {
-      const { window, page, input } = overlay;
-      if (window.isDestroyed() || page.isCrashed()) continue;
-      if (visible[kind] && !window.isVisible()) {
+      const { window, page, input, recovering, failed } = overlay;
+      if (recovering || failed || window.isDestroyed() || page.isCrashed()) continue;
+      const show = visible[kind] && !overlayHidden;
+      if (show && !window.isVisible()) {
         input.poll(screen.getCursorScreenPoint());
         window.showInactive();
-      } else if (!visible[kind] && window.isVisible()) {
+      } else if (!show && window.isVisible()) {
         page.send('pet:dismiss-report');
         window.hide();
       }
@@ -620,16 +666,15 @@ async function start() {
     ]);
   }
 
-  function moveDrag(overlay) {
-    if (drag?.overlay !== overlay) return;
-    const cursor = screen.getCursorScreenPoint();
+  function moveDrag(overlay, cursor) {
+    if (drag?.overlay !== overlay || !validScreenPoint(cursor)) return;
     const dx = cursor.x - drag.cursor.x;
     const dy = cursor.y - drag.cursor.y;
     const started = !drag.moving && Math.hypot(dx, dy) >= 5;
     drag.moving ||= started;
     if (!drag.moving) return;
-    const target = { x: drag.position.x + dx, y: drag.position.y + dy };
-    const display = screen.getDisplayNearestPoint(cursor);
+    const target = { x: Math.round(drag.position.x + dx), y: Math.round(drag.position.y + dy) };
+    const display = screen.getDisplayNearestPoint({ x: Math.round(cursor.x), y: Math.round(cursor.y) });
     if (drag.character) {
       const changedSide = place(target, display, true);
       if (started || changedSide) update({ interactive: true });
@@ -670,9 +715,9 @@ async function start() {
     });
   }
   function handle(channel, callback) {
-    ipcMain.handle(channel, event => {
+    ipcMain.handle(channel, (event, ...args) => {
       const overlay = sender(event);
-      if (overlay) return callback(overlay);
+      if (overlay) return callback(overlay, ...args);
     });
   }
 
@@ -698,6 +743,7 @@ async function start() {
       actions: kind === 'character' ? character.actions : [],
       quote: kind === 'character' && currentQuote?.expiresAt > Date.now() ? currentQuote : undefined };
   });
+  listen('pet:ready', overlay => overlay.completeLoad?.(), null);
   listen('pet:headpat', () => {
     const snapshot = update({ interactive: true });
     if (!snapshot || !presentation.showPet) return;
@@ -767,19 +813,19 @@ async function start() {
     input.setRegions(regions);
     input.poll(screen.getCursorScreenPoint());
   }, null);
-  listen('pet:drag-start', overlay => {
-    if (drag || !overlay.window.isVisible()) return;
+  listen('pet:drag-start', (overlay, cursor) => {
+    if (drag || !overlay.window.isVisible() || !validScreenPoint(cursor)) return;
     const character = overlay.kind === 'character';
-    drag = { overlay, cursor: screen.getCursorScreenPoint(), position: character ? petAnchor : overlay.center,
+    drag = { overlay, cursor, position: character ? petAnchor : overlay.center,
       moving: false, character, before: current?.action.id };
     overlay.input.capture(true);
     overlay.input.poll(drag.cursor);
   }, null);
   listen('pet:drag-move', moveDrag, null);
   listen('pet:drag-cancel', overlay => { if (drag?.overlay === overlay) endDrag(); }, null);
-  handle('pet:drag-end', overlay => {
+  handle('pet:drag-end', (overlay, point) => {
     if (drag?.overlay !== overlay) return false;
-    moveDrag(overlay);
+    moveDrag(overlay, point);
     return endDrag();
   });
 
@@ -832,7 +878,7 @@ async function start() {
     tray.on('right-click', popup);
   }
 
-  await Promise.all([...overlays.values()].map(({ window }) => window.loadFile(localFile('./index.html'))));
+  await Promise.all([...overlays.values()].map(loadOverlay));
   place();
   windowsReady = true;
   log('Desktop pet started', { platform: process.platform, scale: windowScale, position });

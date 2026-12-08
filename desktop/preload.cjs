@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pet', {
   init: () => ipcRenderer.invoke('pet:init'),
+  ready: () => ipcRenderer.send('pet:ready'),
   onUpdate: callback => { ipcRenderer.on('pet:update', (_event, data) => callback(data)); },
   onQuote: callback => { ipcRenderer.on('pet:quote', (_event, quote) => callback(quote)); },
   onChime: callback => ipcRenderer.on('pet:chime', (_event, scene) => callback(scene)),
@@ -15,9 +16,9 @@ contextBridge.exposeInMainWorld('pet', {
   reportQuota: () => ipcRenderer.send('pet:report-quota'),
   oneShotEnded: token => ipcRenderer.send('pet:one-shot-ended', token),
   headpat: () => ipcRenderer.send('pet:headpat'),
-  startDrag: () => ipcRenderer.send('pet:drag-start'),
-  moveDrag: () => ipcRenderer.send('pet:drag-move'),
-  finishDrag: () => ipcRenderer.invoke('pet:drag-end'),
+  startDrag: point => ipcRenderer.send('pet:drag-start', point),
+  moveDrag: point => ipcRenderer.send('pet:drag-move', point),
+  finishDrag: point => ipcRenderer.invoke('pet:drag-end', point),
   cancelDrag: () => ipcRenderer.send('pet:drag-cancel'),
   menu: () => ipcRenderer.send('pet:menu')
 });

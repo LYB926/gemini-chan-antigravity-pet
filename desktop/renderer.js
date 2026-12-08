@@ -223,7 +223,7 @@ function tick(now) {
   // Integrate in small steps so the springs stay stable even when a frame is late.
   while (dt > 0) {
     const step = Math.min(dt, 1 / 120);
-    if (press?.moving) {
+    if (press?.moving && press.element === character) {
       landing = false;
       fallVelocity = 0;
       lift += (31 - lift) * (1 - Math.exp(-step * 22));
@@ -492,50 +492,65 @@ function render(next) {
   measureHitRegions();
 }
 
+// Chromium pointer screen coordinates are already global DIPs, irrespective
+// of the BrowserWindow's page zoom or the display's device scale.
+const screenPoint = ({ screenX, screenY }) => ({ x: screenX, y: screenY });
+
 function bindDrag(element, kind) {
   element.addEventListener('pointerdown', event => {
     if (event.button !== 0 || press) return;
     element.setPointerCapture(event.pointerId);
-    press = { element, id: event.pointerId, at: performance.now(), x: event.screenX,
+    press = { element, kind, id: event.pointerId, at: performance.now(), x: event.screenX,
       startX: event.screenX, startY: event.screenY,
       lastMove: event.timeStamp, tilt: 0 };
-    api.startDrag();
+    api.startDrag(screenPoint(event));
   });
+}
 
-  element.addEventListener('pointermove', event => {
-    if (press?.element !== element || press.id !== event.pointerId) return;
-    const dx = event.screenX - press.x;
-    const elapsed = Math.max(8, event.timeStamp - press.lastMove);
-    press.tilt = clamp(dx / elapsed * 8, 10);
-    press.moving ||= !kind && Math.hypot(event.screenX - press.startX, event.screenY - press.startY) >= 5;
-    press.x = event.screenX;
-    press.lastMove = event.timeStamp;
-    api.moveDrag();
-  });
-
-  element.addEventListener('pointerup', async event => {
-    if (press?.element !== element || press.id !== event.pointerId) return;
-    const short = performance.now() - press.at < 500;
-    const alreadyLifted = lift > 0;
-    landing = alreadyLifted;
-    press = null;
-    const moved = await api.finishDrag();
-    if (kind) {
-      if (!moved && short) popover.toggle(kind);
-    } else if (moved && !alreadyLifted && !motion.matches) {
-      lift = 31;
-      landing = true;
-    } else if (!moved && short) api.headpat();
-  });
-
-  for (const event of ['pointercancel', 'lostpointercapture']) {
-    element.addEventListener(event, ({ pointerId }) => {
-      if (press?.element !== element || press.id !== pointerId) return;
-      landing = lift > 0;
-      press = null;
-      api.cancelDrag();
-    });
+document.addEventListener('pointermove', event => {
+  if (press?.id !== event.pointerId) return;
+  const dx = event.screenX - press.x;
+  const elapsed = Math.max(8, event.timeStamp - press.lastMove);
+  press.tilt = clamp(dx / elapsed * 8, 10);
+  if (!press.moving) {
+    const crossedThreshold = sample => Math.hypot(sample.screenX - press.startX, sample.screenY - press.startY) >= 5;
+    press.moving = crossedThreshold(event);
+    if (!press.moving) {
+      const crossed = event.getCoalescedEvents?.().find(crossedThreshold);
+      if (crossed) {
+        press.moving = true;
+        api.moveDrag(screenPoint(crossed));
+      }
+    }
   }
+  press.x = event.screenX;
+  press.lastMove = event.timeStamp;
+  api.moveDrag(screenPoint(event));
+}, true);
+
+document.addEventListener('pointerup', async event => {
+  if (press?.id !== event.pointerId) return;
+  const { kind, at } = press;
+  const short = performance.now() - at < 500;
+  const alreadyLifted = lift > 0;
+  landing = alreadyLifted;
+  press = null;
+  const moved = await api.finishDrag(screenPoint(event));
+  if (kind) {
+    if (!moved && short) popover.toggle(kind);
+  } else if (moved && !alreadyLifted && !motion.matches) {
+    lift = 31;
+    landing = true;
+  } else if (!moved && short) api.headpat();
+}, true);
+
+for (const event of ['pointercancel', 'lostpointercapture']) {
+  document.addEventListener(event, ({ pointerId }) => {
+    if (press?.id !== pointerId) return;
+    landing = lift > 0;
+    press = null;
+    api.cancelDrag();
+  }, true);
 }
 
 bindDrag(character);
@@ -597,6 +612,7 @@ async function init() {
   api.onMeasure(measureHitRegions);
   render(initial);
   offerQuote(initial.quote);
+  api.ready();
 }
 
 void init();

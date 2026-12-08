@@ -7,6 +7,7 @@ export function createOverlayInput(window, inputShape) {
   let regions = [];
   let activeDrag = false;
   let lastShape;
+  let nativeApplied = false;
   let ignored;
 
   function syncShape() {
@@ -19,12 +20,21 @@ export function createOverlayInput(window, inputShape) {
     const shape = activeDrag ? null : windowHitShape(regions, scale);
     if (!inputShape.setRectangles(xid, shape)) return false;
     lastShape = { regions, scale, activeDrag, xid };
+    nativeApplied = true;
     return true;
   }
 
   function poll(cursor) {
     if (window.isDestroyed() || syncShape()) return;
     const ignore = !activeDrag && (!cursor || !bounds || !hitsInteractiveRegion(cursor, bounds, zoom, regions));
+    if (nativeApplied) {
+      // Electron may already consider the window interactive. Toggle once
+      // so its X11 input shape replaces the shape from the failed connection.
+      if (!ignore) window.setIgnoreMouseEvents(true);
+      nativeApplied = false;
+      lastShape = undefined;
+      ignored = undefined;
+    }
     if (ignored === ignore) return;
     window.setIgnoreMouseEvents(ignore);
     ignored = ignore;
