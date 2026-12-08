@@ -100,7 +100,7 @@ node scripts/setup-desktop.mjs
 
 ### Live Model Quotas & Context (CTX)
 
-- **Quota Ring:** Click any weekly or 5-hour row in the sidebar's **Model Quotas** card (or pick a group and period under **Quota Ring** in the desktop menu) to bind the desktop ring. Antigravity's background sidecar refreshes account quota summaries via `agy usage --json` on startup, after completed turns, on manual refresh, and every 15 minutes.
+- **Quota Ring:** Click any weekly or 5-hour row in the sidebar's **Model Quotas** card (or pick a group and period under **Quota Ring** in the desktop menu) to bind the desktop ring. The sidecar reads quota for the account signed in to the Antigravity CLI via `agy usage --json`. It refreshes on startup, when a turn stops, on manual refresh, and every 15 minutes. If a refresh fails, the last successful reading stays visible for up to 20 minutes after it was fetched. The sidecar checks the [default CLI install location](https://antigravity.google/docs/cli/tutorial/) first, followed by absolute directories on its `PATH`.
 - **Context (CTX) Ring:** The sidebar **Context** card shows the current model, category breakdown, cache hit rate, and capacity, with a **CTX** toggle for the desktop ring. Click the ring to toggle its detail card, or switch its primary reading between percentage and tokens in **Settings**. CTX tracks the active sidebar conversation locally (including empty sessions at `0 / 512k`) and falls back to the latest local transcript until a sidebar reports one. Use **Settings → Sidebar** to hide either card or all desktop overlay controls independently.
 
 ### Interactions, Toys & Idle Rhythm
