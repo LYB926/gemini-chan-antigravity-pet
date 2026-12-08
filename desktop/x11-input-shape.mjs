@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir, hostname } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 
 const shapeSet = 0;
 const shapeInput = 2;
@@ -15,7 +15,8 @@ const cookieAuth = 'MIT-MAGIC-COOKIE-1';
 export function parseX11Display(display) {
   if (typeof display !== 'string' || !display.trim()) return null;
   const trimmed = display.trim();
-  if (isAbsolute(trimmed)) return { socketPath: trimmed, host: '', displayNumber: '0' };
+  const localSocket = trimmed.match(/^\/tmp\/\.X11-unix\/X(\d+)$/);
+  if (localSocket) return { socketPath: trimmed, host: '', displayNumber: localSocket[1] };
   const colon = trimmed.lastIndexOf(':');
   if (colon === -1) return null;
   const host = trimmed.slice(0, colon);
@@ -232,6 +233,7 @@ export function connectX11InputShape({
           const maxRects = Math.max(1, Math.floor((maxRequestWords - 4) / 2));
           finish({
             maxRects,
+            get available() { return !closed; },
             setRectangles(xid, rects) {
               if (closed || !Number.isInteger(xid) || xid <= 0) return false;
               const packet = rects === null

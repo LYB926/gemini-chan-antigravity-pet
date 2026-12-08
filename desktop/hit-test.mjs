@@ -53,35 +53,6 @@ export function usesWindowShape(platform = process.platform, env = process.env) 
   return platform === 'linux' && Boolean(env?.WAYLAND_DISPLAY || env?.XDG_SESSION_TYPE === 'wayland');
 }
 
-function shapePadding(rect) {
-  if (rect.circle) return { left: 16, top: 16, right: 16, bottom: 16 };
-  if (rect.cornerRadius >= 40) return { left: 32, top: 44, right: 32, bottom: 12 };
-  if (rect.cornerRadius > 0) return { left: 26, top: 18, right: 26, bottom: 26 };
-  return { left: 16, top: 16, right: 16, bottom: 16 };
-}
-
-// Fallback for Linux Wayland sessions when the X11 SHAPE input socket is
-// unavailable: BrowserWindow.setShape uses padded visual bounds instead of
-// setIgnoreMouseEvents polling.
-export function windowVisualShape(rects, scale, bounds) {
-  const maxWidth = Number.isFinite(bounds?.width) ? Math.max(0, Math.round(bounds.width)) : Infinity;
-  const maxHeight = Number.isFinite(bounds?.height) ? Math.max(0, Math.round(bounds.height)) : Infinity;
-  return rects.map(rect => {
-    const pad = shapePadding(rect);
-    const scaled = scaleHitRect({
-      x: rect.x - pad.left,
-      y: rect.y - pad.top,
-      width: rect.width + pad.left + pad.right,
-      height: rect.height + pad.top + pad.bottom
-    }, scale);
-    const x = Math.max(0, scaled.x);
-    const y = Math.max(0, scaled.y);
-    const right = Math.min(maxWidth, scaled.x + scaled.width);
-    const bottom = Math.min(maxHeight, scaled.y + scaled.height);
-    return { x, y, width: right - x, height: bottom - y };
-  }).filter(rect => rect.width > 0 && rect.height > 0);
-}
-
 export function measureVisibleHitRegions(elements, shapes = new Map()) {
   return elements.filter(element => !element.hidden).map(element => {
     const { left, top, right, bottom } = element.getBoundingClientRect();

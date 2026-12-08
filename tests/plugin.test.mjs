@@ -16,8 +16,8 @@ import { createConversationBubbles, createEventBubbles, createSleepTaps, createT
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { resolveVideo, withVideo } from '../sidecars/gemini_chan/video-assets.mjs';
 import { clearDesktopRecord, createDesktopController, electronArgs, electronExecutable, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
-import { desktopMask, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
-  reportVisibleConversation, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, writeJson } from '../scripts/runtime-paths.mjs';
+import { desktopMask, desktopPositionKeys, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
+  reportVisibleConversation, resetDesktopPositions, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, writeJson } from '../scripts/runtime-paths.mjs';
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
 import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/gemini_chan/sfx.mjs';
 import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
@@ -28,10 +28,12 @@ import { characterPack, createAntigravityAdapter } from '../desktop/adapters/ant
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
-import { hitsInteractiveRegion, measureVisibleHitRegions, usesWindowShape, windowHitShape, windowVisualShape } from '../desktop/hit-test.mjs';
+import { hitsInteractiveRegion, measureVisibleHitRegions, usesWindowShape, windowHitShape } from '../desktop/hit-test.mjs';
 import { connectX11InputShape, encodeQueryExtension, encodeResetInputShape, encodeSetupRequest, encodeShapeInputRectangles, parseX11Display, parseXauthority, selectXauthority } from '../desktop/x11-input-shape.mjs';
 import { bindRingPopover, contextRingReadout } from '../desktop/ring-popover.mjs';
-import { characterHitRegion, desktopWindowSize, petNearHorizontalEdge, placeDesktopWindow, positionForSideChange, sidebarWidth } from '../desktop/layout.mjs';
+import { characterHitRegions, desktopWindowSize, dockedRingPoint, petNearHorizontalEdge, placeDesktopWindow,
+  placeRingWindow, positionForSideChange, ringReportPlacement, sidebarWidth, visibleDesktopElements } from '../desktop/layout.mjs';
+import { createOverlayInput, popupOverlayMenu } from '../desktop/overlay-input.mjs';
 import { createLogger } from '../desktop/logger.mjs';
 import { formatQuotaReport, trackQuotaStep } from '../desktop/quota.mjs';
 import { bubbleRemaining, createQuoteThrottle, minDisplayMs } from '../desktop/quote-throttle.mjs';
@@ -1580,7 +1582,7 @@ test('desktop toggle probes PID liveness, launches once and requests a clean qui
 test('desktop menu and registration use the same global visibility shortcut', () => {
   const main = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
   assert.match(main, /const visibilityShortcut = 'CommandOrControl\+Shift\+G'/);
-  assert.match(main, /'Hide Desktop Window' : 'Show Desktop Window'\),\s*accelerator: visibilityShortcut, click: toggleVisibility/);
+  assert.match(main, /'Show Desktop Window' : 'Hide Desktop Window'\),\s*accelerator: visibilityShortcut, click: toggleVisibility/);
   assert.match(main, /if \(!globalShortcut\.register\(visibilityShortcut, toggleVisibility\)\) \{\s*console\.warn/);
   assert.match(main, /app\.on\('before-quit', \(\) => \{\s*exiting = true;\s*globalShortcut\.unregisterAll\(\)/);
   assert.doesNotMatch(main, /setLoginItemSettings/);
@@ -2573,7 +2575,7 @@ test('toy selection gates chase, lets work interrupt it and throttles toy bubble
   assert.equal(toy.kind, null);
 });
 
-test('all 29 actions and interaction pools have English, Chinese and Japanese copy', () => {
+test('all 29 actions and interaction pools have copy in all four languages', () => {
   const actions = read('sidecars/gemini_chan/actions.json');
   const en = read('sidecars/gemini_chan/quotes.json');
   const zh = read('sidecars/gemini_chan/quotes-zh.json');
@@ -2633,6 +2635,7 @@ test('unified configuration migrates legacy files once and preserves all eight v
   assert.deepEqual(readUnifiedConfig(path), {
     showPet: false, showQuotaRing: true, showContextRing: false, lastActiveDesktopMask: 2,
     quotaRingDisplay: 'always', contextRingDisplay: 'hidden', edgeInset: 0, ignoreReducedMotion: false, showDockIcon: false,
+    characterPosition: { x: 326, y: 273 }, quotaRingPosition: null, contextRingPosition: null,
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
     side: 'right', scale: 1.2, quotaSelection: 'claude:weekly', contextRingMode: 'percent',
     showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
@@ -3625,7 +3628,7 @@ test('visible sidebar session ignores a background tool and both clients share t
   `);
 });
 
-test('desktop stays flush against both edges and limits clicks to the rounded character silhouette', () => {
+test('desktop stays flush against both edges and limits clicks to the character silhouette', () => {
   const area = { x: -1280, y: 28, width: 1280, height: 752 };
   const config = { side: 'left', scale: 1, showPet: true, showQuotaRing: true, showContextRing: true };
   const left = placeDesktopWindow({ x: -3000, y: 500 }, area, config);
@@ -3640,10 +3643,10 @@ test('desktop stays flush against both edges and limits clicks to the rounded ch
   const middle = placeDesktopWindow({ x: -960, y: 140 }, area, config, 'right');
   assert.equal(middle.side, 'left');
   assert.equal(middle.x, -1210);
-  const hit = characterHitRegion({ x: 250, y: 10, width: 300, height: 290 });
-  const point = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 1, [hit]);
+  const hit = characterHitRegions({ x: 250, y: 10, width: 300, height: 290 });
+  const point = (x, y) => hitsInteractiveRegion({ x, y }, { x: 0, y: 0 }, 1, hit);
   assert.equal(point(300, 100), false);
-  assert.equal(point(400, 40), false);
+  assert.equal(point(400, 25), false);
   assert.equal(point(311, 52), false);
   assert.equal(point(400, 100), true);
 });
@@ -3742,6 +3745,9 @@ test('desktop setup prepares an independent runtime and launches the installed p
   const { runtime } = bridge(t);
   const binaries = join(runtime, 'bin');
   const npmRecord = join(runtime, 'npm-record');
+  const runtimeDir = join(runtime, 'desktop-runtime');
+  const nativeName = process.platform === 'darwin' ? join('Electron.app', 'Contents', 'MacOS', 'Electron') : 'electron';
+  mockElectron(runtimeDir, nativeName);
   mkdirSync(binaries);
   writeFileSync(join(binaries, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" > "$GEMINI_CHAN_NPM_RECORD"\n', { mode: 0o755 });
   const setup = spawnSync(process.execPath, [join(root, 'scripts/setup-desktop.mjs')], {
@@ -3750,7 +3756,6 @@ test('desktop setup prepares an independent runtime and launches the installed p
   });
   assert.ifError(setup.error);
   assert.equal(setup.status, 0, setup.stderr);
-  const runtimeDir = join(runtime, 'desktop-runtime');
   assert.deepEqual(readJson(join(runtimeDir, 'package.json')).dependencies, read('desktop/package.json').devDependencies);
   const [npmDirectory, ...npmArgs] = readFileSync(npmRecord, 'utf8').trim().split('\n');
   assert.equal(realpathSync(npmDirectory), realpathSync(runtimeDir));
@@ -3762,14 +3767,14 @@ test('desktop setup prepares an independent runtime and launches the installed p
   const pidPath = join(runtime, 'desktop-pet.pid');
   writeJson(join(sibling, 'package.json'), {});
   writeJson(launcherPath, { desktopDir: checkout });
-  function mockElectron(directory) {
+  function mockElectron(directory, name = 'electron') {
     const bin = join(directory, 'node_modules', '.bin');
     const electron = join(directory, 'node_modules', 'electron');
     mkdirSync(bin, { recursive: true });
-    const executable = join(electron, 'dist', 'electron');
+    const executable = join(electron, 'dist', name);
     mkdirSync(dirname(executable), { recursive: true });
     writeFileSync(join(bin, 'electron'), '');
-    writeFileSync(join(electron, 'path.txt'), 'electron');
+    writeFileSync(join(electron, 'path.txt'), name);
     writeFileSync(executable, '', { mode: 0o755 });
     return executable;
   }
@@ -4054,6 +4059,22 @@ test('sidebar renders desktop control and update preferences and wires their act
   rows[1].click();
   await flush();
   assert.deepEqual(selections, ['gemini:weekly', 'gemini:5h']);
+
+  await t.test('desktop slider preserves an in-progress drag across a settings update', async () => {
+    const edge = get('pref-edgeInset');
+    edge.value = '48';
+    edge.dispatch('input');
+    const dock = get('pref-showDockIcon');
+    dock.checked = true;
+    dock.dispatch('change');
+    await flush();
+    assert.deepEqual(presentations.at(-1), { key: 'showDockIcon', value: true });
+    assert.equal(edge.value, '48');
+    assert.equal(get('pref-edgeInset-value').textContent, '48px');
+    edge.dispatch('change');
+    await flush();
+    assert.deepEqual(presentations.at(-1), { key: 'edgeInset', value: 48 });
+  });
 
   await t.test('update banner, actions, and manual status render in four languages', async () => {
     assert.match(html, /<section id="update-banner"[^>]+hidden>/);
@@ -4368,7 +4389,7 @@ writeFileSync('node_modules/electron/install.js', [
   assert.match(failed.stderr, /Download Electron by running node/);
 });
 
-test('Linux desktop launches pass --ozone-platform=x11 and Wayland sessions use padded window shapes', () => {
+test('Linux desktop launches pass --ozone-platform=x11 and selectively use ShapeInput on Wayland', () => {
   assert.deepEqual(electronArgs('linux'), ['--ozone-platform=x11', '.']);
   assert.deepEqual(electronArgs('darwin'), ['.']);
   assert.deepEqual(electronArgs('win32'), ['.']);
@@ -4379,28 +4400,15 @@ test('Linux desktop launches pass --ozone-platform=x11 and Wayland sessions use 
   assert.equal(usesWindowShape('darwin', { WAYLAND_DISPLAY: 'wayland-1' }), false);
   assert.equal(usesWindowShape('win32', { XDG_SESSION_TYPE: 'wayland' }), false);
 
-  const shape = windowVisualShape([
-    { x: 184, y: 240, width: 52, height: 52, circle: true },
-    { x: 320, y: 50, width: 228, height: 254, cornerRadius: 48 },
-    { x: 10, y: 20, width: 220, height: 80, cornerRadius: 14 }
-  ], 0.8, { width: 512, height: 256 });
-  assert.equal(shape.length, 3);
-  for (const rect of shape) {
-    assert.ok(Number.isInteger(rect.x) && Number.isInteger(rect.y));
-    assert.ok(Number.isInteger(rect.width) && Number.isInteger(rect.height));
-    assert.ok(rect.x >= 0 && rect.y >= 0);
-    assert.ok(rect.x + rect.width <= 512 && rect.y + rect.height <= 256);
-    assert.ok(rect.width > 0 && rect.height > 0);
-  }
-  assert.ok(shape[1].width > Math.ceil(228 * 0.8));
-  assert.equal(shape[2].x, 0);
-  assert.equal(shape[2].y, 1);
+
 });
 
 test('X11 input shape client parses display and Xauthority and encodes SHAPE ShapeInput requests', async () => {
   assert.deepEqual(parseX11Display(':0'), { socketPath: '/tmp/.X11-unix/X0', host: '', displayNumber: '0' });
   assert.deepEqual(parseX11Display('unix:2.1'), { socketPath: '/tmp/.X11-unix/X2', host: '', displayNumber: '2' });
   assert.equal(parseX11Display('127.0.0.1:10.0'), null);
+  assert.equal(parseX11Display('/tmp/unknown-display'), null);
+  assert.deepEqual(parseX11Display('/tmp/.X11-unix/X2'), parseX11Display(':2'));
   assert.equal(parseX11Display('invalid'), null);
 
   function authEntry(family, address, number, name, data) {
@@ -4519,7 +4527,7 @@ test('showDockIcon hides macOS Dock by default, validates booleans, and wires Do
   assert.match(desktopMain, /window\.setSkipTaskbar\(!show\)/);
   assert.match(desktopMain, /skipTaskbar: !presentation\.showDockIcon/);
 
-  for (const lang of ['en', 'zh', 'ja']) {
+  for (const lang of Object.keys(languages)) {
     assert.ok(translate(lang, 'Show Dock Icon').length > 0);
     assert.ok(translate(lang, 'Show Taskbar Icon').length > 0);
     assert.ok(translate(lang, 'Show Dock / Taskbar Icon').length > 0);
@@ -4556,13 +4564,227 @@ test('3-state ring display supports always/click/hidden, two-way syncs booleans,
   const desktopMain = readFileSync(join(root, 'desktop/main.mjs'), 'utf8');
   assert.match(desktopMain, /\['Always Show', 'always'\], \['Click to Show', 'click'\], \['Hide', 'hidden'\]/);
 
-  const desktopRenderer = readFileSync(join(root, 'desktop/renderer.js'), 'utf8');
-  assert.match(desktopRenderer, /function togglePetRings\(\)/);
-  assert.match(desktopRenderer, /togglePetRings\(\);\s*api\.headpat\(\);/);
+  assert.match(desktopMain, /ringsRevealed = !ringsRevealed;\s*syncVisibility\(\);/);
 
-  for (const lang of ['en', 'zh', 'ja']) {
+  for (const lang of Object.keys(languages)) {
     assert.ok(translate(lang, 'Always Show').length > 0);
     assert.ok(translate(lang, 'Click to Show').length > 0);
     assert.ok(translate(lang, 'Hide').length > 0);
   }
+});
+
+test('desktop controls and their new hints have four-language copy', () => {
+  for (const key of [
+    'Ignore Reduced Motion', 'Edge Inset', 'Show Dock Icon', 'Show Taskbar Icon', 'Show Dock / Taskbar Icon',
+    'Always Show', 'Click to Show', 'Hide', 'Reset Desktop Positions',
+    'Click to pet & toggle rings · Drag to move · Right-click for actions'
+  ]) {
+    assert.equal(translate('en', key), key);
+    for (const language of ['zh', 'zh-TW', 'ja']) assert.notEqual(translate(language, key), key, language);
+  }
+});
+
+test('desktop saves independent points, migrates existing config once and resets all three through the shared store', t => {
+  const { runtime } = bridge(t);
+  const path = join(runtime, 'unified-config.json');
+  writeJson(path, { autoMode: true, pinned: null, scale: 0.8, revision: 7 });
+  writeJson(join(runtime, 'desktop-settings.json'), { position: { x: -500, y: 230 }, positionSide: 'left' });
+  let config = readUnifiedConfig(path);
+  assert.deepEqual(config.characterPosition, { x: -144, y: 364 });
+  assert.equal(config.revision, 7);
+  const quota = { x: -276, y: 516 };
+  const context = { x: 625, y: -210 };
+  assert.ok(setUnifiedConfig({ quotaRingPosition: quota }, path));
+  assert.ok(setUnifiedConfig({ contextRingPosition: context }, path));
+  assert.ok(setUnifiedConfig({ characterPosition: { x: 711, y: 400 } }, path));
+  assert.equal(setUnifiedConfig({ contextRingPosition: { x: Infinity, y: 1 } }, path), false);
+  assert.ok(setUnifiedConfig({ showQuotaRing: false, scale: 0.6 }, path));
+  config = readUnifiedConfig(path);
+  assert.deepEqual(config.quotaRingPosition, quota);
+  assert.deepEqual(config.contextRingPosition, context);
+  assert.deepEqual(config.characterPosition, { x: 711, y: 400 });
+  assert.ok(setUnifiedConfig({ quotaRingPosition: { ...quota } }, path));
+  assert.equal(readUnifiedConfig(path).revision, config.revision);
+  assert.ok(resetDesktopPositions(path));
+  for (const key of Object.values(desktopPositionKeys)) assert.equal(readUnifiedConfig(path)[key], null);
+  assert.equal(readUnifiedConfig(path).showQuotaRing, false);
+  assert.equal(readUnifiedConfig(path).scale, 0.6);
+});
+
+test('ring click modes work with all eight desktop combinations and restore after a global pause', t => {
+  const { runtime } = bridge(t);
+  const path = join(runtime, 'unified-config.json');
+  for (let mask = 0; mask < 8; mask++) {
+    const flags = displayKeys.map((_, bit) => Boolean(mask & (1 << bit)));
+    const [character, quota, context] = flags;
+    assert.ok(setUnifiedConfig({
+      showPet: character, quotaRingDisplay: quota ? 'click' : 'hidden', contextRingDisplay: context ? 'always' : 'hidden'
+    }, path));
+    const config = readUnifiedConfig(path);
+    assert.equal(desktopMask(config), mask);
+    assert.deepEqual(visibleDesktopElements(config, false), { character, quota: quota && !character, context });
+    assert.deepEqual(visibleDesktopElements(config, true), { character, quota, context });
+    assert.deepEqual(visibleDesktopElements(config, true, true), { character: false, quota: false, context: false });
+  }
+  assert.ok(toggleDesktopMask(path));
+  assert.equal(desktopMask(readUnifiedConfig(path)), 0);
+  assert.ok(toggleDesktopMask(path));
+  assert.equal(readUnifiedConfig(path).quotaRingDisplay, 'click');
+  assert.equal(desktopMask(readUnifiedConfig(path)), 7);
+});
+
+test('docked rings follow the pet and independent ring centers can span displays at every scale', () => {
+  const right = { x: 0, y: 24, width: 1440, height: 876 };
+  const left = { x: -1280, y: -130, width: 1280, height: 840 };
+  const dock = { showPet: true, showQuotaRing: true, showContextRing: true };
+  for (const scale of desktopScales) {
+    const pet = { x: 600, y: 400 };
+    const movedPet = { x: 780, y: 400 };
+    const quota = dockedRingPoint('quota', pet, 'left', scale, dock);
+    const context = dockedRingPoint('context', pet, 'left', scale, dock);
+    assert.ok(context.x < quota.x);
+    assert.equal(dockedRingPoint('quota', movedPet, 'left', scale, dock).x, quota.x + 180);
+    assert.equal(dockedRingPoint('context', movedPet, 'left', scale, dock).x, context.x + 180);
+    const detached = placeRingWindow('quota', { x: -753, y: 0 }, left, scale, 0);
+    assert.deepEqual(detached.center, { x: -753, y: 0 });
+    assert.equal(detached.bounds.x + detached.ring.x * detached.scale, detached.center.x);
+    assert.equal(detached.bounds.y + detached.ring.y * detached.scale, detached.center.y);
+    const independent = placeRingWindow('context', { x: 1188, y: 801 }, right, scale, 0);
+    assert.deepEqual(independent.center, { x: 1188, y: 801 });
+    const flush = placeRingWindow('context', { x: -3000, y: -999 }, left, scale, 0);
+    const inset = placeRingWindow('context', { x: -3000, y: -999 }, left, scale, 60);
+    assert.equal(inset.center.x - flush.center.x, Math.round(60 * scale));
+    assert.equal(inset.center.y, flush.center.y);
+    for (const [area, item] of [[left, inset], [right, independent]]) {
+      const { x, y, width, height } = item.bounds;
+      assert.ok(x >= area.x && y >= area.y);
+      assert.ok(x + width <= area.x + area.width && y + height <= area.y + area.height);
+    }
+  }
+});
+
+test('ring cards fit beside their own meter at all screen edges', () => {
+  const viewport = { width: 340, height: 424 };
+  const report = { width: 244, height: 176 };
+  for (const x of [38, 170, 302]) {
+    for (const y of [38, 212, 386]) {
+      const placement = ringReportPlacement({ x, y }, 28, viewport, report);
+      const visibleHeight = Math.min(report.height, placement.maxHeight);
+      assert.ok(placement.x >= 10 && placement.x + report.width <= viewport.width - 10);
+      assert.ok(placement.y >= 10 && placement.y + visibleHeight <= viewport.height - 10);
+      assert.ok(placement.y >= y + 28 || placement.y + visibleHeight <= y - 28);
+    }
+  }
+});
+
+test('character silhouettes keep the gap beside the lower body and boots open at compact and small sizes', () => {
+  const stage = { x: 255, y: 14, width: 380, height: 296 };
+  for (const scale of [0.6, 0.8, 1]) {
+    for (const video of [false, true]) {
+      const regions = characterHitRegions(stage, video);
+      const hit = (x, y) => hitsInteractiveRegion({ x: x * scale, y: y * scale }, { x: 0, y: 0 }, scale, regions);
+      assert.ok(hit(448, 114), 'hair or head');
+      assert.ok(hit(431, 206), 'body');
+      assert.ok(hit(470, 273), 'boot');
+      assert.equal(hit(340, 114), false);
+      assert.equal(hit(365, 258), false);
+      assert.equal(hit(390, 274), false);
+      assert.equal(hit(541, 275), false);
+    }
+  }
+});
+
+test('each overlay receives its own input shape, even while another is dragged or its card is opened', () => {
+  const updates = [];
+  const shape = { available: true, setRectangles(id, rects) { updates.push({ id, rects }); return true; } };
+  const makeWindow = id => {
+    const handle = Buffer.alloc(4);
+    handle.writeUInt32LE(id);
+    const ignored = [];
+    return { ignored, isDestroyed: () => false, getNativeWindowHandle: () => handle,
+      setIgnoreMouseEvents: value => ignored.push(value) };
+  };
+  const circle = { x: 20, y: 20, width: 52, height: 52, circle: true };
+  const card = { x: 10, y: 90, width: 150, height: 90, cornerRadius: 12 };
+  const windows = [31, 32, 33].map(makeWindow);
+  const [pet, quota, context] = windows.map(window => createOverlayInput(window, shape));
+  for (const [index, input] of [pet, quota, context].entries()) {
+    input.place({ x: -200, y: 250 }, 0.8, 2);
+    input.setRegions(index === 0 ? [] : [circle]);
+    input.poll();
+  }
+  assert.deepEqual(updates.map(({ id }) => id), [31, 32, 33]);
+  assert.deepEqual(updates[0].rects, []);
+  assert.deepEqual(updates[1].rects, updates[2].rects);
+  assert.equal(Math.min(...updates[1].rects.map(rect => rect.x)), 32);
+  quota.capture(true);
+  quota.poll();
+  assert.deepEqual(updates.at(-1), { id: 32, rects: null });
+  context.setRegions([circle, card]);
+  context.poll();
+  assert.equal(updates.at(-1).id, 33);
+  assert.ok(updates.at(-1).rects.some(rect => rect.y >= 144));
+  quota.capture(false);
+  quota.poll();
+  assert.deepEqual(updates.at(-1), updates[1]);
+  assert.equal(quota.nativeShapeActive, true);
+  quota.invalidate();
+  assert.equal(quota.nativeShapeActive, false);
+  quota.poll();
+  assert.deepEqual(updates.at(-1), updates[1]);
+  shape.available = false;
+  context.poll({ x: -180, y: 256 });
+  context.poll({ x: -164, y: 286 });
+  assert.deepEqual(windows[2].ignored, [true, false]);
+});
+
+test('Windows overlay menus take focus and release it when the native popup dismisses', () => {
+  const calls = [];
+  let dismiss;
+  const window = {
+    isDestroyed: () => false, setFocusable: value => calls.push(value), focus: () => calls.push('focus')
+  };
+  const menu = { popup(options) { assert.equal(options.window, window); dismiss = options.callback; } };
+  popupOverlayMenu(menu, window, () => calls.push('closed'), 'win32');
+  assert.deepEqual(calls, [true, 'focus']);
+  dismiss();
+  assert.deepEqual(calls, [true, 'focus', false, 'closed']);
+  popupOverlayMenu(menu, window, () => calls.push('closed'), 'darwin');
+  dismiss();
+  assert.deepEqual(calls.slice(-2), ['closed', 'closed']);
+});
+
+test('quota fallback does not run on generic CLI failures or malformed output', async () => {
+  const executable = join(root, 'agy');
+  for (const error of [Object.assign(new Error('Permission denied'), { code: 2 }),
+    Object.assign(new Error('Unknown subcommand: usage'), { code: 2, killed: true })]) {
+    const attempts = [];
+    const quota = await fetchAgyQuota({
+      executable, runFile: async (_file, args) => { attempts.push(args); throw error; }
+    });
+    assert.equal(quota, emptyQuota);
+    assert.deepEqual(attempts, [['usage', '--json']]);
+  }
+  let calls = 0;
+  await fetchAgyQuota({ executable, runFile: async () => { calls++; return { stdout: 'not json' }; } });
+  assert.equal(calls, 1);
+});
+
+
+test('sidebar launches from 000 when either ring is enabled in click mode and stops on hidden', t => {
+  runSidecarTest(t, String.raw`
+    const change = routes.get('POST /api/presentation');
+    change({ key: 'showPet', value: false });
+    change({ key: 'quotaRingDisplay', value: 'hidden' });
+    change({ key: 'contextRingDisplay', value: 'hidden' });
+    assert.equal(desktopOperations.at(-1), 'stop');
+    for (const key of ['quotaRingDisplay', 'contextRingDisplay']) {
+      const shown = change({ key, value: 'click' });
+      assert.equal(shown.display[key], 'click');
+      assert.equal(desktopOperations.at(-1), 'start');
+      const hidden = change({ key, value: 'hidden' });
+      assert.equal(hidden.display[key], 'hidden');
+      assert.equal(desktopOperations.at(-1), 'stop');
+    }
+  `);
 });

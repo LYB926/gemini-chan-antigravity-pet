@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { languages, normalizeLanguage } from '../sidecars/gemini_chan/i18n.mjs';
 import { isQuotaSelection } from '../sidecars/gemini_chan/quota.mjs';
 import { leasedWork } from './pose-scheduler.mjs';
+import { desktopAnchorPoint } from '../desktop/layout.mjs';
 
 // Use the same home-relative path in both processes. Plugin hooks and sidecars
 // receive different environment variables from the host.
@@ -86,6 +87,12 @@ export function isDesktopSide(side) {
 
 export const displayKeys = ['showPet', 'showQuotaRing', 'showContextRing'];
 export const desktopScales = [0.6, 0.8, 1, 1.2, 1.4];
+export const desktopPositionKeys = {
+  character: 'characterPosition', quota: 'quotaRingPosition', context: 'contextRingPosition'
+};
+const positionKeys = Object.values(desktopPositionKeys);
+const isPoint = point => Boolean(point && Number.isSafeInteger(point.x) && Number.isSafeInteger(point.y));
+const positions = Object.fromEntries(positionKeys.map(key => [key, null]));
 const ringDisplayModes = ['always', 'click', 'hidden'];
 const isRingDisplay = value => ringDisplayModes.includes(value);
 const allDesktopItems = (1 << displayKeys.length) - 1;
@@ -99,6 +106,7 @@ const pinnableActions = new Set(JSON.parse(readFileSync(new URL('../sidecars/gem
   .filter(action => action.oneShot !== true).map(action => action.id));
 const validators = {
   ...Object.fromEntries(Object.keys(booleanDefaults).map(key => [key, value => typeof value === 'boolean'])),
+  ...Object.fromEntries(positionKeys.map(key => [key, value => value === null || isPoint(value)])),
   language: value => Object.hasOwn(languages, value),
   side: isDesktopSide,
   scale: value => desktopScales.includes(value),
@@ -131,6 +139,8 @@ function normalizeConfig(data) {
     ...visibility,
     quotaRingDisplay: normalizeRingDisplay(data?.quotaRingDisplay, visibility.showQuotaRing),
     contextRingDisplay: normalizeRingDisplay(data?.contextRingDisplay, visibility.showContextRing),
+    ...Object.fromEntries(positionKeys.map(key => [key, isPoint(data?.[key])
+      ? { x: data[key].x, y: data[key].y } : null])),
     pinned: pinnableActions.has(data?.pinned) ? data.pinned : null,
     lastActiveDesktopMask: mask || (Number.isInteger(savedMask) && savedMask > 0 && savedMask <= allDesktopItems
       ? savedMask : allDesktopItems),
@@ -223,19 +233,33 @@ export function withFileLock(path, write) {
   }
 }
 
+function normalizeStoredConfig(path, stored, legacyDesktop, migratePosition) {
+  const config = normalizeConfig(stored);
+  if (!migratePosition) return config;
+  const legacy = readJson(join(dirname(path), 'desktop-settings.json')) ?? legacyDesktop;
+  if (isPoint(legacy?.position)) {
+    const side = isDesktopSide(legacy.positionSide) ? legacy.positionSide : config.side;
+    config.characterPosition = desktopAnchorPoint(legacy.position, side, config.scale, { showPet: true });
+  }
+  return config;
+}
+
 export function readUnifiedConfig(path = unifiedConfigPath, legacyDesktop) {
   const stored = readJson(path);
   const ready = config => config && Object.hasOwn(config, 'autoMode') && Object.hasOwn(config, 'pinned');
-  if (ready(stored)) return normalizeConfig(stored);
-  const migrated = migrateConfig(path, legacyDesktop, stored);
+  const positionsReady = config => ready(config) && Object.hasOwn(config, 'characterPosition');
+  if (positionsReady(stored)) return normalizeConfig(stored);
+  const migrate = config => normalizeStoredConfig(path, ready(config) ? config : migrateConfig(path, legacyDesktop, config),
+    legacyDesktop, !Object.hasOwn(config ?? {}, 'characterPosition'));
+  const migrated = migrate(stored);
   try {
     return withFileLock(path, () => {
       const existing = readJson(path);
-      if (ready(existing)) return normalizeConfig(existing);
-      const next = existing ? migrateConfig(path, legacyDesktop, existing) : migrated;
+      if (positionsReady(existing)) return normalizeConfig(existing);
+      const next = existing ? migrate(existing) : migrated;
       writeJson(path, next);
       return next;
-    }) || migrateConfig(path, legacyDesktop, readJson(path));
+    }) || migrate(readJson(path));
   } catch {
     return migrated;
   }
@@ -261,9 +285,13 @@ export function watchUnifiedConfig(onChange, path = unifiedConfigPath) {
 function changeConfig(path, change) {
   return withFileLock(path, () => {
     const stored = readJson(path);
-    const current = stored && Object.hasOwn(stored, 'pinned') ? normalizeConfig(stored) : migrateConfig(path, undefined, stored);
+    const ready = stored && Object.hasOwn(stored, 'pinned');
+    const current = normalizeStoredConfig(path, ready ? stored : migrateConfig(path, undefined, stored), undefined,
+      !Object.hasOwn(stored ?? {}, 'characterPosition'));
     const next = change(current);
-    if (stored && Object.keys(next).every(key => next[key] === current[key])) return true;
+    if (ready && Object.hasOwn(stored, 'characterPosition') && Object.keys(next).every(key =>
+      next[key] === current[key] || (positionKeys.includes(key) && next[key]?.x === current[key]?.x &&
+        next[key]?.y === current[key]?.y))) return true;
     writeJson(path, normalizeConfig({ ...current, ...next, revision: stored ? current.revision + 1 : current.revision }));
     return true;
   });
@@ -285,6 +313,10 @@ export function setUnifiedConfig(patch, path = unifiedConfigPath) {
     }
     return next;
   });
+}
+
+export function resetDesktopPositions(path = unifiedConfigPath) {
+  return setUnifiedConfig(positions, path);
 }
 
 export function toggleDesktopMask(path = unifiedConfigPath) {

@@ -14,9 +14,26 @@ export function positionForSideChange(position, side, scale) {
   return { ...position, x: position.x + (side === 'right' ? offset : -offset) };
 }
 
-export function characterHitRegion({ x, y, width, height }) {
-  return { x: x + width * .2, y: y + height * .14, width: width * .6, height: height * .86,
-    cornerRadius: 48 };
+// Alpha > 20 bounds projected into the 380 × 296 stage. The fallback PNGs
+// and the bottom-aligned WebMs use different framing. Keep the gaps beside
+// the ears, skirt and boots open in both formats.
+const pngSilhouette = [
+  [138, 22, 240, 48], [121, 48, 281, 72], [104, 72, 301, 132],
+  [94, 132, 286, 206], [104, 206, 281, 228], [155, 228, 271, 252], [168, 252, 253, 265]
+];
+const videoSilhouette = [
+  [174, 71, 257, 85], [144, 85, 257, 103], [128, 103, 246, 157],
+  [116, 157, 263, 228], [133, 228, 258, 240], [146, 240, 258, 252],
+  [164, 252, 256, 266], [170, 266, 247, 276]
+];
+
+export function characterHitRegions({ x, y, width, height }, hasVideo = false) {
+  const sx = width / stageWidth;
+  const sy = height / 296;
+  const silhouette = hasVideo ? videoSilhouette : pngSilhouette;
+  return silhouette.map(([left, top, right, bottom]) => ({
+    x: x + left * sx, y: y + top * sy, width: (right - left) * sx, height: (bottom - top) * sy
+  }));
 }
 
 // Matches the centered stage, bubble column and meters.
@@ -70,4 +87,60 @@ export function placeDesktopWindow(target, workArea, config, fromSide = config.s
   const y = Math.min(Math.max(target?.y ?? bottomEdge - height - 18, Math.ceil(workArea.y - top * scale)),
     Math.floor(bottomEdge - bottom * scale));
   return { x, y, width, height, scale, side };
+}
+
+export function visibleDesktopElements(config, ringsRevealed, overlayHidden = false) {
+  const showRing = (enabled, mode) => !overlayHidden && enabled && mode !== 'hidden' &&
+    (mode !== 'click' || !config.showPet || ringsRevealed);
+  return {
+    character: !overlayHidden && config.showPet,
+    quota: showRing(config.showQuotaRing, config.quotaRingDisplay),
+    context: showRing(config.showContextRing, config.contextRingDisplay)
+  };
+}
+
+export function dockedRingPoint(kind, characterBounds, side, scale, config) {
+  const quota = kind === 'quota';
+  const otherEnabled = quota ? config.showContextRing : config.showQuotaRing;
+  const center = 291 - (!quota && otherEnabled ? 62 : 0) - (config.showPet ? 0 : 14);
+  return {
+    x: Math.round(characterBounds.x + (side === 'left' ? center : baseSize.width - center) * scale),
+    y: Math.round(characterBounds.y + 266 * scale)
+  };
+}
+
+const ringWindowSize = { width: 340, height: 424 };
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+export function placeRingWindow(kind, target, workArea, preferredScale, edgeInset) {
+  const scale = Math.min(preferredScale, workArea.width / ringWindowSize.width, workArea.height / ringWindowSize.height);
+  const width = Math.round(ringWindowSize.width * scale);
+  const height = Math.round(ringWindowSize.height * scale);
+  const radius = kind === 'quota' ? 26 : 28;
+  const pad = Math.ceil((radius + 10) * scale);
+  const inset = Math.min(Math.round(edgeInset * scale), Math.floor(workArea.width / 2) - pad);
+  const center = {
+    x: clamp(target.x, workArea.x + pad + inset, workArea.x + workArea.width - pad - inset),
+    y: clamp(target.y, workArea.y + pad, workArea.y + workArea.height - pad)
+  };
+  const x = clamp(Math.round(center.x - width / 2), workArea.x, workArea.x + workArea.width - width);
+  const y = clamp(Math.round(center.y - height / 2), workArea.y, workArea.y + workArea.height - height);
+  return {
+    bounds: { x, y, width, height }, center, scale,
+    ring: { x: (center.x - x) / scale, y: (center.y - y) / scale }
+  };
+}
+
+export function ringReportPlacement({ x, y }, radius, viewport, report) {
+  const margin = 10;
+  const gap = 7;
+  const above = Math.max(0, y - radius - gap - margin);
+  const below = Math.max(0, viewport.height - y - radius - gap - margin);
+  const putAbove = report.height <= above || above >= below;
+  const maxHeight = putAbove ? above : below;
+  return {
+    x: clamp(x - report.width / 2, margin, Math.max(margin, viewport.width - report.width - margin)),
+    y: putAbove ? y - radius - gap - Math.min(report.height, maxHeight) : y + radius + gap,
+    maxHeight
+  };
 }

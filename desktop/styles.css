@@ -364,9 +364,54 @@ body:not(:has(#ring-report:not([hidden]))) #context-ring:is(:hover, :focus-visib
 }
 
 
-body[data-rings-only] .bubble-space:has(#ring-report:not([hidden])) {
-  align-content: end;
-  padding: 0 0 92px;
+/* Each meter has its own window with enough space for the tooltip and card. */
+body:is([data-role="quota"], [data-role="context"]) {
+  display: block;
+  position: relative;
 }
-body[data-rings-only] #ring-report::before { clip-path: none; }
-body[data-rings-only] #ring-report .bubble-tail { display: none; }
+body:is([data-role="quota"], [data-role="context"]) .rings {
+  position: absolute;
+  inset: var(--ring-y) auto auto var(--ring-x);
+  margin: 0;
+  translate: -50% -50%;
+}
+body[data-role="context"] #context-ring { margin-top: 0; }
+body[data-role="context"] .context-tip {
+  left: clamp(calc(10px - var(--ring-x) + 28px), 0px, calc(100vw - var(--ring-x) + 18px - 200px));
+  right: auto;
+  width: max-content;
+  max-width: min(200px, calc(100vw - 20px));
+  white-space: normal;
+}
+body[data-role="context"][data-tip-below] .context-tip {
+  bottom: auto;
+  top: calc(100% + 9px);
+}
+body:is([data-role="quota"], [data-role="context"]) .bubble-space {
+  display: contents;
+}
+body:is([data-role="quota"], [data-role="context"]) #ring-report {
+  position: absolute;
+  max-width: calc(100% - 20px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+body[data-role="quota"] #ring-report::before { clip-path: none; }
+body:is([data-role="quota"], [data-role="context"]) #ring-report .bubble-tail {
+  display: none;
+}
+#ring-report-title { padding-inline-end: 22px; }
+#ring-report-close {
+  position: absolute;
+  inset: 5px 6px auto auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: 19px/1 system-ui, sans-serif;
+}
+#ring-report-close:hover { background: #ffffff26; }

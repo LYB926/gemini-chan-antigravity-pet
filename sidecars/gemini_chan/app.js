@@ -34,6 +34,7 @@ const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
 const settingSwitches = ['showPet', 'alwaysOnTop', 'showDockIcon', 'showSidecarDesktopControls', 'showSidecarContextCard',
   'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled', 'ignoreReducedMotion'];
 const settingChoices = ['quotaRingDisplay', 'contextRingDisplay', 'side', 'scale', 'edgeInset', 'contextRingMode', 'quotaSelection', 'language'];
+let editingEdgeInset = false;
 let contextKey;
 let quoteTimer;
 let clearVisual;
@@ -566,11 +567,13 @@ $('update-dismiss').addEventListener('click', () => {
 
 function renderSettings(config) {
   for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
-  for (const key of settingChoices) $('pref-' + key).value = String(config[key] ?? '');
+  for (const key of settingChoices) {
+    if (key !== 'edgeInset' || !editingEdgeInset) $('pref-' + key).value = String(config[key] ?? '');
+  }
   $('pref-quotaRingDisplay').value = config.showQuotaRing === false ? 'hidden' : config.quotaRingDisplay ?? 'always';
   $('pref-contextRingDisplay').value = config.showContextRing === false ? 'hidden' : config.contextRingDisplay ?? 'always';
   const edgeValue = $('pref-edgeInset-value');
-  if (edgeValue) edgeValue.textContent = (config.edgeInset ?? 0) + 'px';
+  if (edgeValue && !editingEdgeInset) edgeValue.textContent = (config.edgeInset ?? 0) + 'px';
   document.documentElement.dataset.desktopControls = String(config.showSidecarDesktopControls !== false);
   const active = data?.desktopPet?.active === true;
   const visible = active && displaySwitches.some(key => config[key]);
@@ -837,11 +840,17 @@ for (const key of [...settingSwitches, ...settingChoices]) {
   const control = $('pref-' + key);
   if (key === 'edgeInset') {
     control.addEventListener('input', () => {
+      editingEdgeInset = true;
       const edgeValue = $('pref-edgeInset-value');
       if (edgeValue) edgeValue.textContent = control.value + 'px';
     });
+    control.addEventListener('pointercancel', () => {
+      editingEdgeInset = false;
+      if (data?.display) renderSettings(data.display);
+    });
   }
   control.addEventListener('change', () => {
+    if (key === 'edgeInset') editingEdgeInset = false;
     const value = settingSwitches.includes(key) ? control.checked : key === 'scale' || key === 'edgeInset' ? Number(control.value) : control.value;
     if (key === 'sfxEnabled' && value) void sound.unlock();
     void update('/api/presentation', { key, value }).then(() => {

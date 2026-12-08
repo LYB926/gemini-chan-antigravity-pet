@@ -5,6 +5,7 @@ export function normalizeLanguage(value) {
 }
 
 const copy = {
+  'Reset Desktop Positions': ['恢复桌面默认位置', 'デスクトップの配置をリセット', '恢復桌面預設位置'],
   'Ignore Reduced Motion': ['忽略系统减少动画设置', 'OS のアニメーション設定を無視', '忽略系統減少動態效果設定'],
   'Edge Inset': ['贴边缩进', '画面端の余白詰め', '螢幕邊緣留白'],
   'Show Dock Icon': ['在程序坞显示图标', 'Dock にアイコンを表示', '在 Dock 顯示圖示'],
