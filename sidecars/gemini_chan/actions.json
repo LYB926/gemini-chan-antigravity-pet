@@ -364,5 +364,116 @@
     ],
     "bubbleStyle": "burst",
     "oneShot": true
+  },
+  {
+    "id": "morning_stretch",
+    "label": "Morning Stretch",
+    "group": "vibe",
+    "icon": "☀",
+    "frameMs": 450,
+    "frames": [
+      "idle_01.png",
+      "idle_02.png"
+    ],
+    "bubbleStyle": "speech",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "noon_wrist_stretch",
+    "label": "Wrist Stretch",
+    "group": "vibe",
+    "icon": "✋",
+    "frameMs": 450,
+    "frames": [
+      "idle_01.png",
+      "idle_02.png"
+    ],
+    "bubbleStyle": "speech",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "evening_lamp",
+    "label": "Moon Lamp",
+    "group": "vibe",
+    "icon": "☽",
+    "frameMs": 450,
+    "frames": [
+      "idle_01.png",
+      "idle_02.png"
+    ],
+    "bubbleStyle": "love",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "bedtime_blanket",
+    "label": "Starry Blanket",
+    "group": "vibe",
+    "icon": "☾",
+    "frameMs": 450,
+    "frames": [
+      "sleeping_01.png",
+      "sleeping_02.png"
+    ],
+    "bubbleStyle": "thought",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "planet_flick",
+    "label": "Planet Flick",
+    "group": "vibe",
+    "icon": "🪐",
+    "frameMs": 450,
+    "frames": [
+      "idle_01.png",
+      "idle_02.png"
+    ],
+    "bubbleStyle": "speech",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "pet_nuzzle",
+    "label": "Happy Nuzzle",
+    "group": "reaction",
+    "icon": "♡",
+    "frameMs": 450,
+    "frames": [
+      "petting_01.png",
+      "petting_02.png"
+    ],
+    "bubbleStyle": "love",
+    "oneShot": true
+  },
+  {
+    "id": "head_tilt_wait",
+    "label": "Head Tilt",
+    "group": "vibe",
+    "icon": "◔",
+    "frameMs": 450,
+    "frames": [
+      "waiting_01.png",
+      "waiting_02.png"
+    ],
+    "bubbleStyle": "speech",
+    "oneShot": true,
+    "idleAmbient": true
+  },
+  {
+    "id": "quota_half",
+    "label": "Half Star Jar",
+    "group": "reaction",
+    "icon": "✧",
+    "frameMs": 450,
+    "frames": [
+      "low_quota_01.png",
+      "low_quota_02.png"
+    ],
+    "bubbleStyle": "speech",
+    "oneShot": true,
+    "idleAmbient": true
   }
 ]

@@ -221,17 +221,17 @@ export function withFileLock(path, write) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const lock = path + '.lock';
   let fd;
-  const start = Date.now();
+  const deadline = Date.now() + 150;
   for (;;) {
     try {
       fd = openSync(lock, 'wx', 0o600);
       break;
     } catch (error) {
       if (error.code !== 'EEXIST' && !isWindowsLockContention(error)) throw error;
-      const waited = Date.now() - start;
-      if (waited > 50) reclaimLock(lock);
-      if (waited > 150) return false;
-      Atomics.wait(lockWait, 0, 0, 5);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      if (remaining < 100) reclaimLock(lock);
+      Atomics.wait(lockWait, 0, 0, Math.min(5, remaining));
     }
   }
   const owner = fstatSync(fd);
@@ -480,7 +480,17 @@ export function writeAtomic(path, value) {
   try {
     try { writeFileSync(fd, value); }
     finally { closeSync(fd); }
-    renameSync(temporary, path);
+    // A Windows reader can briefly hold the destination open. Keep the
+    // backoff within 75 ms so hook writes can also afford the lock wait.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(temporary, path);
+        break;
+      } catch (error) {
+        if (!isWindowsLockContention(error) || attempt >= 5) throw error;
+        Atomics.wait(lockWait, 0, 0, 5 * (attempt + 1));
+      }
+    }
   } finally {
     // A successful rename already removed the temporary filename.
     try { unlinkSync(temporary); } catch {}

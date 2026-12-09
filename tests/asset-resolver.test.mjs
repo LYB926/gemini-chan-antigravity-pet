@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { discoverSkinPacks, resolveActiveSkinId, resolveCharacterAssets } from '../scripts/asset-resolver.mjs';
+import { discoverSkinPacks, readSkinMedia, resolveActiveSkinId, resolveCharacterAssets } from '../scripts/asset-resolver.mjs';
 import { readUnifiedConfig, setUnifiedConfig } from '../scripts/runtime-paths.mjs';
 
 function fixture(t) {
@@ -28,13 +28,15 @@ function fixture(t) {
   return { root, skins, framesDir, videosDir, pack, discover, warnings };
 }
 
-test('skin media overrides and built-in fallbacks resolve consistently to exact Sidecar routes and Desktop file URLs', t => {
+test('both surfaces allowlist only media referenced by known actions across all skins', t => {
   const { framesDir, videosDir, pack, discover } = fixture(t);
   const skin = pack('night', { name: 'Night', actions: {
     a: { video: 'star.webm' },
     b: { frames: ['moon.png'] },
-    e: { video: 'star.webm', frames: ['moon.png'] }
-  } }, ['star.webm', 'moon.png']);
+    e: { video: 'star.webm', frames: ['moon.png'] },
+    unknown: { frames: ['unknown.png'] }
+  } }, ['star.webm', 'moon.png', 'unknown.png', 'draft.png']);
+  pack('other', { actions: { a: { video: 'alternate.webm' } } }, ['alternate.webm']);
   mkdirSync(join(skin, '__MACOSX'));
   const packs = discover();
   const catalog = ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, frames: [id + '.png'], frameMs: 450 }));
@@ -42,7 +44,9 @@ test('skin media overrides and built-in fallbacks resolve consistently to exact 
   const sidecar = resolved('sidecar');
   const desktop = resolved('desktop');
   assert.equal(sidecar.activeSkinId, 'night');
-  assert.deepEqual(sidecar.availableSkins, [{ id: 'default', name: 'Default' }, { id: 'night', name: 'Night' }]);
+  assert.deepEqual(sidecar.availableSkins, [
+    { id: 'default', name: 'Default' }, { id: 'night', name: 'Night' }, { id: 'other', name: 'other' }
+  ]);
   assert.deepEqual(sidecar.actions.map(({ video, frames }) => [video, frames]), [
     ['/packs/skins/night/star.webm', ['/assets/states/a.png']],
     [undefined, ['/packs/skins/night/moon.png']],
@@ -52,15 +56,35 @@ test('skin media overrides and built-in fallbacks resolve consistently to exact 
   ]);
   assert.equal(sidecar.fallbackFrame, '/assets/states/idle_01.png');
   assert.equal(desktop.fallbackFrame, pathToFileURL(join(framesDir, 'idle_01.png')).href);
+  const skinUrl = route => route.replace('/packs/skins/', 'gemini-skin://');
   for (const [index, action] of sidecar.actions.entries()) {
-    const url = route => route && pathToFileURL(sidecar.staticRoutes.get(route)).href;
+    const url = route => route && (route.startsWith('/packs/') ? skinUrl(route)
+      : pathToFileURL(sidecar.staticRoutes.get(route)).href);
     assert.deepEqual(desktop.actions[index].frames, action.frames.map(url));
     assert.equal(desktop.actions[index].video, url(action.video));
   }
-  assert.deepEqual([...sidecar.staticRoutes.keys()].filter(route => route.startsWith('/packs/')).sort(), [
-    '/packs/skins/night/moon.png', '/packs/skins/night/star.webm'
+  const skinRoutes = [...sidecar.staticRoutes.keys()].filter(route => route.startsWith('/packs/')).sort();
+  assert.deepEqual(skinRoutes, [
+    '/packs/skins/night/moon.png', '/packs/skins/night/star.webm', '/packs/skins/other/alternate.webm'
   ]);
-  assert.equal(desktop.staticRoutes.size, 0);
+  assert.deepEqual([...desktop.staticRoutes.keys()].sort(), skinRoutes.map(skinUrl));
+  for (const route of skinRoutes) {
+    assert.deepEqual(desktop.staticRoutes.get(skinUrl(route)), sidecar.staticRoutes.get(route));
+  }
+});
+
+test('skin discovery and media reads reject multiple hard links', t => {
+  const { pack, discover } = fixture(t);
+  const manifest = { actions: { a: { frames: ['a.png'] } } };
+  const path = join(pack('valid', manifest, ['a.png']), 'a.png');
+  const linked = join(pack('linked', manifest), 'a.png');
+  const asset = discover().get('valid').files.get('a.png');
+  assert.equal(typeof asset.dev, 'bigint');
+  assert.equal(typeof asset.ino, 'bigint');
+  assert.equal(readSkinMedia(asset).toString(), 'media');
+  linkSync(path, linked);
+  assert.equal(discover().size, 0);
+  assert.throws(() => readSkinMedia(asset), /Invalid skin file/);
 });
 
 test('discovery skips malformed, nested, oversized, case-mismatched and escaping packs individually', t => {

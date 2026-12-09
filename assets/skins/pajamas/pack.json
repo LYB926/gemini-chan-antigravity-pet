@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "pajamas",
+  "name": {
+    "en": "Starlight Pajamas",
+    "zh": "星月睡衣",
+    "zh-TW": "星月睡衣",
+    "ja": "星月パジャマ"
+  },
+  "priority": 10,
+  "autoTrigger": {
+    "routineSlots": ["late_night"],
+    "festivals": []
+  },
+  "actions": {
+    "idle": { "video": "idle.webm" },
+    "sleeping": { "video": "sleeping.webm" }
+  }
+}

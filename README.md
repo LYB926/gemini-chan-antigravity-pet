@@ -22,10 +22,10 @@
 ## Highlights
 
 - **Native sidebar + optional floating desktop pet.** Uses Antigravity’s official plugin format (`plugin.json`, six lifecycle hooks in `hooks.json`, and an auxiliary-pane sidecar), plus an optional always-on-top Electron desktop pet. Gemini-chan is an unofficial fan project.
-- **29 WebM animated states.** The sidebar and floating desktop pet share 29 bundled transparent VP9 WebM animations, with PNG frames as fallback.
+- **37 WebM animated states.** The sidebar and floating desktop pet share 37 bundled transparent VP9 WebM animations, with PNG frames as fallback.
 - **Live Model Quota & Context (CTX) dual rings.** Tracks your native Gemini and Claude/GPT weekly & 5-hour quotas alongside live per-conversation context usage (`used / limit` & cache hit rate) with zero token cost. Click any quota row in the sidebar to bind the desktop Quota ring, and click either desktop ring to toggle its detail card.
 - **Flexible display modes (including rings-only mode).** Independently toggle **Show Pet**, **Show Quota Ring**, and **Show Context Ring**. Drag the Quota and Context rings independently anywhere on the desktop. Hide the character to keep both rings visible, or hide the rings to keep only Gemini-chan.
-- **English, 简体中文, 繁體中文, and 日本語 built in.** Switch languages from either the sidebar or desktop menu for full UI, menus, meter details, and all 29 action quote pools.
+- **English, 简体中文, 繁體中文, and 日本語 built in.** Switch languages from either the sidebar or desktop menu for full UI, menus, meter details, and all 37 action quote pools.
 - **Quiet rainbow-glow bubbles & gentle wind-chime SFX.** Unified dark slate bubbles with a soft Gemini rainbow border announce key task/quota moments without spamming your screen. Optional Web Audio SFX play subtle wind-chime / marimba tones tailored to headpats, work pokes, and task completions.
 - **Interactive reactions & desk toys.** Pet her while idle, poke her while she is working for a quick “busy coding” reaction, or pull out a Feather Wand / Yarn Ball on the desktop. Pin any pose and click **↺ Auto** anytime to resume following Antigravity.
 - **Zero prompt context & easy to extend.** All hook, quota, and context tracking stay local and out of your model prompt. Add custom quotes via `custom-quotes.json` (English, 简体中文, 繁體中文, 日本語) or add new actions in `actions.json`.
@@ -118,12 +118,17 @@ Both rings are 52 CSS pixels across at normal size. Each shows one main reading 
 - **One-shot playback:** Click reactions, welcomes, turn rewards, token snacks and toy bursts stay on screen through one complete clip. Both renderers advance on the video end event (or after the PNG fallback sequence) and use a 12-second recovery timeout for missing completion receipts. An error, a tap streak that triggers a pout, or an explicit action change can take priority. Each toy approach triggers one burst, with a cooldown before the next approach.
 - **Desk toys:** Open **Actions → Play Toy** (sidebar) or **Play Toy** (desktop menu) to bring out the **Feather Wand** or **Yarn Ball**. Move your cursor near her to guide the feather or click the ball to nudge it; choose **Put Away** or double-click the pet to finish.
 - **Auto mode:** Install and enable the native plugin, then restart Antigravity so hooks keep poses synced even with the sidebar closed (without Antigravity, the desktop app still supports manual poses, headpats, and toys; both respect an absolute `GEMINI_CHAN_DATA_DIR`). In Auto, Gemini-chan brings out her holographic desk while coding, swipes floating panels during work, and waits 6–11 seconds between idle mini-actions (including **360° Spin** and **Wave Hi** under **Chill & Vibes**, each returning after its clip or 5.5 seconds).
+- **Local routines:** Morning starts at 06:00, daytime at 11:00, evening at 17:00, and late night at 22:00. Local time shapes idle actions and greetings. Work and manual poses keep priority.
+
+### Outfits & Custom Skin Packs
+
+**Starlight Pajamas** is bundled out of the box—open **Outfit** in sidebar settings or the desktop menu to switch between **Auto** (wears pajamas automatically during late night from 22:00), **Default**, and **Starlight Pajamas**. To add your own custom skin pack, place its folder in `~/.antigravity-gemini-chan/packs/skins/` (or `packs/skins/` inside your custom data directory) and restart.
 
 ## Animation States
 
-![All 29 Gemini-chan animated states in a six-column, five-row grid](docs/images/states-showcase.png)
+![All 37 Gemini-chan animated states in a seven-column, six-row grid](docs/images/states-showcase.png)
 
-*One keyframe from each of Gemini-chan’s 29 animations.*
+*One representative frame from each of Gemini-chan’s 37 animations.*
 
 | State | When you’ll see it in Auto |
 | --- | --- |
@@ -142,7 +147,7 @@ Both rings are 52 CSS pixels across at normal size. Each shows one main reading 
 | `running` | Playtime with the feather wand or yarn ball. |
 | `done` | A short turn finishes successfully. |
 | `error` | A tool fails or the turn stops early. |
-| `low_quota` | A tracked model pool has less than 25% remaining and the agent is idle and awake. |
+| `low_quota` | The bound model pool has less than 25% remaining and the agent is idle and awake. |
 | `petting` | You left-click Gemini-chan. |
 | `pout_turn` | Three quick taps while she works, or five within six seconds while she is idle. |
 | `reset_hype` | A previously low model pool refills to 90% or more. |
@@ -153,6 +158,14 @@ Both rings are 52 CSS pixels across at normal size. Each shows one main reading 
 | `spin` | A successful turn used four or more tools. |
 | `wave` | Gemini-chan greets you at session start. |
 | `coffee`, `music`, `waiting`, `magic` | Short poses during quiet breaks or relevant work phases. |
+| `morning_stretch` | A morning stretch during idle time or on waking up. |
+| `noon_wrist_stretch` | A wrist break favored around lunchtime. |
+| `evening_lamp` | Gemini-chan lights her moon lamp as evening settles in. |
+| `bedtime_blanket` | She pulls up her star blanket at bedtime. |
+| `planet_flick` | She flicks a tiny orbiting planet during a quiet break. |
+| `pet_nuzzle` | She nuzzles your hand as a headpat reaction. |
+| `head_tilt_wait` | She tilts her head and listens while waiting. |
+| `quota_half` | She checks the star jar while the bound pool is between 25% and 50%. |
 
 The sidebar and desktop pet cycle through four related poses about every five seconds during sustained thinking, searching, reading, coding, or terminal work. Repeated calls in the same category keep the cycle going silently. Switching work categories gives the current pose at least 2.8 seconds on screen. After a tool error, Crunching has a single five-second recovery window, then the current work cycle resumes.
 
@@ -162,16 +175,14 @@ When you take out the Feather Wand, move the cursor near Gemini-chan to get her 
 
 ## Privacy & Scope
 
-Gemini-chan runs locally and read-only: quota comes from the official `agy` CLI, context comes from local Antigravity files, and MCP counts read only server names and `disabled` flags from `mcp_config.json`. It never calls internal host RPCs, reads host credentials, or uploads user data.
+Gemini-chan reads Antigravity data without modifying it and writes only its own local state and logs. It never uploads user data. Its only optional network request is an anonymous GitHub release check, which you can turn off in Settings.
 
 The project stays focused on being a lightweight WebM companion—it will not take over sending messages, starting chats, intercepting tool approvals, or bundle 3D/Live2D runtimes. For a heavier mini control center, feel free to fork this MIT repo.
 
 ## Roadmap
 
-- **Time-of-day routines:** Local morning / daytime / evening / late-night greetings and idle rhythm.
 - **Local voice lines:** Optional pre-recorded short clips with independent volume, cooldowns, and custom voice packs.
 - **More WebM animations:** Expanded daily-life, idle, emotional, and quota-tier poses.
-- **Optional skin packs:** Lightweight local override packs (e.g. late-night pajamas, seasonal outfits).
 
 ## Adding Your Own Quotes
 

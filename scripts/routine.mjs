@@ -1,13 +1,24 @@
+function dateKey(date) {
+  return [String(date.getFullYear()).padStart(4, '0'), date.getMonth() + 1, date.getDate()]
+    .map(value => String(value).padStart(2, '0')).join('-');
+}
+
 export function evaluateRoutine(date = new Date()) {
   const hour = date.getHours();
   const minute = hour * 60 + date.getMinutes();
   const slot = hour < 6 || hour >= 22 ? 'late_night'
     : hour < 11 ? 'morning' : hour < 17 ? 'daytime' : 'evening';
-  const localDateKey = [String(date.getFullYear()).padStart(4, '0'), date.getMonth() + 1, date.getDate()]
-    .map(value => String(value).padStart(2, '0')).join('-');
+  const localDateKey = dateKey(date);
+  const greetingScene = slot === 'morning' ? 'morning' : hour >= 22 || hour < 4 ? 'late_night' : null;
+  let greetingDateKey = greetingScene ? localDateKey : null;
+  if (greetingScene === 'late_night' && hour < 4) {
+    const previous = new Date(date);
+    previous.setDate(date.getDate() - 1);
+    greetingDateKey = dateKey(previous);
+  }
   return {
     slot, isNoonWindow: minute >= 690 && minute <= 840, localDateKey, festival: null,
-    greetingScene: slot === 'morning' ? 'morning' : hour >= 22 || hour < 4 ? 'late_night' : null
+    greetingScene, greetingDateKey
   };
 }
 

@@ -119,15 +119,14 @@ const idlePoses = new Set(['idle', 'low_quota']);
 export function createDailyGreeting(claim = () => true) {
   const greeted = new Map();
   return ({ routine, state, idleEligible, autoMode, work, recovering }) => {
-    const scene = routine?.greetingScene;
-    if (!scene || idleEligible !== true || autoMode === false || work || recovering || !idlePoses.has(state)) return null;
-    const key = routine.localDateKey;
+    const { greetingScene: scene, greetingDateKey: key } = routine ?? {};
+    if (!scene || !key || idleEligible !== true || autoMode === false || work || recovering || !idlePoses.has(state)) return null;
     const scenes = greeted.get(key) ?? new Set();
-    if (scenes.has(scene)) return null;
+    if (scenes.has(scene) || !claim(key, scene)) return null;
     scenes.add(scene);
     greeted.set(key, scenes);
     if (greeted.size > 2) greeted.delete(greeted.keys().next().value);
-    return claim(key, scene) ? { id: 'greeting_' + scene } : null;
+    return { id: 'greeting_' + scene };
   };
 }
 

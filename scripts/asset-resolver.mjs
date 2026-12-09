@@ -1,52 +1,66 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { evaluateRoutine } from './routine.mjs';
 import { isSkinSelection, skinPacksDir } from './runtime-paths.mjs';
+import { languages } from '../sidecars/gemini_chan/i18n.mjs';
 
-const manifestLimit = 64 * 1024;
-const mediaLimit = 32 * 1024 * 1024;
+export const bundledSkinPacksDir = fileURLToPath(new URL('../assets/skins', import.meta.url));
+
+const manifestLimit = 64n * 1024n;
+const mediaLimit = 32n * 1024n * 1024n;
 const skinFilePattern = /^[a-z0-9_-]+\.(?:webm|png)$/;
 const framePattern = /^[\w-]+\.png$/i;
 const videoPattern = /^[\w-]+\.webm$/i;
 const idleFrame = 'idle_01.png';
 const periods = ['morning', 'daytime', 'evening', 'late_night'];
+const validName = name => typeof name === 'string' && !!name.trim() && name.length <= 100;
 
 function matches(value, pattern) {
   return typeof value === 'string' && pattern.exec(value)?.[0] === value;
 }
 
 function skinFile(path, limit) {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || realpathSync(path) !== path || stat.size > limit) {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > limit || realpathSync(path) !== path) {
     throw new Error('Invalid skin file: ' + basename(path));
   }
   return stat;
 }
 
-function readSkinFile(path, limit) {
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function readSkinFile(path, limit, expected) {
   const stat = skinFile(path, limit);
+  if (expected && !sameFile(stat, expected)) throw new Error('Skin file changed since discovery');
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const opened = fstatSync(fd);
-    if (opened.ino !== stat.ino || opened.dev !== stat.dev || opened.size > limit ||
-        !opened.isFile() || realpathSync(path) !== path) throw new Error('Skin file changed while opening');
-    const buffer = Buffer.allocUnsafe(opened.size + 1);
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n || opened.size > limit ||
+        !sameFile(opened, stat) || !sameFile(opened, skinFile(path, limit))) {
+      throw new Error('Skin file changed while opening');
+    }
+    const buffer = Buffer.allocUnsafe(Number(opened.size));
     let length = 0;
     while (length < buffer.length) {
       const bytes = readSync(fd, buffer, length, buffer.length - length, null);
       if (!bytes) break;
       length += bytes;
     }
-    if (length !== opened.size) throw new Error('Skin file changed while reading');
-    return buffer.subarray(0, length);
+    const after = fstatSync(fd, { bigint: true });
+    if (length !== buffer.length || after.size !== opened.size || after.nlink !== 1n) {
+      throw new Error('Skin file changed while reading');
+    }
+    return buffer;
   } finally {
     closeSync(fd);
   }
 }
 
-export function readSkinMedia(path) {
-  return readSkinFile(path, mediaLimit);
+export function readSkinMedia({ path, dev, ino }) {
+  return readSkinFile(path, mediaLimit, { dev, ino });
 }
 
 function dateKey(value) {
@@ -55,13 +69,12 @@ function dateKey(value) {
   if (Number.isFinite(+date) && date.toISOString().slice(5, 10) === value) return value;
 }
 
-export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) {
-  const packs = new Map();
+function scanSkinPackDirectory(directory, packs, log) {
   let root;
   let entries;
   try {
     root = realpathSync(directory);
-    // Resolve the user data directory first, then require real directories for packs/skins.
+    // Resolve the parent directory first, then require real directories for the skin pack folder.
     const parent = dirname(directory);
     if (root !== join(realpathSync(dirname(parent)), basename(parent), basename(directory)) ||
         lstatSync(parent).isSymbolicLink() || lstatSync(directory).isSymbolicLink()) {
@@ -70,7 +83,7 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
     entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'en'));
   } catch (error) {
     if (error.code !== 'ENOENT') log('Could not scan skin packs', error);
-    return packs;
+    return;
   }
 
   for (const entry of entries) {
@@ -87,14 +100,18 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
         if (entry.isDirectory() || entry.isSymbolicLink()) throw new Error('Skin packs must contain only flat files');
         if (!matches(entry.name, skinFilePattern)) continue;
         const file = join(directory, entry.name);
-        skinFile(file, mediaLimit);
-        files.set(entry.name, file);
+        const { dev, ino } = skinFile(file, mediaLimit);
+        files.set(entry.name, { path: file, dev, ino });
       }
 
       // A pack declares visual overrides only. Playback metadata stays in the built-in catalog.
       const manifest = JSON.parse(readSkinFile(join(directory, 'pack.json'), manifestLimit).toString('utf8'));
       const { name = id, actions, autoTrigger, calendar, period, priority = 0 } = manifest;
-      if (typeof name !== 'string' || !name.trim() || name.length > 100 || !Number.isSafeInteger(priority) ||
+      const namesByLanguage = name && typeof name === 'object' && !Array.isArray(name) ? name : undefined;
+      const fallbackName = namesByLanguage ? namesByLanguage.en ?? id : name;
+      if (!validName(fallbackName) || (namesByLanguage &&
+          (!Object.keys(namesByLanguage).length || Object.entries(namesByLanguage).some(([language, label]) =>
+            !Object.hasOwn(languages, language) || !validName(label)))) || !Number.isSafeInteger(priority) ||
           (period !== undefined && !periods.includes(period)) ||
           (calendar !== undefined && (!dateKey(calendar?.start) || !dateKey(calendar?.end))) ||
           !actions || typeof actions !== 'object' || Array.isArray(actions)) throw new Error('Invalid pack.json');
@@ -115,10 +132,18 @@ export function discoverSkinPacks(directory = skinPacksDir, log = console.warn) 
           throw new Error('Invalid skin override: ' + action);
         }
       }
-      packs.set(id, { id, name, actions, autoTrigger, calendar, period, priority, files });
+      packs.set(id, { id, name: fallbackName, names: namesByLanguage, actions, autoTrigger, calendar, period, priority, files });
     } catch (error) {
       log('Ignoring skin pack ' + id, error);
     }
+  }
+}
+
+export function discoverSkinPacks(directory = [bundledSkinPacksDir, skinPacksDir], log = console.warn) {
+  const packs = new Map();
+  const directories = Array.isArray(directory) ? directory : [directory];
+  for (const candidate of directories) {
+    if (typeof candidate === 'string' && candidate) scanSkinPackDirectory(candidate, packs, log);
   }
   return packs;
 }
@@ -174,12 +199,16 @@ export function resolveCharacterAssets(actions, {
   }
 
   function skinUrl(pack, file) {
-    return url(pack.files.get(file), '/packs/skins/' + pack.id + '/' + file);
+    const id = pack.id + '/' + file;
+    return target === 'desktop' ? 'gemini-skin://' + id : '/packs/skins/' + id;
   }
 
-  if (target === 'sidecar') {
-    for (const pack of packs.values()) {
-      for (const file of pack.files.keys()) skinUrl(pack, file);
+  for (const pack of packs.values()) {
+    for (const { id } of actions) {
+      if (!Object.hasOwn(pack.actions, id)) continue;
+      const { video, frames = [] } = pack.actions[id];
+      if (video) staticRoutes.set(skinUrl(pack, video), pack.files.get(video));
+      for (const file of frames) staticRoutes.set(skinUrl(pack, file), pack.files.get(file));
     }
   }
 
@@ -213,6 +242,7 @@ export function resolveCharacterAssets(actions, {
   });
   return {
     actions: resolved, activeSkinId: skin?.id ?? 'default', fallbackFrame, staticRoutes,
-    availableSkins: [{ id: 'default', name: 'Default' }, ...[...packs.values()].map(({ id, name }) => ({ id, name }))]
+    availableSkins: [{ id: 'default', name: 'Default' }, ...[...packs.values()].map(({ id, name, names }) =>
+      ({ id, name, ...(names && { names }) }))]
   };
 }

@@ -1,4 +1,4 @@
-import { BrowserWindow, Menu, Tray, app, globalShortcut, ipcMain, nativeImage, screen } from 'electron';
+import { BrowserWindow, Menu, Tray, app, globalShortcut, ipcMain, nativeImage, protocol, screen } from 'electron';
 import { watchFile } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import {
 } from '../scripts/runtime-paths.mjs';
 import { clearDesktopRecord, desktopHeartbeatIntervalMs, sameDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
 import { createCompactionTracker } from '../scripts/context-engine.mjs';
+import { readSkinMedia } from '../scripts/asset-resolver.mjs';
 import { evaluateRoutine } from '../scripts/routine.mjs';
 import { contextTokenCount } from '../scripts/context-display.mjs';
 import { createActionPlayback, createTokenReward, dragAction, dragInteracts } from './action-playback.mjs';
@@ -41,6 +42,7 @@ const groups = [
   ['Work States', 'work'], ['Reactions & Specials', 'reaction'], ['Chill & Vibes', 'vibe']
 ];
 
+protocol.registerSchemesAsPrivileged([{ scheme: 'gemini-skin', privileges: { standard: true, stream: true } }]);
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (x11) app.commandLine.appendSwitch('ozone-platform', 'x11');
 if (mac && !readUnifiedConfig().showDockIcon) app.dock?.hide();
@@ -62,6 +64,20 @@ async function start() {
     return;
   }
   const character = loadCharacter({ ...characterPack, skin: presentation.skin }, log);
+  protocol.handle('gemini-skin', request => {
+    const asset = request.method === 'GET' && character.staticRoutes.get(request.url);
+    if (asset) {
+      try {
+        return new Response(readSkinMedia(asset), { headers: {
+          'Content-Type': request.url.endsWith('.webm') ? 'video/webm' : 'image/png',
+          'Cache-Control': 'no-store'
+        } });
+      } catch {
+        // The allowlisted file may have changed since discovery.
+      }
+    }
+    return new Response(null, { status: 404 });
+  });
   let assets = character;
   const source = createAntigravityAdapter(character);
   let actions = new Map(character.actions.map(action => [action.id, action]));
@@ -78,7 +94,8 @@ async function start() {
   let lastToyRequest;
   let lastCompletion;
   const playback = createActionPlayback(settings, Date.now, { actions: character.actions });
-  const conversationBubbles = createConversationBubbles((day, scene) => claimRoutineGreeting('desktop', day, scene));
+  const conversationBubbles = createConversationBubbles((greetingDateKey, scene) =>
+    claimRoutineGreeting('desktop', greetingDateKey, scene));
   let visibleConversation;
   const petPokes = createPetPokes();
   const clips = createClipPlayback();
@@ -97,6 +114,7 @@ async function start() {
   let petAnchor;
   let placementPending = false;
   let overlayHidden = false;
+  let lastUpdate = 0;
   let ringsRevealed = false;
   let nearEdge = false;
   let drag;
@@ -111,6 +129,8 @@ async function start() {
   let tray;
   let trayMenuKey;
   let updateTimer;
+  let inputTimer;
+  let inputInterval;
   let dockHideTimer;
   let heartbeatTimer;
   let quitTimer;
@@ -284,7 +304,7 @@ async function start() {
 
   function pollInput() {
     if (!windowsReady || exiting) return;
-    const feather = !drag?.character && current?.toy === 'feather';
+    const feather = window.isVisible() && !drag?.character && current?.toy === 'feather';
     let cursor;
     for (const { window, input } of overlays.values()) {
       if (!input.nativeShapeActive && !window.isDestroyed() && window.isVisible()) {
@@ -292,6 +312,18 @@ async function start() {
       }
     }
     if (feather) pushCursor(cursor ?? screen.getCursorScreenPoint());
+  }
+
+  function syncInputTimer() {
+    if (!windowsReady || exiting) return;
+    const feather = window.isVisible() && !drag?.character && current?.toy === 'feather';
+    const needsCursor = [...overlays.values()].some(({ window, input }) =>
+      !window.isDestroyed() && window.isVisible() && !input.nativeShapeActive);
+    const interval = feather || needsCursor ? 15 : 250;
+    if (interval === inputInterval) return;
+    clearInterval(inputTimer);
+    inputInterval = interval;
+    inputTimer = setInterval(pollInput, interval);
   }
 
   function placeOverlay(overlay, bounds, scale, display) {
@@ -365,18 +397,20 @@ async function start() {
       if (show && !window.isVisible()) {
         input.poll(screen.getCursorScreenPoint());
         window.showInactive();
+        page.send('pet:update', { ...stateFor(kind), overlayRestored: true });
         publishDesktopStatus();
       } else if (!show && window.isVisible()) {
         page.send('pet:dismiss-report');
         window.hide();
       }
     }
+    syncInputTimer();
   }
 
   function syncConfig(force) {
     const previous = presentation;
     presentation = configMonitor?.read(force) ?? readUnifiedConfig();
-    if (previous.revision === presentation.revision) {
+    if (previous === presentation) {
       if (windowsReady && !drag && placementPending) {
         placementPending = false;
         place();
@@ -428,6 +462,7 @@ async function start() {
 
   function update({ interactive = false, forceConfig = false } = {}) {
     if (exiting || window.isDestroyed()) return;
+    lastUpdate = Date.now();
     syncConfig(forceConfig);
     if (!desktopMask(presentation)) {
       app.quit();
@@ -523,9 +558,10 @@ async function start() {
     const clip = clips.resolve(candidate, now, {
       interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
         drag?.character && drag.moving ||
-        clips.active?.ambientVideo && (snapshot.hasActiveWork || snapshot.recovering || snapshot.hookOneShotToken || poke) ||
+        clips.active?.ambientVideo && (snapshot.hasActiveWork || snapshot.recovering || snapshot.hookOneShotToken ||
+          poke || normal === 'reset_hype') ||
         clips.active?.sleepEdge && (snapshot.hasActiveWork || snapshot.recovering || playback.selected || settings.lockAction ||
-          snapshot.hookOneShotToken || poke) ||
+          snapshot.hookOneShotToken || poke || normal === 'reset_hype') ||
         poke?.id === 'pout_turn' && (clips.active?.id === 'sweat' || isPetting(clips.active?.id))
     });
     const toyState = toyEligible && !clip ? 'idle' : 'busy';
@@ -552,7 +588,9 @@ async function start() {
     if (!current || Object.keys(next).some(key => current[key] !== next[key])) {
       current = next;
       for (const overlay of overlays.values()) {
-        if (!overlay.loading && !overlay.page.isCrashed()) overlay.page.send('pet:update', stateFor(overlay.kind));
+        if (!overlay.loading && overlay.window.isVisible() && !overlay.page.isCrashed()) {
+          overlay.page.send('pet:update', stateFor(overlay.kind));
+        }
       }
     }
     const completion = completionCue(snapshot.state, snapshot.state === 'reset_hype'
@@ -585,6 +623,7 @@ async function start() {
         trayMenuKey = key;
       }
     }
+    syncInputTimer();
     return { ...snapshot, work, toyState };
   }
 
@@ -636,9 +675,14 @@ async function start() {
 
   function toggleVisibility() {
     overlayHidden = !overlayHidden;
-    if (!overlayHidden && !drag) place();
-    syncVisibility();
-    update();
+    if (overlayHidden) {
+      syncVisibility();
+      update();
+    } else {
+      if (!drag) place();
+      update();
+      syncVisibility();
+    }
   }
 
   function resetPositions() {
@@ -694,8 +738,8 @@ async function start() {
       { label: label('Outfit'), submenu: [
         { id: 'auto', name: label('Auto · Follow Routine') },
         ...assets.availableSkins.map(skin => skin.id === 'default' ? { ...skin, name: label('Default') } : skin)
-      ].map(({ id, name }) => ({
-        label: name, type: 'radio', checked: selectedSkin === id,
+      ].map(({ id, name, names }) => ({
+        label: names?.[language] ?? name, type: 'radio', checked: selectedSkin === id,
         click: () => changePresentation('skin', id)
       })) },
       shared('Show Pet', 'showPet'),
@@ -888,7 +932,11 @@ async function start() {
   listen('pet:menu', ({ window, kind }) => {
     if (window.isDestroyed() || contextMenu) return;
     contextMenu = buildMenu(kind);
-    try { popupOverlayMenu(contextMenu, window, () => { contextMenu = undefined; }); }
+    try {
+      popupOverlayMenu(contextMenu, window, () => { contextMenu = undefined; }, process.platform, {
+        tray, position: screen.getCursorScreenPoint(), skipTaskbar: !presentation.showDockIcon
+      });
+    }
     catch (error) { log('Could not open desktop menu', error); }
   }, null);
   listen('pet:hit-regions', ({ input }, regions) => {
@@ -922,7 +970,6 @@ async function start() {
   };
   app.on('activate', restore);
   app.on('second-instance', restore);
-  const inputTimer = setInterval(pollInput, 15);
   const stopWatchdog = watchDesktopParent(process.env.GEMINI_CHAN_HOST_PID, () => app.quit());
   app.on('before-quit', () => {
     exiting = true;
@@ -974,7 +1021,11 @@ async function start() {
   syncVisibility();
   configMonitor = watchUnifiedConfig(() => update());
   update();
-  updateTimer = setInterval(update, 300);
+  // Only background reconciliation is throttled. Config and toy watchers
+  // still call update directly, even while the overlays are hidden.
+  updateTimer = setInterval(() => {
+    if (!overlayHidden || Date.now() - lastUpdate >= 2000) update();
+  }, 300);
   const toyWatcher = watchFile(desktopToyPath, { interval: 100, persistent: false }, () => update());
   app.once('before-quit', () => {
     configMonitor.close();

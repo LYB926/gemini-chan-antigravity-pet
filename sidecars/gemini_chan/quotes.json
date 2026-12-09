@@ -230,37 +230,7 @@
     ],
     "pout_turn": [
       "I’m looking this way on purpose."
-    ]
-  },
-  "ambient": [
-    "Boop!",
-    "Sunbeam spotted.",
-    "Snack radar on.",
-    "Got tuna?",
-    "*little stretch*",
-    "Chair claimed.",
-    "Mew for luck!",
-    "Toe beans!",
-    "Window seat, please.",
-    "I put your cursor in time-out.",
-    "Your lap has excellent Wi-Fi.",
-    "The sunbeam moved. This is a crisis."
-  ],
-  "pout": {
-    "work": "Hmph! You made me lose my place!",
-    "idle": "Hmph! Stop poking me, you'll mess up my hair!"
-  },
-  "greetings": {
-    "morning": [
-      "Good morning, nya~",
-      "My ears woke up first."
     ],
-    "late_night": [
-      "Still up with me?",
-      "The moon’s on night duty too."
-    ]
-  },
-  "upcomingActions": {
     "morning_stretch": [
       "Big stretch, little paws.",
       "One ear awake. Now both."
@@ -292,6 +262,34 @@
     "quota_half": [
       "The star jar’s about half full.",
       "Still some starlight in the jar."
+    ]
+  },
+  "ambient": [
+    "Boop!",
+    "Sunbeam spotted.",
+    "Snack radar on.",
+    "Got tuna?",
+    "*little stretch*",
+    "Chair claimed.",
+    "Mew for luck!",
+    "Toe beans!",
+    "Window seat, please.",
+    "I put your cursor in time-out.",
+    "Your lap has excellent Wi-Fi.",
+    "The sunbeam moved. This is a crisis."
+  ],
+  "pout": {
+    "work": "Hmph! You made me lose my place!",
+    "idle": "Hmph! Stop poking me, you'll mess up my hair!"
+  },
+  "greetings": {
+    "morning": [
+      "Good morning, nya~",
+      "My ears woke up first."
+    ],
+    "late_night": [
+      "Still up with me?",
+      "The moon’s on night duty too."
     ]
   }
 }

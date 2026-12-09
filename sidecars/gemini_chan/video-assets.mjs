@@ -10,10 +10,10 @@ export function resolveVideo(directory, name) {
   }
 }
 
-export function readRoutedAsset(route, path) {
-  if (route.startsWith('/packs/skins/')) return readSkinMedia(path);
-  const directory = dirname(path);
-  const name = basename(path);
+export function readRoutedAsset(route, asset) {
+  if (route.startsWith('/packs/skins/')) return readSkinMedia(asset);
+  const directory = dirname(asset);
+  const name = basename(asset);
   const verified = route.startsWith('/assets/videos/') ? resolveVideo(directory, name)
     : resolveDefaultFile(directory, name, /^[\w-]+\.png$/i, 'frame');
   return verified && readFileSync(verified);

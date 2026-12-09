@@ -11,7 +11,7 @@ import { leasedWork } from '../scripts/pose-scheduler.mjs';
 import { claimRoutineGreeting } from '../scripts/runtime-paths.mjs';
 import { evaluateRoutine, pickRoutineAmbient, resolveSleepEdgeClip } from '../scripts/routine.mjs';
 import { createIdleCycle, createSleepEdges } from '../sidecars/gemini_chan/idle.mjs';
-import { createConversationBubbles, createEventBubbles, createPetPokes } from '../sidecars/gemini_chan/interactions.mjs';
+import { createConversationBubbles, createDailyGreeting, createEventBubbles, createPetPokes } from '../sidecars/gemini_chan/interactions.mjs';
 import { boundQuotaTier } from '../sidecars/gemini_chan/quota.mjs';
 import { createQuotePicker, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
 
@@ -28,9 +28,13 @@ test('routine tracks local slots, midday, greeting cutoffs and midnight independ
     [14, 0, 'daytime', null, true], [14, 1, 'daytime', null], [16, 59, 'daytime', null],
     [17, 0, 'evening', null], [21, 59, 'evening', null], [22, 0, 'late_night', 'late_night'],
     [3, 59, 'late_night', 'late_night'], [4, 0, 'late_night', null]
-  ]) assert.deepEqual(routineAt(hour, minute), { slot, greetingScene, isNoonWindow, localDateKey: '2026-12-08', festival: null });
+  ]) assert.deepEqual(routineAt(hour, minute), {
+    slot, greetingScene, isNoonWindow, localDateKey: '2026-12-08', festival: null,
+    greetingDateKey: !greetingScene ? null : hour < 4 ? '2026-12-07' : '2026-12-08'
+  });
   assert.equal(routineAt(23, 59).localDateKey, '2026-12-08');
   assert.equal(routineAt(0, 0, 9).localDateKey, '2026-12-09');
+  assert.equal(evaluateRoutine(new Date(2027, 0, 1, 0, 5)).greetingDateKey, '2026-12-31');
 });
 
 test('routine ambient weights use only the current pool and respect context', () => {
@@ -102,7 +106,7 @@ test('greetings wait for idle, deduplicate across conversations, and renew on th
   const conversations = createConversationBubbles();
   const offer = (key, routine, flags = {}, delivery) =>
     conversations(key).nextEvent({ state: 'idle', routine, ...flags }, now, true, delivery);
-  for (const routine of [routineAt(6), routineAt(22)]) {
+  for (const routine of [routineAt(6), routineAt(23, 59)]) {
     for (const flags of [{ idleEligible: false }, { work }, { state: 'sleeping' }, { autoMode: false }, { recovering: true }]) {
       assert.equal(offer('a', routine, flags), null);
     }
@@ -110,7 +114,19 @@ test('greetings wait for idle, deduplicate across conversations, and renew on th
     assert.deepEqual(offer('a', routine), { id: 'greeting_' + routine.greetingScene });
     assert.equal(offer('b', routine), null);
   }
-  assert.deepEqual(offer('b', routineAt(0, 0, 9)), { id: 'greeting_late_night' });
+  assert.equal(offer('b', routineAt(0, 5, 9)), null);
+  assert.deepEqual(offer('b', routineAt(6, 0, 9)), { id: 'greeting_morning' });
+  assert.deepEqual(offer('b', routineAt(22, 0, 9)), { id: 'greeting_late_night' });
+});
+
+test('a temporary greeting claim failure is retried on the same night', () => {
+  let attempts = 0;
+  const greet = createDailyGreeting(() => ++attempts === 2);
+  const offer = (...time) => greet({ state: 'idle', idleEligible: true, routine: routineAt(...time) });
+  assert.equal(offer(23, 59), null);
+  assert.equal(offer(0, 5, 9)?.id, 'greeting_late_night');
+  assert.equal(offer(0, 6, 9), null);
+  assert.equal(attempts, 2);
 });
 
 test('the daily greeting claim survives recreated dispatchers on each surface', t => {
@@ -124,9 +140,9 @@ test('the daily greeting claim survives recreated dispatchers on each surface', 
   for (const surface of ['desktop', 'sidecar']) {
     assert.equal(offer(surface, routineAt(6))?.id, 'greeting_morning');
     assert.equal(offer(surface, routineAt(6)), null);
-    assert.equal(offer(surface, routineAt(22))?.id, 'greeting_late_night');
-    assert.equal(offer(surface, routineAt(22)), null);
-    assert.equal(offer(surface, routineAt(0, 0, 9))?.id, 'greeting_late_night');
+    assert.equal(offer(surface, routineAt(23, 59))?.id, 'greeting_late_night');
+    assert.equal(offer(surface, routineAt(0, 5, 9)), null);
+    assert.equal(offer(surface, routineAt(22, 0, 9))?.id, 'greeting_late_night');
   }
 });
 
@@ -161,13 +177,15 @@ test('pajamas auto-apply at 22:00 with partial override, manual selection and fe
   const root = mkdtempSync(join(tmpdir(), 'gemini-routine-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const skinDirectory = join(root, 'packs', 'skins');
-  const pack = (id, autoTrigger, actions = {}, priority) => {
+  const pack = (id, autoTrigger, actions = {}, priority, name) => {
     const directory = join(skinDirectory, id);
     mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, 'pack.json'), JSON.stringify({ autoTrigger, actions, priority }));
+    writeFileSync(join(directory, 'pack.json'), JSON.stringify({ autoTrigger, actions, priority, name }));
     for (const { video } of Object.values(actions)) writeFileSync(join(directory, video), 'fixture');
   };
-  pack('pajamas', { routineSlots: ['late_night'] }, { idle: { video: 'idle.webm' }, sleeping: { video: 'sleeping.webm' } }, 10);
+  const names = { en: 'Starlight Pajamas', zh: '星月睡衣', 'zh-TW': '星月睡衣', ja: '星月パジャマ' };
+  pack('pajamas', { routineSlots: ['late_night'], festivals: [] },
+    { idle: { video: 'idle.webm' }, sleeping: { video: 'sleeping.webm' } }, 10, names);
   pack('festival', { festivals: ['new_year'] });
   pack('invalid', { routineSlots: ['night'] });
   const packs = discoverSkinPacks(skinDirectory, () => {});
@@ -183,27 +201,29 @@ test('pajamas auto-apply at 22:00 with partial override, manual selection and fe
     assert.equal(get('auto', routineAt(21, 59)).activeSkinId, 'default');
     const night = get('auto', routineAt(22));
     assert.equal(night.activeSkinId, 'pajamas');
+    assert.deepEqual(night.availableSkins.find(skin => skin.id === 'pajamas'),
+      { id: 'pajamas', name: names.en, names });
     const video = id => night.actions.find(action => action.id === id).video;
-    assert.match(video('idle'), /\/packs\/skins\/pajamas\/idle\.webm$/);
-    assert.match(video('sleeping'), /\/packs\/skins\/pajamas\/sleeping\.webm$/);
+    const skinBase = get === desktop.assetsFor ? 'gemini-skin://pajamas/' : '/packs/skins/pajamas/';
+    assert.equal(video('idle'), skinBase + 'idle.webm');
+    assert.equal(video('sleeping'), skinBase + 'sleeping.webm');
     assert.match(video('petting'), /\/assets\/videos\/petting\.webm$/);
-    assert.match(video('idle'), /\/packs\/skins\/pajamas\/idle\.webm$/);
     assert.equal(get('default', routineAt(22)).activeSkinId, 'default');
     assert.equal(get('pajamas', routineAt(12)).activeSkinId, 'pajamas');
     assert.equal(get('auto', routineAt(6)).activeSkinId, 'default');
   }
 });
 
-test('all future actions and greetings have four-language copy without appearing in the live catalog', () => {
+test('all eight released actions and greetings have four-language copy', () => {
   const read = name => JSON.parse(readFileSync(new URL('../sidecars/gemini_chan/' + name, import.meta.url), 'utf8'));
   const live = read('actions.json').map(({ id }) => id);
   for (const suffix of ['', '-zh', '-zh-TW', '-ja']) {
     const book = read('quotes' + suffix + '.json');
-    const pick = createQuotePicker(mergeQuotes([...live, ...newIds], book), () => 0);
+    const pick = createQuotePicker(mergeQuotes(live, book), () => 0);
     for (const id of newIds) {
-      assert.equal(live.includes(id), false);
-      assert.ok(book.upcomingActions[id].length >= 2);
-      assert.ok(book.upcomingActions[id].includes(pick(id)));
+      assert.ok(live.includes(id), id);
+      assert.ok(book.states[id].length >= 2);
+      assert.ok(book.states[id].includes(pick(id)));
     }
     for (const scene of ['morning', 'late_night']) assert.ok(book.greetings[scene].includes(pick('greeting_' + scene)));
   }

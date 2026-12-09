@@ -61,16 +61,22 @@ export function createOverlayInput(window, inputShape) {
   };
 }
 
-// Windows dismisses the native popup on an outside click if its owner can
-// take focus. Restore the click-through overlay's original focus policy.
-export function popupOverlayMenu(menu, window, onClose, platform = process.platform) {
-  const windows = platform === 'win32';
+// The tray can own the popup without focusing the taskbar-hidden overlay.
+export function popupOverlayMenu(menu, window, onClose, platform = process.platform, {
+  tray, position, skipTaskbar = false
+} = {}) {
+  const focusOverlay = platform === 'win32' && !skipTaskbar;
   function close() {
-    if (windows && !window.isDestroyed()) window.setFocusable(false);
+    if (focusOverlay && !window.isDestroyed()) window.setFocusable(false);
     onClose();
   }
   try {
-    if (windows) {
+    if (platform === 'win32' && skipTaskbar && tray) {
+      tray.popUpContextMenu(menu, position);
+      close();
+      return;
+    }
+    if (focusOverlay) {
       window.setFocusable(true);
       window.focus();
     }

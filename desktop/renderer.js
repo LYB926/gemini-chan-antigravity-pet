@@ -18,6 +18,7 @@ const video = createVideoSlots([...frames.querySelectorAll('video')], {
   showFallback(action, token) {
     loadFrames(action, token);
     frameFallback.hidden = false;
+    ensureTick();
     queueMicrotask(measureHitRegions);
   },
   hideFallback() {
@@ -89,6 +90,7 @@ let lastToyMeasure = 0;
 let hideTimer;
 let quoteAnimation;
 let animation;
+let lastTransform = '';
 let drawFrame;
 let frameCount;
 let frameMs;
@@ -220,10 +222,23 @@ function loadFrames(action, token) {
 
 function kick(impulse) {
   if (!motion.matches && !document.hidden) stretchVelocity = clamp(stretchVelocity + impulse, 3);
+  ensureTick();
+}
+
+function needsAnimation() {
+  return Boolean(state?.showPet && !document.hidden && !motion.matches &&
+    (drawFrame || state.toy || press || landing || Math.abs(lift) > 0.01 || Math.abs(fallVelocity) > 0.01 ||
+     Math.abs(stretch) > 0.0005 || Math.abs(stretchVelocity) > 0.0005 ||
+     Math.abs(tilt) > 0.0005 || Math.abs(tiltVelocity) > 0.0005));
+}
+
+function ensureTick() {
+  if (animation === undefined && needsAnimation()) animation = requestAnimationFrame(tick);
 }
 
 function tick(now) {
-  animation = requestAnimationFrame(tick);
+  // Keep the request ID until this callback finishes. Landing can call
+  // kick() here, and its ensureTick() must see the active request.
   if (drawFrame) {
     frameElapsed += now - (frameStart ?? now);
     frameStart = now;
@@ -277,19 +292,30 @@ function tick(now) {
   }
   const scaleY = 1 + (video.hasVideo ? 0 : 0.013 * Math.sin(breathPhase)) + stretch;
   const degrees = clamp(tilt, 10);
-  frames.style.transform = `translateY(${-lift}px) rotate(${degrees}deg) scale(${1 / scaleY}, ${scaleY})`;
+  const transform = `translateY(${-lift}px) rotate(${degrees}deg) scale(${1 / scaleY}, ${scaleY})`;
+  if (transform !== lastTransform) {
+    frames.style.transform = transform;
+    lastTransform = transform;
+  }
+  animation = undefined;
+  ensureTick();
+  if (animation === undefined) lastTick = undefined;
 }
 
 function syncAnimation() {
-  cancelAnimationFrame(animation);
-  video.sync(Boolean(state?.showPet && !document.hidden), !motion.matches);
+  if (animation !== undefined) cancelAnimationFrame(animation);
+  animation = undefined;
   lastTick = frameStart = undefined;
+  video.sync(Boolean(state?.showPet && !document.hidden), !motion.matches);
   if (state?.showPet && !document.hidden && !motion.matches) {
-    animation = requestAnimationFrame(tick);
+    ensureTick();
   } else {
     stretch = stretchVelocity = tilt = tiltVelocity = breathPhase = lift = fallVelocity = 0;
     landing = false;
-    frames.style.removeProperty('transform');
+    if (lastTransform) {
+      frames.style.removeProperty('transform');
+      lastTransform = '';
+    }
     if (motion.matches && drawFrame && !frameOneShot) {
       frameElapsed = 0;
       drawFrame(0);
@@ -501,7 +527,7 @@ function render(next) {
     video.load(next.action, next.playbackToken, refreshSkin);
     refreshSkin = false;
   }
-  if (visibilityChanged || motionChanged) syncAnimation();
+  if (visibilityChanged || motionChanged || next.overlayRestored) syncAnimation();
   if (patted && next.showPet) {
     makeHearts();
     kick(-2.7);
@@ -529,6 +555,7 @@ function render(next) {
   if (previous && next.showCompactionOnPet && next.compaction && (next.compaction.id !== previous.compaction?.id ||
       next.compaction.count !== previous.compaction?.count)) showCompaction(next.compaction);
   measureHitRegions();
+  ensureTick();
 }
 
 // Chromium pointer screen coordinates are already global DIPs, irrespective
@@ -543,6 +570,7 @@ function bindDrag(element, kind) {
       startX: event.screenX, startY: event.screenY,
       lastMove: event.timeStamp, tilt: 0 };
     api.startDrag(screenPoint(event));
+    ensureTick();
   });
 }
 
@@ -581,6 +609,7 @@ document.addEventListener('pointerup', async event => {
     lift = 31;
     landing = true;
   } else if (!moved && short) api.headpat();
+  ensureTick();
 }, true);
 
 for (const event of ['pointercancel', 'lostpointercapture']) {
@@ -589,6 +618,7 @@ for (const event of ['pointercancel', 'lostpointercapture']) {
     landing = lift > 0;
     press = null;
     api.cancelDrag();
+    ensureTick();
   }, true);
 }
 

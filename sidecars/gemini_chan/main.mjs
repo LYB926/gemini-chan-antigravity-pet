@@ -7,6 +7,7 @@ import { createDesktopController } from '../../scripts/desktop-pet.mjs';
 import { evaluateRoutine } from '../../scripts/routine.mjs';
 import { createPoseScheduler, isWorkRecovering, leasedWork } from '../../scripts/pose-scheduler.mjs';
 import { bubbleDurationMs, minDisplayMs } from '../../desktop/quote-throttle.mjs';
+import { createLogger } from '../../desktop/logger.mjs';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { findHostAppDataDir } from '../../scripts/context-engine.mjs';
 import {
@@ -72,7 +73,9 @@ function assetsFor(selection, routine = evaluateRoutine()) {
 let schedulePose = createPoseScheduler();
 const hookOneShots = createHookOneShots();
 const oneShotIds = new Set(actions.filter(action => action.oneShot).map(action => action.id));
-const desktopPet = createDesktopController(fileURLToPath(new URL('../../desktop/', import.meta.url)), { hostPid: process.ppid });
+const desktopLog = createLogger(join(dirname(desktopRuntimeDir), 'desktop.log'));
+const desktopPet = createDesktopController(fileURLToPath(new URL('../../desktop/', import.meta.url)),
+  { hostPid: process.ppid, onError: desktopLog });
 let desktopTransition = 0;
 let desktopHint = '';
 let desktopTarget;
@@ -112,7 +115,8 @@ let preferences = {
 };
 const contextSource = createContextSource({ pollMs: 750 });
 const hostAppDataDir = findHostAppDataDir();
-const conversationBubbles = createConversationBubbles((day, scene) => claimRoutineGreeting('sidecar', day, scene));
+const conversationBubbles = createConversationBubbles((greetingDateKey, scene) =>
+  claimRoutineGreeting('sidecar', greetingDateKey, scene));
 const sleepTaps = createSleepTaps();
 const petPokes = createPetPokes();
 let visibleConversation;
@@ -362,8 +366,8 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
   }
   const clip = clips.resolve(candidate, now, {
     interrupt: candidate?.id === 'error' && clips.active?.key !== candidate.key ||
-      clips.active?.routineAmbient && (work || recovering || hookOneShot?.token || !settings.autoMode || poke || manualOneShot) ||
-      clips.active?.sleepEdge && (!settings.autoMode || work || recovering || hookOneShot?.token || poke || manualOneShot) ||
+      (clips.active?.routineAmbient || clips.active?.sleepEdge) &&
+        (work || recovering || hookOneShot?.token || !settings.autoMode || poke || manualOneShot || state === 'reset_hype') ||
       poke?.id === 'pout_turn' && (clips.active?.id === 'sweat' || isPetting(clips.active?.id))
   });
   state = clip?.id ?? (candidate && candidate.id === autoPose ? 'idle' : autoPose);
@@ -474,10 +478,10 @@ app.api('/actions.json', () => jsonResponse(actionsWithQuotes().actions), 'GET')
 app.api('/api/actions', () => jsonResponse(actionsWithQuotes()), 'GET');
 
 // The SDK routes are exact. Only catalog assets and validated pack media reach this table.
-for (const [route, path] of assetsFor('default').staticRoutes) {
+for (const [route, asset] of assetsFor('default').staticRoutes) {
   app.api(route, () => {
     try {
-      const content = readRoutedAsset(route, path);
+      const content = readRoutedAsset(route, asset);
       if (content) return new Response(content, { contentType: mime[extname(route)], headers: noStore });
     } catch {
       // An asset may be removed while the sidecar is running.

@@ -96,10 +96,17 @@ async function json(path, body, signal) {
 
 function spriteUrl(file) {
   const path = file.startsWith('/') ? file : '/assets/states/' + encodeURIComponent(file);
-  return imageCache.get(path) ?? imageCache.set(path, request(path)
+  const cached = imageCache.get(path);
+  if (cached) return cached;
+  const loading = request(path)
     .then(response => response.ok ? response.blob() : null)
     .then(blob => blob && URL.createObjectURL(blob))
-    .catch(() => null));
+    .catch(() => null)
+    .then(url => {
+      if (!url && imageCache.get(path) === loading) imageCache.delete(path);
+      return url;
+    });
+  return imageCache.set(path, loading);
 }
 
 async function loadFrame(file) {
@@ -585,10 +592,10 @@ function renderSettings(config) {
       { id: 'auto', name: label('Auto · Follow Routine') },
       { id: 'default', name: label('Default') },
       ...skins
-    ].map(({ id, name }) => {
+    ].map(({ id, name, names }) => {
       const option = document.createElement('option');
       option.value = id;
-      option.textContent = name;
+      option.textContent = names?.[language] ?? name;
       return option;
     }));
   }
