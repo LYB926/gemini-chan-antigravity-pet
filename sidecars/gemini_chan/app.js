@@ -4,6 +4,7 @@ import { contextReadouts, contextTokenCount, renderContextBreakdown } from '../.
 import { bubbleRemaining, createQuoteThrottle } from '../../desktop/quote-throttle.mjs';
 import { createQuotePicker } from './quotes.mjs';
 import { createSoundPlayer } from './sfx.mjs';
+import { normalizeWeeklyQuotaDays, normalizeWeeklyQuotaSegments, quotaMeterCopy, renderQuotaMeter } from './quota-format.mjs';
 
 const $ = id => document.getElementById(id);
 const actions = new Map();
@@ -36,7 +37,13 @@ const displaySwitches = ['showPet', 'showQuotaRing', 'showContextRing'];
 const settingSwitches = ['showPet', 'alwaysOnTop', 'showDockIcon', 'showSidecarDesktopControls', 'showSidecarContextCard',
   'showSidecarQuotaCard', 'checkUpdates', 'showBubble', 'quietBubbles', 'sfxEnabled', 'ignoreReducedMotion'];
 const settingChoices = ['quotaRingDisplay', 'contextRingDisplay', 'side', 'scale', 'edgeInset', 'contextRingMode', 'quotaSelection', 'language', 'skin'];
+const weeklyModeInput = $('pref-weeklyQuotaSegmentMode');
+const weeklyDaysGroup = $('pref-weeklyQuotaDays');
+const weeklySegmentsInput = $('pref-weeklyQuotaSegments');
+let weeklyModeDraft;
+let weeklyDaysDraft;
 let editingEdgeInset = false;
+let editingWeeklySegments = false;
 let contextKey;
 let quoteTimer;
 let clearVisual;
@@ -375,24 +382,19 @@ function updateQuota(quota, selection, interactive) {
     setText('quota-group-' + index, label(name));
     for (const pool of rows) {
       const row = quotaRows.get(pool.id);
+      const meterCopy = quotaMeterCopy(pool.meter, language);
       if (interactive) {
         row.setAttribute('aria-pressed', pool.id === selection);
         row.setAttribute('aria-label', [
           label(name), label(pool.period), pool.fraction === null ? label('Quota unavailable')
             : label('{percent} remaining', { percent: pool.percentage }),
-          pool.countdown
+          pool.countdown, meterCopy.status, meterCopy.guide
         ].filter(Boolean).join(', '));
         row.querySelector('.pool-ring').textContent = label('Ring');
       }
       row.querySelector('.pool-period').textContent = label(pool.period);
       row.querySelector('.pool-value').textContent = pool.percentage;
-      const countdown = row.querySelector('.reset');
-      countdown.hidden = !pool.countdown;
-      countdown.textContent = pool.countdown || '';
-      const fill = row.querySelector('.fill');
-      fill.style.width = (pool.fraction ?? 0) * 100 + '%';
-      fill.classList.toggle('low', pool.fraction !== null && pool.fraction < 0.2);
-      fill.classList.toggle('medium', pool.fraction >= 0.2 && pool.fraction <= 0.5);
+      renderQuotaMeter(row, pool.fraction, pool.meter, meterCopy, pool.countdown);
     }
   }
 }
@@ -582,6 +584,21 @@ $('update-dismiss').addEventListener('click', () => {
 });
 
 let outfitOptionsKey;
+function renderWeeklySettings(config) {
+  const mode = weeklyModeDraft?.value ?? config.weeklyQuotaSegmentMode ?? 'schedule';
+  const days = weeklyDaysDraft ?? normalizeWeeklyQuotaDays(config.weeklyQuotaDays);
+  weeklyModeInput.value = mode;
+  weeklyDaysGroup.hidden = mode !== 'schedule';
+  $('weekly-segment-count').hidden = mode !== 'custom';
+  if (!editingWeeklySegments) weeklySegmentsInput.value = String(config.weeklyQuotaSegments ?? 7);
+  for (const button of weeklyDaysGroup.children) {
+    const selected = days.includes(Number(button.dataset.day));
+    button.textContent = label(button.dataset.short).slice(0, 1);
+    button.setAttribute('aria-pressed', selected);
+    button.setAttribute('aria-disabled', selected && days.length === 1);
+  }
+}
+
 function renderSettings(config) {
   const skins = data?.availableSkins?.filter(skin => skin.id !== 'default') ?? [];
   const outfit = $('pref-skin');
@@ -600,6 +617,7 @@ function renderSettings(config) {
     }));
   }
   for (const key of settingSwitches) $('pref-' + key).checked = config[key] === true;
+  renderWeeklySettings(config);
   for (const key of settingChoices) {
     if (key !== 'edgeInset' || !editingEdgeInset) $('pref-' + key).value = String(config[key] ?? '');
   }
@@ -911,6 +929,51 @@ for (const key of [...settingSwitches, ...settingChoices]) {
     });
   });
 }
+weeklyModeInput.addEventListener('change', () => {
+  if (!data?.display) return;
+  const draft = { key: 'weeklyQuotaSegmentMode', value: weeklyModeInput.value };
+  weeklyModeDraft = draft;
+  renderWeeklySettings(data.display);
+  void update('/api/presentation', draft).then(() => {
+    if (weeklyModeDraft !== draft) return;
+    weeklyModeDraft = undefined;
+    renderWeeklySettings(data.display);
+  });
+});
+for (const button of weeklyDaysGroup.children) {
+  button.addEventListener('click', () => {
+    if (!data?.display || weeklyDaysGroup.hidden) return;
+    const days = weeklyDaysDraft ?? normalizeWeeklyQuotaDays(data.display.weeklyQuotaDays);
+    const day = Number(button.dataset.day);
+    if (days.length === 1 && days.includes(day)) return;
+    const next = normalizeWeeklyQuotaDays(days.includes(day) ? days.filter(value => value !== day) : [...days, day]);
+    weeklyDaysDraft = next;
+    renderWeeklySettings(data.display);
+    void update('/api/presentation', { key: 'weeklyQuotaDays', value: next }).then(() => {
+      if (weeklyDaysDraft !== next) return;
+      weeklyDaysDraft = undefined;
+      renderWeeklySettings(data.display);
+    });
+  });
+}
+weeklySegmentsInput.addEventListener('input', () => { editingWeeklySegments = true; });
+function commitWeeklySegments() {
+  if (!editingWeeklySegments) return;
+  editingWeeklySegments = false;
+  const value = normalizeWeeklyQuotaSegments(weeklySegmentsInput.valueAsNumber);
+  weeklySegmentsInput.value = String(value);
+  void update('/api/presentation', { key: 'weeklyQuotaSegments', value }).then(() => {
+    if (data?.display) renderSettings(data.display);
+  });
+}
+weeklySegmentsInput.addEventListener('change', commitWeeklySegments);
+weeklySegmentsInput.addEventListener('blur', commitWeeklySegments);
+weeklySegmentsInput.addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    commitWeeklySegments();
+  }
+});
 for (const [id, kind] of [['toy-feather', 'feather'], ['toy-yarn', 'yarn'], ['toy-away', null]]) {
   $(id).addEventListener('click', () => {
     closeActions();

@@ -5,7 +5,7 @@ import { quotaEntries, quotaPool } from '../sidecars/gemini_chan/quota.mjs';
 export function formatQuotaReport(quota) {
   return quotaEntries.flatMap(({ id }) => {
     const pool = quotaPool(quota, id);
-    return pool ? [[pool.name, formatPercent(pool.fraction)]] : [];
+    return pool ? [{ id, ...pool, percentage: formatPercent(pool.fraction) }] : [];
   });
 }
 

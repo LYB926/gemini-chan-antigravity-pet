@@ -147,13 +147,22 @@ html:is([lang="zh"], [lang="zh-TW"], [lang="ja"]) #quote.bubble { font-size: 18p
 }
 .bubble[data-quota-report] .quote-line {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 5px 12px;
-  font-size: 14px;
+  gap: 5px;
+  font-size: 13px;
+  white-space: normal;
 }
-.bubble[data-quota-report] .quote-line > :nth-child(even) {
-  justify-self: end;
+.quota-report-heading { display: flex; justify-content: space-between; gap: 12px; }
+.quota-report-value {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.quota-report-meter {
+  padding: 4px 6px;
+  border: 1px solid #edf4ff29;
+  border-radius: 6px;
+  background: #edf4ff0d;
+  --quota-track: #edf4ff33;
+  --quota-muted: #d1dcec;
 }
 #character {
   grid-area: character;
@@ -259,6 +268,12 @@ body:not(:has(#ring-report:not([hidden]))) #context-ring:is(:hover, :focus-visib
   stroke-linecap: round;
   transform: rotate(-90deg);
   transform-origin: center;
+}
+.quota-ring-guide {
+  stroke: #fff;
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 0.65px #111827);
 }
 #toy {
   position: absolute;

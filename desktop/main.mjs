@@ -581,7 +581,12 @@ async function start() {
       quotaRingDisplay: presentation.quotaRingDisplay, contextRingDisplay: presentation.contextRingDisplay,
       playbackToken: clip?.token,
       quotaFraction: snapshot.primaryPool?.fraction,
+      quotaResetTime: snapshot.primaryPool?.resetTime,
+      quotaSelection,
       quotaLabel: snapshot.primaryPool?.name ?? quotaEntries.find(entry => entry.id === quotaSelection)?.name, quotaRows,
+      weeklyQuotaSegmentMode: presentation.weeklyQuotaSegmentMode,
+      weeklyQuotaDays: presentation.weeklyQuotaDays,
+      weeklyQuotaSegments: presentation.weeklyQuotaSegments,
       showContext, contextRingMode, context: showContext ? snapshot.context : null,
       toy: showPet && !drag?.character && (toyEligible || playingToy && !error) ? toy.kind : null,
       toyBurst: toy.burst };

@@ -22,7 +22,7 @@ import { readRoutedAsset } from './video-assets.mjs';
 import { quotaName } from './i18n.mjs';
 import { mergeLocalizedQuotes } from './quotes.mjs';
 import { completionCue, soundForAction } from './sfx.mjs';
-import { formatCountdown, formatPercent } from './quota-format.mjs';
+import { formatCountdown, formatPercent, weeklyQuotaMeter } from './quota-format.mjs';
 import { boundQuotaTier, emptyQuota, freshQuota, quotaGroups, quotaPool, quotaRefreshIntervalMs, quotaSignals } from './quota.mjs';
 import { fetchAgyQuota } from './quota-client.mjs';
 import { createUpdateChecker } from './update-checker.mjs';
@@ -399,7 +399,8 @@ function snapshot(data, now = Date.now(), announceEvents = true, context) {
             id, period,
             fraction: pool?.fraction ?? null,
             percentage: pool ? formatPercent(pool.fraction) : '—',
-            countdown: formatCountdown(pool?.resetTime, now, language)
+            countdown: formatCountdown(pool?.resetTime, now, language),
+            meter: weeklyQuotaMeter({ id, fraction: pool?.fraction, resetTime: pool?.resetTime }, presentation, now)
           };
         })
       }))
@@ -458,7 +459,7 @@ function browserAppBundle() {
     .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, '');
   return () => {
     try {
-      const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', '../../scripts/context-display.mjs',
+      const parts = ['i18n.mjs', 'quotes.mjs', 'sfx.mjs', 'quota-format.mjs', '../../scripts/context-display.mjs',
         '../../desktop/quote-throttle.mjs', '../../scripts/lru-cache.mjs', 'app.js']
         .map(file => strip(readFileSync(new URL('./' + file, import.meta.url), 'utf8')));
       const body = '(() => {\n"use strict";\n' + parts.join('\n') + '\n})();\n';
@@ -538,7 +539,10 @@ app.api('/api/desktop-pet/toggle', data => {
   return snapshot(data, now, true, context || undefined);
 }, 'POST');
 app.api('/api/desktop-pet/side', data => saveShared(data, { side: data?.side }), 'POST');
-app.api('/api/presentation', data => saveShared(data, { [data?.key]: data?.value }), 'POST');
+app.api('/api/presentation', data => {
+  if (typeof data?.key !== 'string') return jsonResponse({ error: 'Invalid setting or storage busy.' }, 400);
+  return saveShared(data, { [data.key]: data.value });
+}, 'POST');
 app.api('/api/context/visibility', data => saveShared(data, { showContextRing: data?.visible }), 'POST');
 app.api('/api/quota/selection', data => saveShared(data, { quotaSelection: data?.id }), 'POST');
 app.api('/api/desktop-pet/toy', data => {

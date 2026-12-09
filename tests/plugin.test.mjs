@@ -25,7 +25,7 @@ import { completionCue, createSoundPlayer, soundForAction } from '../sidecars/ge
 import { createQuotePicker, mergeLocalizedQuotes, mergeQuotes } from '../sidecars/gemini_chan/quotes.mjs';
 import { boundQuotaTier, emptyQuota, parseQuota, quotaPool, quotaSignals, quotaSnapshotMaxAgeMs } from '../sidecars/gemini_chan/quota.mjs';
 import { fetchAgyQuota, resolveAgyExecutable } from '../sidecars/gemini_chan/quota-client.mjs';
-import { formatCountdown, formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
+import { formatCountdown, formatPercent, normalizeWeeklyQuotaDays, normalizeWeeklyQuotaSegments, quotaMeterCopy, renderQuotaMeter, weeklyQuotaMeter } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
@@ -48,7 +48,7 @@ test('plugin metadata and sidecar entry point match the native schemas', () => {
   assert.equal(plugin.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
   assert.equal(plugin.name, 'gemini-chan');
   assert.equal(plugin.displayName, 'Gemini-chan');
-  assert.equal(plugin.version, '1.2.0');
+  assert.equal(plugin.version, '1.2.1');
   assert.match(plugin.description, /English \/ 简体中文 \/ 繁體中文 \/ 日本語/);
   assert.equal(read('package.json').version, plugin.version);
   assert.equal(read('desktop/package.json').version, plugin.version);
@@ -115,7 +115,7 @@ function runSidecarTest(t, script, { scopedHost = false, controlledClock = false
     // Startup can rewrite hooks.json on Windows. Run it against a fixture.
     pluginDir = join(runtime, 'plugin');
     mkdirSync(pluginDir);
-    for (const entry of ['assets', 'desktop', 'hooks.json', 'plugin.json', 'scripts', 'sidecars']) {
+    for (const entry of ['assets', 'desktop', 'hooks.json', 'plugin.json', 'scripts', 'sidecars', 'unified-config.json']) {
       cpSync(join(root, entry), join(pluginDir, entry), {
         recursive: true, filter: path => basename(path) !== 'node_modules'
       });
@@ -509,7 +509,7 @@ test('sidecar status selects actions in both modes and restores Auto with its ow
     createLruCache,
     actionLabel, contextTooltip, normalizeLanguage, t: translate, createSoundPlayer,
     createQuotePicker: () => () => 'Picked ' + ++quotePicks,
-    contextReadouts, contextTokenCount, renderContextBreakdown, bubbleRemaining,
+    contextReadouts, contextTokenCount, renderContextBreakdown, bubbleRemaining, normalizeWeeklyQuotaDays,
     createQuoteThrottle: display => createQuoteThrottle(display, {
       now: () => uiTime,
       schedule(callback) { flushQuote = callback; return callback; },
@@ -1418,11 +1418,14 @@ test('desktop quota report lists only measured shared windows, with rounded perc
     claude5h: { fraction: 1, resetTime }
   });
   assert.deepEqual(formatQuotaReport(complete), [
-    ['Gemini · Weekly', '93%'], ['Gemini · 5h', '96%'], ['Claude / GPT · Weekly', '64%'], ['Claude / GPT · 5h', '100%']
+    { id: 'gemini:weekly', name: 'Gemini · Weekly', fraction: 0.929, resetTime, percentage: '93%' },
+    { id: 'gemini:5h', name: 'Gemini · 5h', fraction: 0.959, resetTime, percentage: '96%' },
+    { id: 'claude:weekly', name: 'Claude / GPT · Weekly', fraction: 0.639, resetTime, percentage: '64%' },
+    { id: 'claude:5h', name: 'Claude / GPT · 5h', fraction: 1, resetTime, percentage: '100%' }
   ]);
   assert.deepEqual(formatQuotaReport(quota({
     geminiWeekly: { fraction: NaN, resetTime }, claudeWeekly: { fraction: 0, resetTime }
-  })), [['Claude / GPT · Weekly', '0%']]);
+  })), [{ id: 'claude:weekly', name: 'Claude / GPT · Weekly', fraction: 0, resetTime, percentage: '0%' }]);
   assert.deepEqual(formatQuotaReport(quota()), []);
   assert.deepEqual(formatQuotaReport(emptyQuota), []);
   assert.deepEqual(quotaPool(complete, 'gemini:5h'), { name: 'Gemini · 5h', fraction: 0.959, resetTime });
@@ -1475,6 +1478,7 @@ test('installer copies plugin and desktop sources without Electron dependencies'
   assert.equal(result.status, 0, result.stderr);
   const installed = join(runtime, '.gemini/config/plugins/gemini-chan');
   assert.ok(existsSync(join(installed, 'plugin.json')));
+  assert.deepEqual(readJson(join(installed, 'unified-config.json')), read('unified-config.json'));
   assert.ok(existsSync(join(installed, 'assets/logo.png')));
   assert.ok(existsSync(join(installed, 'desktop/main.mjs')));
   assert.ok(existsSync(join(installed, 'scripts/context-engine.mjs')));
@@ -2628,7 +2632,8 @@ test('desktop and sidecar share the same dark bubble palette across all variants
   }
   assert.match(shared, /\[data-bubble-style="thought"\]::after/);
   assert.match(shared, /\[data-bubble-style="love"\] \.bubble-heart/);
-  assert.match(desktop, /\[data-quota-report\] \.quote-line\s*\{[^}]*grid-template-columns/);
+  assert.match(desktop, /\[data-quota-report\] \.quote-line\s*\{[^}]*display: grid/);
+  assert.match(desktop, /\.quota-report-meter\s*\{[^}]*border: 1px solid/);
 });
 
 test('quiet task bubbles preserve new turns, completions, errors and quota alongside same-turn deduplication', () => {
@@ -2776,7 +2781,8 @@ test('unified configuration migrates legacy files once and preserves all eight v
     language: 'zh', sfxEnabled: true, showBubble: false, quietBubbles: false, alwaysOnTop: false,
     side: 'right', scale: 1.2, skin: 'auto', quotaSelection: 'claude:weekly', contextRingMode: 'percent',
     showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: false,
-    checkUpdates: true, autoMode: true, pinned: null, revision: 1
+    checkUpdates: true, autoMode: true, pinned: null, revision: 1,
+    weeklyQuotaSegmentMode: 'schedule', weeklyQuotaDays: [1, 2, 3, 4, 5, 6, 0], weeklyQuotaSegments: 7
   });
   assert.equal(readPresentation(oldPresentation).showPet, false);
   writeJson(oldPresentation, { language: 'en' });
@@ -2820,11 +2826,142 @@ test('native sidecar serves a parseable import-free /app.js bundle', t => {
     const { Script } = await import('node:vm');
     assert.doesNotThrow(() => new Script(bundleText));
     assert.match(bundleText, /function renderContextBreakdown/);
+    assert.match(bundleText, /function renderQuotaMeter/);
+    assert.match(bundleText, /function normalizeWeeklyQuotaSegments/);
     assert.match(bundleText, /bell: \[/);
     assert.match(bundleText, /Desktop Pet/);
     assert.doesNotMatch(bundleText, /Sidebar only/);
     assert.doesNotMatch(bundleText, /^\s*(?:import|export)\s/m);
   `);
+});
+
+test('weekly quota config normalizes days and segments and migrates legacy settings', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gemini-weekly-config-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const path = join(directory, 'unified-config.json');
+  const legacy = { autoMode: true, pinned: null, characterPosition: null, revision: 8 };
+  const defaults = read('unified-config.json');
+  const expectConfig = (fields = {}) => {
+    const config = readUnifiedConfig(path);
+    const expected = { ...defaults, ...fields };
+    for (const key of Object.keys(expected)) assert.deepEqual(config[key], expected[key]);
+    assert.equal(Object.hasOwn(config, 'weeklyQuotaSegmentsEnabled'), false);
+  };
+  expectConfig();
+  writeJson(path, legacy);
+  expectConfig();
+  assert.deepEqual(readJson(path), legacy);
+  for (const [old, expected] of [
+    [{ weeklyQuotaSegmentsEnabled: false }, { weeklyQuotaSegmentMode: 'off' }],
+    [{ weeklyQuotaSegmentsEnabled: true, weeklyQuotaSegments: 7 }, {}],
+    [{ weeklyQuotaSegments: 9 }, { weeklyQuotaSegmentMode: 'custom', weeklyQuotaSegments: 9 }],
+    [{ weeklyQuotaSegmentsEnabled: true, weeklyQuotaSegments: 5 }, { weeklyQuotaSegmentMode: 'custom', weeklyQuotaSegments: 5 }],
+    [{ weeklyQuotaSegmentsEnabled: false, weeklyQuotaSegments: 9 }, { weeklyQuotaSegmentMode: 'off', weeklyQuotaSegments: 9 }],
+    [{ weeklyQuotaSegmentsEnabled: false, weeklyQuotaSegmentMode: 'schedule' }, {}],
+    [{ weeklyQuotaSegmentMode: 'broken', weeklyQuotaSegments: 19 }, { weeklyQuotaSegments: 19 }]
+  ]) {
+    writeJson(path, { ...legacy, ...old });
+    expectConfig(expected);
+  }
+
+  for (const [value, expected] of [[-3, 2], [1, 2], [2, 2], [6.9, 6], [20, 20], [25, 20],
+    ['invalid', 7], ['12', 7], [null, 7], [true, 7], [{}, 7]]) {
+    assert.ok(setUnifiedConfig({ weeklyQuotaSegments: value }, path));
+    assert.equal(readJson(path).weeklyQuotaSegments, expected);
+  }
+  for (const invalid of [[], null, '1,2', [7], [-1], [2, '3'], [2.5], Array(2)]) {
+    assert.deepEqual(normalizeWeeklyQuotaDays(invalid), defaults.weeklyQuotaDays);
+    assert.ok(setUnifiedConfig({ weeklyQuotaDays: invalid }, path));
+    assert.deepEqual(readJson(path).weeklyQuotaDays, defaults.weeklyQuotaDays);
+  }
+  assert.deepEqual(normalizeWeeklyQuotaDays([0, 5, 1, 5, 2]), [1, 2, 5, 0]);
+  assert.ok(setUnifiedConfig({ weeklyQuotaSegmentMode: 'custom', weeklyQuotaDays: [4, 4], weeklyQuotaSegments: 14 }, path));
+  expectConfig({ weeklyQuotaSegmentMode: 'custom', weeklyQuotaDays: [4], weeklyQuotaSegments: 14 });
+  const { revision } = readJson(path);
+  assert.ok(setUnifiedConfig({ weeklyQuotaDays: [4] }, path));
+  assert.equal(readJson(path).revision, revision);
+  assert.equal(setUnifiedConfig({ weeklyQuotaSegmentMode: 'other' }, path), false);
+  assert.equal(setUnifiedConfig({ weeklyQuotaSegmentsEnabled: 'true' }, path), false);
+  assert.ok(setUnifiedConfig({ weeklyQuotaSegmentsEnabled: false }, path));
+  expectConfig({ weeklyQuotaSegmentMode: 'off', weeklyQuotaDays: [4], weeklyQuotaSegments: 14 });
+  assert.equal(Object.hasOwn(readJson(path), 'weeklyQuotaSegmentsEnabled'), false);
+  for (const value of [NaN, Infinity, -Infinity, undefined]) assert.equal(normalizeWeeklyQuotaSegments(value), 7);
+});
+
+test('weekly quota meter aligns with future selected local days for arbitrary reset dates', () => {
+  const config = { weeklyQuotaSegmentMode: 'schedule', weeklyQuotaDays: [1, 2, 3, 4, 5] };
+  const local = (day, hour) => new Date(2026, 11, day, hour);
+  const meter = (today, reset, fraction, prefs = config, id = 'gemini:weekly') => weeklyQuotaMeter({
+    id, resetTime: reset?.toISOString(), fraction
+  }, prefs, Number(today));
+  const result = (segments, futureActiveDays, expected, pace = null) => ({ segments, futureActiveDays, expected, pace });
+  const tuesday = local(15, 20);
+  assert.deepEqual(meter(local(11, 14), tuesday, 0.45), result(5, 2, 0.4, 5));
+  assert.deepEqual(meter(local(12, 14), tuesday, 0.35, config, 'claude:weekly'), result(5, 2, 0.4, -5));
+  assert.deepEqual(meter(local(12, 14), tuesday, 0.404), result(5, 2, 0.4));
+  assert.deepEqual(meter(local(12, 14), tuesday, 0.41), result(5, 2, 0.4, 1));
+  assert.deepEqual(meter(local(12, 14), tuesday, null), result(5, 2, 0.4));
+  assert.deepEqual(meter(local(15, 14), tuesday, 0), result(5, 0, 0));
+  assert.deepEqual(meter(local(11, 14), local(17, 19), 0.8), result(5, 4, 0.8));
+  assert.deepEqual(meter(local(14, 23), local(15, 6), 0), result(5, 0, 0));
+  assert.deepEqual(meter(local(14, 23), local(15, 11), 0), result(5, 0, 0));
+  assert.deepEqual(meter(local(14, 23), local(15, 12), 0.2), result(5, 1, 0.2));
+  assert.deepEqual(meter(local(15, 12), local(22, 12), 0.8), result(5, 4, 0.8));
+  assert.deepEqual(meter(local(12, 14), tuesday, 0.95, { ...config, weeklyQuotaDays: [2] }), result(1, 1, 1, -5));
+  assert.deepEqual(meter(local(15, 14), tuesday, 0.01, { ...config, weeklyQuotaDays: [2] }), result(1, 0, 0));
+  assert.deepEqual(meter(local(12, 14), tuesday, 0.7, { ...config, weeklyQuotaDays: [1, 2] }), result(2, 2, 1, -30));
+
+  const now = local(11, 14);
+  const week = 7 * 86400 * 1000;
+  for (const resetTime of [undefined, null, 'invalid', now.toISOString(), new Date(now - 1).toISOString(),
+    new Date(+now + week + 1).toISOString()]) {
+    assert.deepEqual(weeklyQuotaMeter({ id: 'gemini:weekly', fraction: 0.4, resetTime }, config, +now), result(5, null, null));
+  }
+  for (const id of ['gemini:5h', 'claude:5h']) assert.deepEqual(meter(now, tuesday, 0.4, config, id), result(0, null, null));
+  for (const segments of [2, 7, 14, 20]) {
+    assert.deepEqual(meter(now, tuesday, 0.4, { weeklyQuotaSegmentMode: 'custom', weeklyQuotaSegments: segments }),
+      result(segments, null, null));
+  }
+  assert.deepEqual(meter(now, tuesday, 0.4, { ...config, weeklyQuotaSegmentMode: 'off' }), result(0, null, null));
+});
+
+test('weekly quota day traversal survives a local midnight skipped by daylight saving', () => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { weeklyQuotaMeter } from './sidecars/gemini_chan/quota-format.mjs';
+    const local = (day, hour) => new Date(2018, 10, day, hour);
+    assert.equal(local(4, 0).getHours(), 1);
+    const meter = weeklyQuotaMeter({ id: 'gemini:weekly', fraction: 0.8, resetTime: local(5, 12).toISOString() },
+      { weeklyQuotaSegmentMode: 'schedule', weeklyQuotaDays: [6, 0, 1] }, +local(3, 19));
+    assert.equal(meter.futureActiveDays, 2);
+    assert.equal(meter.expected, 2 / 3);
+  `], { cwd: root, env: { ...process.env, TZ: 'America/Sao_Paulo' }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('weekly quota settings, weekday labels and usage copy cover all four locales', () => {
+  assert.equal(normalizeLanguage('zh-CN'), 'zh');
+  const keys = ['Weekly quota segments', 'Off', 'Weekly days', 'Custom segments', 'Segments',
+    'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  for (const [locale, [weekdays, guide, singular, ahead, over]] of Object.entries({
+    en: ['MTWTFSS', 'Today’s floor: keep 43% for 3 more days', 'Today’s floor: keep 14% for 1 more day', 'Today +5%', 'Over −5%'],
+    'zh-CN': ['一二三四五六日', '今日底线：留 43% 给后续 3 天', '今日底线：留 14% 给后续 1 天', '今日余 +5%', '超支 −5%'],
+    'zh-TW': ['一二三四五六日', '今日底線：留 43% 給後續 3 天', '今日底線：留 14% 給後續 1 天', '今日餘 +5%', '超支 −5%'],
+    ja: ['月火水木金土日', '今日の目安：残り3日分に 43% を確保', '今日の目安：残り1日分に 14% を確保', '今日の余裕 +5%', '超過 −5%']
+  })) {
+    for (const key of keys) {
+      const translated = translate(locale, key);
+      assert.ok(translated);
+      assert.equal(translated === key, locale === 'en');
+    }
+    assert.equal(keys.slice(5, 12).map(key => translate(locale, key)[0]).join(''), weekdays);
+    assert.deepEqual(quotaMeterCopy({ expected: 3 / 7, futureActiveDays: 3, pace: 5 }, locale), { guide, status: ahead });
+    assert.deepEqual(quotaMeterCopy({ expected: 3 / 7, futureActiveDays: 3, pace: -5 }, locale), { guide, status: over });
+    assert.deepEqual(quotaMeterCopy({ expected: 1 / 7, futureActiveDays: 1, pace: null }, locale), { guide: singular, status: '' });
+    for (const expected of [null, 0]) {
+      assert.deepEqual(quotaMeterCopy({ expected, pace: null }, locale), { guide: '', status: '' });
+    }
+  }
 });
 
 test('sidecar cards and desktop rings sync independently in both directions', t => {
@@ -2854,6 +2991,10 @@ test('sidecar cards and desktop rings sync independently in both directions', t 
     assert.equal(state().settings.showBubble, false);
     assert.equal(setting({ key: 'showSidecarContextCard', value: false }).showContext, false);
     assert.equal(setting({ key: 'showSidecarQuotaCard', value: false }).settings.showQuota, false);
+    assert.deepEqual(setting({ key: 'weeklyQuotaDays', value: [0, 1, 1] }).display.weeklyQuotaDays, [1, 0]);
+    assert.equal(setting({ key: 'weeklyQuotaSegmentMode', value: 'custom' }).display.weeklyQuotaSegmentMode, 'custom');
+    assert.equal(setting({ key: 'weeklyQuotaSegments', value: 15 }).display.weeklyQuotaSegments, 15);
+    assert.equal(setting({ key: 'weeklyQuotaSegmentMode', value: 'invalid' }).status, 400);
     assert.equal(state().display.showContextRing, true);
     assert.equal(state().display.showQuotaRing, true);
     assert.deepEqual(readJson(unifiedConfigPath), state().display);
@@ -3985,7 +4126,7 @@ test('sidebar renders desktop control and update preferences and wires their act
       textContent: '',
       title: '',
       dataset: {},
-      style: { setProperty() {} },
+      style: { setProperty(name, value) { this[name] = value; } },
       children: [],
       classList: {
         toggle(name, force) {
@@ -3998,7 +4139,7 @@ test('sidebar renders desktop control and update preferences and wires their act
       },
       addEventListener(name, callback) { events.set(name, callback); },
       removeEventListener(name) { events.delete(name); },
-      dispatch(name) { return events.get(name)?.(); },
+      dispatch(name, event) { return events.get(name)?.(event); },
       click() { return events.get('click')?.(); },
       focus() {},
       select() {},
@@ -4006,7 +4147,10 @@ test('sidebar renders desktop control and update preferences and wires their act
       setAttribute(name, value) { attrs.set(name, String(value)); },
       getAttribute(name) { return attrs.get(name) ?? null; },
       removeAttribute(name) { attrs.delete(name); },
-      toggleAttribute() {},
+      toggleAttribute(name, force) {
+        if (force) attrs.set(name, '');
+        else attrs.delete(name);
+      },
       pause() {},
       async play() {},
       remove() {
@@ -4058,9 +4202,18 @@ test('sidebar renders desktop control and update preferences and wires their act
     const fill = node('span');
     fill.className = 'fill';
     track.append(fill);
-    const reset = node('span');
-    reset.className = 'reset';
-    button.append(top, track, reset);
+    const meter = node('span');
+    const guide = node('span');
+    guide.className = 'quota-guide';
+    meter.append(track, guide);
+    const meta = node('span');
+    meta.className = 'quota-meta';
+    for (const className of ['reset', 'quota-pace']) {
+      const span = node('span');
+      span.className = className;
+      meta.append(span);
+    }
+    button.append(top, meter, meta);
     return { content: { firstElementChild: button } };
   }
 
@@ -4073,6 +4226,12 @@ test('sidebar renders desktop control and update preferences and wires their act
     if (!dom.has(id)) dom.set(id, node());
     return dom.get(id);
   };
+  const dayButtons = Array.from(html.matchAll(/data-day="(\d)" data-short="(\w+)"/g), ([, day, short]) => {
+    const button = node('button');
+    button.dataset = { day, short };
+    return button;
+  });
+  get('pref-weeklyQuotaDays').append(...dayButtons);
   const panel = { offsetParent: {}, getBoundingClientRect: () => ({ width: 320, height: 600 }) };
   const visibility = new EventTarget();
   const document = {
@@ -4099,6 +4258,8 @@ test('sidebar renders desktop control and update preferences and wires their act
     version: '1.0.4', releaseUrl: releaseFixture('v1.0.4').html_url,
     command: 'agy plugin install https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet'
   };
+  const meterNow = +new Date(2026, 11, 9, 12);
+  const resetTime = new Date(2026, 11, 15, 20).toISOString();
   const snapshot = {
     state: 'idle',
     availableSkins: [{ id: 'default', name: 'Default' }, { id: 'pajamas', name: 'Star Pajamas' }],
@@ -4112,6 +4273,7 @@ test('sidebar renders desktop control and update preferences and wires their act
       showPet: true, showQuotaRing: true, showContextRing: true, alwaysOnTop: true,
       showSidecarDesktopControls: true, showSidecarContextCard: true, showSidecarQuotaCard: true, checkUpdates: true,
       showBubble: true, quietBubbles: true, sfxEnabled: false,
+      weeklyQuotaSegmentMode: 'schedule', weeklyQuotaDays: [1, 2, 3, 4, 5, 6, 0], weeklyQuotaSegments: 7,
       side: 'left', scale: 1, skin: 'auto', contextRingMode: 'percent', quotaSelection: 'gemini:5h', language: 'en'
     },
     desktopPet: { active: false, hint: 'Could not start the desktop pet. Try again.', setupCommand: 'node setup-desktop.mjs' },
@@ -4151,6 +4313,9 @@ test('sidebar renders desktop control and update preferences and wires their act
       updateRequests.push(JSON.parse(options.body));
       snapshot.update = null;
     }
+    for (const row of snapshot.quota.groups[0].rows) {
+      row.meter = weeklyQuotaMeter({ ...row, resetTime }, snapshot.display, meterNow);
+    }
     return Response.json(snapshot);
   };
 
@@ -4159,6 +4324,7 @@ test('sidebar renders desktop control and update preferences and wires their act
     createLruCache,
     actionLabel, contextTooltip, normalizeLanguage, t: translate, createQuotePicker, createSoundPlayer, createQuoteThrottle,
     contextReadouts, contextTokenCount, renderContextBreakdown,
+    normalizeWeeklyQuotaDays, normalizeWeeklyQuotaSegments, quotaMeterCopy, renderQuotaMeter,
     document, window: { fetch, sidecar: {}, addEventListener() {} }, performance,
     navigator: { clipboard: { async writeText(value) {
       if (!clipboardWorks) throw new Error('Clipboard unavailable');
@@ -4256,6 +4422,92 @@ test('sidebar renders desktop control and update preferences and wires their act
     edge.dispatch('change');
     await flush();
     assert.deepEqual(presentations.at(-1), { key: 'edgeInset', value: 48 });
+  });
+
+  await t.test('weekly settings preserve number drafts, sync weekdays and never clear the last day', async () => {
+    const input = get('pref-weeklyQuotaSegments');
+    const mode = get('pref-weeklyQuotaSegmentMode');
+    const days = get('pref-weeklyQuotaDays');
+    const countRow = get('weekly-segment-count');
+    const [weekly, short] = get('pools').children[0].children.slice(1);
+    const guide = weekly.querySelector('.quota-guide');
+    const pace = weekly.querySelector('.quota-pace');
+    const track = weekly.querySelector('.track');
+    assert.deepEqual(dayButtons.map(button => Number(button.dataset.day)), [1, 2, 3, 4, 5, 6, 0]);
+    assert.equal(dayButtons.map(button => button.textContent).join(''), 'MTWTFSS');
+    assert.equal(days.hidden, false);
+    assert.equal(countRow.hidden, true);
+    assert.equal(guide.title, 'Today’s floor: keep 86% for 6 more days');
+    assert.equal(guide.hidden, false);
+    assert.equal(guide.style['--quota-expected'], 6 / 7 * 100 + '%');
+    assert.equal(pace.hidden, false);
+    assert.equal(pace.textContent, 'Today +4%');
+    assert.equal(track.getAttribute('data-segmented'), '');
+    assert.equal(track.style['--quota-gap-half'], '1px');
+    assert.equal(short.querySelector('.track').getAttribute('data-segmented'), null);
+
+    for (const button of dayButtons.slice(1)) button.click();
+    assert.equal(dayButtons[0].getAttribute('aria-disabled'), 'true');
+    dayButtons[0].click();
+    await flush();
+    assert.deepEqual(presentations.at(-1), { key: 'weeklyQuotaDays', value: [1] });
+    assert.deepEqual(snapshot.display.weeklyQuotaDays, [1]);
+    assert.equal(track.getAttribute('data-segmented'), null);
+    assert.equal(guide.hidden, true);
+    assert.equal(pace.textContent, 'Over −10%');
+    dayButtons[6].click();
+    await flush();
+    assert.deepEqual(presentations.at(-1), { key: 'weeklyQuotaDays', value: [1, 0] });
+
+    mode.value = 'custom';
+    mode.dispatch('change');
+    assert.equal(days.hidden, true);
+    assert.equal(countRow.hidden, false);
+    await flush();
+    assert.equal(input.value, '7');
+    assert.equal(guide.hidden, true);
+    input.value = '21.1';
+    input.valueAsNumber = 21.1;
+    input.dispatch('input');
+    get('pref-showDockIcon').dispatch('change');
+    await flush();
+    assert.equal(input.value, '21.1');
+    const count = presentations.length;
+    input.dispatch('change');
+    input.dispatch('blur');
+    await flush();
+    assert.equal(presentations.length, count + 1);
+    assert.deepEqual(presentations.at(-1), { key: 'weeklyQuotaSegments', value: 20 });
+    assert.equal(input.value, '20');
+    assert.equal(track.style['--quota-gap-half'], '0.5px');
+    assert.equal(weekly.querySelector('.fill').style.width, '90%');
+    assert.equal(guide.hidden, true);
+    assert.equal(pace.hidden, true);
+
+    input.value = '';
+    input.valueAsNumber = NaN;
+    input.dispatch('input');
+    let prevented = false;
+    input.dispatch('keydown', { key: 'Enter', preventDefault() { prevented = true; } });
+    await flush();
+    assert.equal(prevented, true);
+    assert.deepEqual(presentations.at(-1), { key: 'weeklyQuotaSegments', value: 7 });
+    assert.equal(guide.hidden, true);
+    mode.value = 'off';
+    mode.dispatch('change');
+    assert.equal(countRow.hidden, true);
+    await flush();
+    assert.equal(track.getAttribute('data-segmented'), null);
+    assert.equal(guide.hidden, true);
+    assert.equal(pace.hidden, true);
+    mode.value = 'schedule';
+    mode.dispatch('change');
+    await flush();
+    assert.equal(days.hidden, false);
+    assert.equal(countRow.hidden, true);
+    assert.equal(track.getAttribute('data-segmented'), '');
+    assert.equal(guide.hidden, true);
+    assert.equal(pace.hidden, false);
   });
 
   await t.test('update banner, actions, and manual status render in four languages', async () => {
@@ -4450,12 +4702,14 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     assert.equal(state().display.checkUpdates, false);
     assert.equal(state().update, null);
     assert.equal(setting({ key: 'checkUpdates', value: 'true' }).status, 400);
+    const [major, minor, patch] = readJson('./plugin.json').version.split('.').map(Number);
+    const nextVersion = [major, minor, patch + 1].join('.');
     globalThis.mockRelease = {
-      tag_name: 'v1.2.1',
-      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v1.2.1',
+      tag_name: 'v' + nextVersion,
+      html_url: 'https://github.com/OrangeOrcaDraws/gemini-chan-antigravity-pet/releases/tag/v' + nextVersion,
       draft: false, prerelease: false
     };
-    assert.deepEqual(await (await check()).json(), { status: 'available', version: '1.2.1' });
+    assert.deepEqual(await (await check()).json(), { status: 'available', version: nextVersion });
     assert.equal(state().update, null);
     assert.equal(releaseRequests.length, 1);
     const [{ url, options }] = releaseRequests;
@@ -4468,11 +4722,11 @@ test('sidecar update routes keep checks anonymous, respect the persisted switch,
     const enabled = setting({ key: 'checkUpdates', value: true });
     assert.equal(readJson(configPath).checkUpdates, true);
     assert.deepEqual(enabled.update, {
-      version: '1.2.1', releaseUrl: mockRelease.html_url,
+      version: nextVersion, releaseUrl: mockRelease.html_url,
       command: 'git pull; if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install.ps1 }'
     });
     assert.equal(releaseRequests.length, 1);
-    assert.equal(dismiss({ version: '1.2.1' }).update, null);
+    assert.equal(dismiss({ version: nextVersion }).update, null);
     assert.equal(state().update, null);
     globalThis.releaseStatus = 302;
     assert.deepEqual(await (await check()).json(), { status: 'failed' });
@@ -5310,6 +5564,102 @@ test('hidden overlays slow feather polling, apply external config and send fresh
   `);
 });
 
+test('desktop quota overlay receives weekly readings and follows external segment settings', t => {
+  runDesktopMain(t, { showQuotaRing: true }, `
+    const initial = quota.invoke('init');
+    assert.equal(initial.weeklyQuotaSegmentMode, 'schedule');
+    assert.deepEqual(initial.weeklyQuotaDays, [1, 2, 3, 4, 5, 6, 0]);
+    assert.equal(initial.quotaSelection, 'gemini:5h');
+    assert.equal(initial.quotaResetTime, resetTime);
+    assert.equal(initial.weeklyQuotaSegments, 7);
+    assert.deepEqual(initial.quotaRows.map(row => [row.id, row.fraction, row.resetTime]), [
+      ['gemini:weekly', 0.832, resetTime],
+      ['gemini:5h', 0.37, resetTime]
+    ]);
+    assert.ok(setUnifiedConfig({ weeklyQuotaSegments: 14, weeklyQuotaSegmentMode: 'custom', quotaSelection: 'gemini:weekly' }));
+    await eventually(() => quota.messages.get('pet:update')?.weeklyQuotaSegments === 14);
+    assert.equal(quota.messages.get('pet:update').weeklyQuotaSegmentMode, 'custom');
+    assert.equal(quota.messages.get('pet:update').quotaSelection, 'gemini:weekly');
+    assert.ok(setUnifiedConfig({ weeklyQuotaDays: [3, 1, 3], weeklyQuotaSegmentMode: 'schedule' }));
+    await eventually(() => quota.messages.get('pet:update')?.weeklyQuotaSegmentMode === 'schedule');
+    assert.deepEqual(quota.messages.get('pet:update').weeklyQuotaDays, [1, 3]);
+    assert.ok(setUnifiedConfig({ weeklyQuotaSegmentMode: 'off' }));
+    await eventually(() => quota.messages.get('pet:update')?.weeklyQuotaSegmentMode === 'off');
+  `, {}, `
+    const now = Date.now();
+    const resetTime = new Date(now + 3 * 86400 * 1000).toISOString();
+    const { dirname, join } = await import('node:path');
+    writeJson(join(dirname(unifiedConfigPath), 'quota-snapshot.json'), {
+      quota: {
+        available: true, windows: {
+          geminiWeekly: { fraction: 0.832, resetTime },
+          gemini5h: { fraction: 0.37, resetTime }
+        }
+      },
+      updatedAt: now, quotaUpdatedAt: now
+    });
+  `);
+});
+
+test('desktop quota SVG masks both arcs and places the guide on the matching radial cut', () => {
+  const html = readFileSync(join(root, 'desktop/index.html'), 'utf8');
+  const ring = html.slice(html.indexOf('id="quota-ring"'), html.indexOf('id="context-ring"'));
+  assert.match(ring, /<mask id="quota-ring-mask" maskUnits="userSpaceOnUse"/);
+  assert.match(ring, /<g class="quota-ring-arcs">\s*<circle class="quota-track"[^>]*><\/circle>\s*<circle class="quota-progress"/);
+  assert.match(ring, /<line class="quota-ring-guide"[^>]* hidden>/);
+  const element = () => ({
+    attrs: new Map(),
+    querySelector: () => ({}),
+    setAttribute(key, value) { this.attrs.set(key, String(value)); },
+    removeAttribute(key) { this.attrs.delete(key); },
+    toggleAttribute(key, value) { if (value) this.setAttribute(key, ''); else this.removeAttribute(key); }
+  });
+  const quotaRingArcs = element(), quotaRingCuts = element(), quotaRingGuide = element();
+  const source = readFileSync(join(root, 'desktop/renderer.js'), 'utf8');
+  const renderRing = source.slice(source.indexOf('function renderQuotaRing('), source.indexOf('function renderContextRing('));
+  const now = +new Date(2026, 11, 9, 12);
+  const state = {
+    language: 'en', quotaSelection: 'gemini:weekly', quotaResetTime: new Date(2026, 11, 14, 20).toISOString(),
+    weeklyQuotaSegmentMode: 'schedule', weeklyQuotaDays: [1, 2, 3, 4, 5]
+  };
+  const render = runInNewContext(`let quotaRingSegments; ${renderRing}; renderQuotaRing`, {
+    state, quotaRingArcs, quotaRingCuts, quotaRingGuide, quotaValue: {}, quotaLabel: {},
+    quotaRing: element(), quotaProgress: element(), formatPercent, quotaMeterCopy,
+    label: (key, values) => translate('en', key, values), quotaName: (_lang, name) => name,
+    weeklyQuotaMeter: (pool, config) => weeklyQuotaMeter(pool, config, now)
+  });
+  render(true, 0.75, 'Gemini Weekly');
+  assert.equal(quotaRingArcs.attrs.get('mask'), 'url(#quota-ring-mask)');
+  assert.match(quotaRingCuts.attrs.get('d'), /^M20 6 L20 1/);
+  assert.equal(quotaRingCuts.attrs.get('d').match(/M/g).length, 5);
+  assert.equal(quotaRingCuts.attrs.get('stroke-width'), '1.35');
+  assert.equal(quotaRingGuide.attrs.has('hidden'), false);
+  assert.equal(quotaRingGuide.attrs.get('transform'), 'rotate(216 20 20)');
+
+  state.quotaResetTime = new Date(2026, 11, 9, 19).toISOString();
+  render(true, 0.2);
+  assert.equal(quotaRingGuide.attrs.has('hidden'), true);
+  assert.equal(quotaRingArcs.attrs.has('mask'), true);
+  state.weeklyQuotaDays = [3];
+  render(true, 0.2);
+  assert.equal(quotaRingArcs.attrs.has('mask'), false);
+  state.weeklyQuotaSegmentMode = 'custom';
+  state.weeklyQuotaSegments = 20;
+  render(true, 0.2);
+  assert.equal(quotaRingCuts.attrs.get('d').match(/M/g).length, 20);
+  assert.equal(quotaRingCuts.attrs.get('stroke-width'), '.75');
+  assert.equal(quotaRingGuide.attrs.has('hidden'), true);
+  state.quotaSelection = 'claude:5h';
+  render(true, 0.2);
+  assert.equal(quotaRingArcs.attrs.has('mask'), false);
+  assert.equal(quotaRingGuide.attrs.has('hidden'), true);
+  state.quotaSelection = 'claude:weekly';
+  state.weeklyQuotaSegmentMode = 'off';
+  render(true, 0.2);
+  assert.equal(quotaRingArcs.attrs.has('mask'), false);
+  assert.equal(quotaRingGuide.attrs.has('hidden'), true);
+});
+
 test('desktop renderer idles on WebM, keeps one rAF through landing and resyncs on restore', async () => {
   const pending = new Map();
   const handlers = new Map();
@@ -5736,7 +6086,7 @@ test('sidecar image cache retries failures and revokes evicted URLs; video cache
       } },
       document: {
         querySelector() {},
-        getElementById: () => ({ querySelector: () => ({ cloneNode() {} }), addEventListener() {} }),
+        getElementById: () => ({ children: [], querySelector: () => ({ cloneNode() {} }), addEventListener() {} }),
         addEventListener() {}
       },
       setTimeout, clearTimeout, performance,

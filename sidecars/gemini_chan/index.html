@@ -109,8 +109,13 @@
             <span class="pool-ring" aria-hidden="true">Ring</span>
             <span class="pool-value"></span>
           </span>
-          <span class="track" aria-hidden="true"><span class="fill"></span></span>
-          <span class="reset" hidden></span>
+          <span class="quota-meter" aria-hidden="true">
+            <span class="track"><span class="fill"></span></span>
+            <span class="quota-guide" hidden></span>
+          </span>
+          <span class="quota-meta" hidden>
+            <span class="reset"></span><span class="quota-pace" hidden></span>
+          </span>
         </button>
       </template>
     </section>
@@ -210,6 +215,25 @@
       </div>
     </fieldset>
     <fieldset><legend data-text="General">General</legend>
+      <label><span data-text="Weekly quota segments">Weekly quota segments</span>
+        <select id="pref-weeklyQuotaSegmentMode">
+          <option value="off" data-text="Off">Off</option>
+          <option value="schedule" data-text="Weekly days" selected>Weekly days</option>
+          <option value="custom" data-text="Custom segments">Custom segments</option>
+        </select>
+      </label>
+      <div class="weekly-days" id="pref-weeklyQuotaDays" role="group" aria-label="Weekly days" data-label="Weekly days">
+        <button type="button" data-day="1" data-short="Mon" data-label="Monday" data-title="Monday" aria-label="Monday" aria-pressed="true">M</button>
+        <button type="button" data-day="2" data-short="Tue" data-label="Tuesday" data-title="Tuesday" aria-label="Tuesday" aria-pressed="true">T</button>
+        <button type="button" data-day="3" data-short="Wed" data-label="Wednesday" data-title="Wednesday" aria-label="Wednesday" aria-pressed="true">W</button>
+        <button type="button" data-day="4" data-short="Thu" data-label="Thursday" data-title="Thursday" aria-label="Thursday" aria-pressed="true">T</button>
+        <button type="button" data-day="5" data-short="Fri" data-label="Friday" data-title="Friday" aria-label="Friday" aria-pressed="true">F</button>
+        <button type="button" data-day="6" data-short="Sat" data-label="Saturday" data-title="Saturday" aria-label="Saturday" aria-pressed="true">S</button>
+        <button type="button" data-day="0" data-short="Sun" data-label="Sunday" data-title="Sunday" aria-label="Sunday" aria-pressed="true">S</button>
+      </div>
+      <label id="weekly-segment-count" hidden><span data-text="Segments">Segments</span>
+        <input type="number" id="pref-weeklyQuotaSegments" min="2" max="20" step="1" value="7">
+      </label>
       <label><span data-text="Outfit">Outfit</span>
         <select id="pref-skin">
           <option value="auto" data-text="Auto · Follow Routine">Auto · Follow Routine</option>

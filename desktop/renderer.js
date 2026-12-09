@@ -8,7 +8,7 @@ import { characterHitRegions, ringRadius, ringReportPlacement } from './layout.m
 import { bubbleRemaining, createQuoteThrottle } from './quote-throttle.mjs';
 import { contextTooltip, quotaName, t } from '../sidecars/gemini_chan/i18n.mjs';
 import { createSoundPlayer } from '../sidecars/gemini_chan/sfx.mjs';
-import { formatPercent } from '../sidecars/gemini_chan/quota-format.mjs';
+import { formatCountdown, formatPercent, quotaMeterCopy, renderQuotaMeter, weeklyQuotaMeter } from '../sidecars/gemini_chan/quota-format.mjs';
 
 const api = window.pet;
 const character = document.getElementById('character');
@@ -42,6 +42,9 @@ const contextReportBuckets = document.getElementById('context-report-buckets');
 const contextReportEfficiency = document.getElementById('context-report-efficiency');
 const quotaRing = document.getElementById('quota-ring');
 const quotaProgress = quotaRing.querySelector('.quota-progress');
+const quotaRingArcs = quotaRing.querySelector('.quota-ring-arcs');
+const quotaRingCuts = quotaRing.querySelector('.quota-ring-cuts');
+const quotaRingGuide = quotaRing.querySelector('.quota-ring-guide');
 const quotaValue = quotaRing.querySelector('.quota-value');
 const quotaLabel = quotaRing.querySelector('.quota-label');
 const contextRing = document.getElementById('context-ring');
@@ -74,6 +77,8 @@ let state;
 let role;
 let ringCenter;
 let reportContent;
+let quotaReportMeters = [];
+let quotaRingSegments;
 let activeQuote;
 const rings = { quota: quotaRing, context: contextRing };
 const hitShapes = new Map([
@@ -139,10 +144,31 @@ function renderQuotaRing(visible, fraction, name) {
   quotaProgress.toggleAttribute('hidden', !available || fraction === 0);
   quotaProgress.setAttribute('stroke-dasharray', `${(fraction ?? 0) * 100} 100`);
   quotaRing.toggleAttribute('data-low', available && fraction < 0.25);
+  const meter = weeklyQuotaMeter({ id: state.quotaSelection, resetTime: state.quotaResetTime, fraction }, state);
+  const { segments, expected } = meter;
+  if (quotaRingSegments !== segments) {
+    quotaRingSegments = segments;
+    if (segments >= 2) {
+      const cuts = Array.from({ length: segments }, (_, index) => {
+        const angle = index * 2 * Math.PI / segments;
+        const point = radius => `${20 + radius * Math.sin(angle)} ${20 - radius * Math.cos(angle)}`;
+        return `M${point(14)} L${point(19)}`;
+      });
+      quotaRingCuts.setAttribute('d', cuts.join(' '));
+      quotaRingCuts.setAttribute('stroke-width', segments <= 10 ? '1.35' : '.75');
+      quotaRingArcs.setAttribute('mask', 'url(#quota-ring-mask)');
+    } else {
+      quotaRingArcs.removeAttribute('mask');
+    }
+  }
+  const showGuide = segments >= 2 && expected > 0 && expected < 1;
+  quotaRingGuide.toggleAttribute('hidden', !showGuide);
+  if (showGuide) quotaRingGuide.setAttribute('transform', `rotate(${expected * 360} 20 20)`);
   const description = `${quotaLabel.textContent} · ${available
     ? label('{percent} remaining', { percent }) : label('Quota unavailable')}`;
-  quotaRing.title = description;
-  quotaRing.setAttribute('aria-label', description + ' · ' + label('Show model quotas'));
+  const { guide } = quotaMeterCopy(meter, state.language);
+  quotaRing.title = [description, guide].filter(Boolean).join(' · ');
+  quotaRing.setAttribute('aria-label', quotaRing.title + ' · ' + label('Show model quotas'));
 }
 
 function renderContextRing(visible, context, mode) {
@@ -345,6 +371,15 @@ function positionRing(center) {
   measureHitRegions();
 }
 
+function updateQuotaReportMeters() {
+  const now = Date.now();
+  for (const [pool, node] of quotaReportMeters) {
+    const meter = weeklyQuotaMeter(pool, state, now);
+    renderQuotaMeter(node, pool.fraction, meter, quotaMeterCopy(meter, state.language),
+      formatCountdown(pool.resetTime, now, state.language));
+  }
+}
+
 function renderReport(kind) {
   const reportWasHidden = report.hidden;
   if (kind && reportWasHidden) api.openReport();
@@ -369,18 +404,27 @@ function renderReport(kind) {
       ].join(' · ');
     }
   } else if (kind === 'quota') {
-    const lines = state.quotaRows?.flatMap(([name, percentage]) => [quotaName(state.language, name), percentage]);
-    const key = JSON.stringify([kind, state.language, lines]);
+    const rows = state.quotaRows ?? [];
+    const key = JSON.stringify([kind, state.language, rows]);
     if (key !== reportContent) {
       reportContent = key;
       reportTitle.textContent = label('Model Quotas');
-      const cells = (lines?.length ? lines : [label('Quota unavailable')]).map(value => {
-        const cell = document.createElement('span');
-        cell.textContent = value;
-        return cell;
+      quotaReportMeters = [];
+      const cards = rows.map(pool => {
+        const meter = document.getElementById('quota-report-meter').content.firstElementChild.cloneNode(true);
+        meter.querySelector('.quota-report-name').textContent = quotaName(state.language, pool.name);
+        meter.querySelector('.quota-report-value').textContent = pool.percentage;
+        quotaReportMeters.push([pool, meter]);
+        return meter;
       });
-      quotaReportRows.replaceChildren(...cells);
+      if (!cards.length) {
+        const unavailable = document.createElement('span');
+        unavailable.textContent = label('Quota unavailable');
+        cards.push(unavailable);
+      }
+      quotaReportRows.replaceChildren(...cards);
     }
+    updateQuotaReportMeters();
     if (reportWasHidden || !wasQuota) api.reportQuota();
   }
   positionReport();
@@ -670,6 +714,14 @@ async function init() {
   api.onCursor(playToy.movePointer);
   api.onMeasure(measureHitRegions);
   render(initial);
+  if (role === 'quota') setInterval(() => {
+    if (quotaRing.hidden || document.hidden) return;
+    renderQuotaRing(state.showQuotaRing, state.quotaFraction, state.quotaLabel);
+    if (!report.hidden) {
+      updateQuotaReportMeters();
+      positionReport();
+    }
+  }, 15_000);
   offerQuote(initial.quote);
   api.ready();
 }

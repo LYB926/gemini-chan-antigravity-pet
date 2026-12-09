@@ -1,6 +1,7 @@
 export const languages = { en: 'English', zh: '简体中文', 'zh-TW': '繁體中文', ja: '日本語' };
 
 export function normalizeLanguage(value) {
+  if (value === 'zh-CN') return 'zh';
   return Object.hasOwn(languages, value) ? value : 'en';
 }
 
@@ -91,6 +92,29 @@ const copy = {
   'Claude and GPT models': ['Claude 和 GPT 模型', 'Claude と GPT のモデル', 'Claude 與 GPT 模型'],
   'Reset due': ['等待重置', 'リセット待ち', '等待重設'],
   'Resets in {time}': ['{time}后重置', 'あと {time} でリセット', '{time}後重設'],
+  'Weekly quota segments': ['周额度分段', '週間利用枠を分割', '週額度分段'],
+  'Off': ['关闭', 'オフ', '關閉'],
+  'Weekly days': ['按每周使用日', '毎週の利用曜日', '按每週使用日'],
+  'Custom segments': ['自定义格数', '分割数を指定', '自訂格數'],
+  'Mon': ['一', '月', '一'],
+  'Monday': ['星期一', '月曜日', '星期一'],
+  'Tue': ['二', '火', '二'],
+  'Tuesday': ['星期二', '火曜日', '星期二'],
+  'Wed': ['三', '水', '三'],
+  'Wednesday': ['星期三', '水曜日', '星期三'],
+  'Thu': ['四', '木', '四'],
+  'Thursday': ['星期四', '木曜日', '星期四'],
+  'Fri': ['五', '金', '五'],
+  'Friday': ['星期五', '金曜日', '星期五'],
+  'Sat': ['六', '土', '六'],
+  'Saturday': ['星期六', '土曜日', '星期六'],
+  'Sun': ['日', '日', '日'],
+  'Sunday': ['星期日', '日曜日', '星期日'],
+  'Segments': ['分段数', '分割数', '分段數'],
+  'Today’s floor: keep {percent} for 1 more day': ['今日底线：留 {percent} 给后续 1 天', '今日の目安：残り1日分に {percent} を確保', '今日底線：留 {percent} 給後續 1 天'],
+  'Today’s floor: keep {percent} for {days} more days': ['今日底线：留 {percent} 给后续 {days} 天', '今日の目安：残り{days}日分に {percent} を確保', '今日底線：留 {percent} 給後續 {days} 天'],
+  'Today +{percent}%': ['今日余 +{percent}%', '今日の余裕 +{percent}%', '今日餘 +{percent}%'],
+  'Over −{percent}%': ['超支 −{percent}%', '超過 −{percent}%', '超支 −{percent}%'],
   'Ring': ['圆盘', 'メーター', '圓盤'],
   '{percent} remaining': ['剩余 {percent}', '残り {percent}', '剩餘 {percent}'],
   'Show model quotas': ['展开模型额度', 'モデルの利用枠を表示', '展開模型額度'],
@@ -174,7 +198,7 @@ const actionCopy = {
 };
 
 function entryFor(entries, language) {
-  return entries?.[['zh', 'ja', 'zh-TW'].indexOf(language)];
+  return entries?.[['zh', 'ja', 'zh-TW'].indexOf(language === 'zh-CN' ? 'zh' : language)];
 }
 
 export function t(language, key, values = {}) {
