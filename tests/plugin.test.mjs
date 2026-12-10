@@ -4968,6 +4968,80 @@ test('X11 input shape client parses display and Xauthority and encodes SHAPE Sha
   assert.deepEqual(ignored, [true, false, true]);
 });
 
+test('X11 input shape subscribes to ShapeNotify and coalesces ShapeInput restoration when Chromium resets window regions', async () => {
+  const writes = [];
+  const socket = new EventEmitter();
+  socket.write = data => {
+    writes.push(Buffer.from(data));
+    if (writes.length === 1) {
+      const header = Buffer.alloc(8);
+      header[0] = 1;
+      header.writeUInt16LE(5, 6);
+      const body = Buffer.alloc(20);
+      body.writeUInt16LE(1024, 18);
+      socket.emit('data', Buffer.concat([header, body]));
+    } else if (writes.length === 2) {
+      const reply = Buffer.alloc(32);
+      reply[0] = 1;
+      reply[8] = 1;   // SHAPE present
+      reply[9] = 129; // major opcode
+      reply[10] = 64; // shapeEventBase
+      socket.emit('data', reply);
+    }
+  };
+  socket.destroy = () => socket.emit('close');
+
+  const client = await connectX11InputShape({
+    env: { DISPLAY: ':0' },
+    restoreDelayMs: 20,
+    connect() {
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    }
+  });
+  assert.ok(client);
+  const ringXid = 0x2000005;
+  assert.equal(client.setRectangles(ringXid, [{ x: 108, y: 139, width: 39, height: 39 }]), true);
+
+  assert.ok(writes.some(buf => buf[0] === 129 && buf[1] === 6 && buf.readUInt32LE(4) === ringXid && buf[8] === 1),
+    'subscribes to X11 ShapeNotify events on the window');
+  const rectWrites = () => writes.filter(buf => buf[0] === 129 && buf[1] === 1).length;
+  assert.equal(rectWrites(), 1);
+
+  const makeShapeNotify = ({ xid, shaped, width = 255, height = 318, kind = 2 }) => {
+    const ev = Buffer.alloc(32);
+    ev[0] = 64;
+    ev[1] = kind;
+    ev.writeUInt32LE(xid, 4);
+    ev.writeUInt16LE(width, 12);
+    ev.writeUInt16LE(height, 14);
+    ev[20] = shaped;
+    return ev;
+  };
+  for (let i = 0; i < 30; i++) socket.emit('data', makeShapeNotify({ xid: ringXid, shaped: 0 }));
+  assert.equal(rectWrites(), 1, 'debounces ShapeNotify burst instead of ping-ponging synchronously');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(rectWrites(), 2, 'coalesces burst into a single trailing ShapeInput restore');
+
+  client.setPaused(true);
+  for (let i = 0; i < 10; i++) socket.emit('data', makeShapeNotify({ xid: ringXid, shaped: 0 }));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(rectWrites(), 2, 'suppresses ShapeInput writes while paused');
+  client.setPaused(false);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(rectWrites(), 3, 'flushes deferred ShapeInput restore once after unpausing');
+
+  socket.emit('data', makeShapeNotify({ xid: ringXid, shaped: 1, width: 39, height: 39 }));
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(rectWrites(), 3);
+
+  assert.equal(client.setRectangles(ringXid, null), true);
+  socket.emit('data', makeShapeNotify({ xid: ringXid, shaped: 0 }));
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(rectWrites(), 3);
+  client.close();
+});
+
 test('showDockIcon hides macOS Dock by default, validates booleans, and wires Dock/Taskbar toggles', t => {
   const directory = mkdtempSync(join(tmpdir(), 'gemini-dock-toggle-'));
   t.after(() => rmSync(directory, { recursive: true }));
