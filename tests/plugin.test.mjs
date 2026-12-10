@@ -5464,7 +5464,12 @@ function runDesktopMain(t, config, scenario, firstLoads = {}, beforeImport = '')
   const electronUrl = 'data:text/javascript,' + encodeURIComponent(electron);
   const shapeUrl = 'data:text/javascript,' + encodeURIComponent(`
     export async function connectX11InputShape() {
-      return { available: true, setRectangles: () => true, close() {} };
+      return {
+        available: true,
+        setRectangles: () => true,
+        setPaused(paused) { globalThis.shapePaused = paused; },
+        close() {}
+      };
     }
   `);
   const loader = `
@@ -5786,6 +5791,48 @@ test('drag IPC keeps the gesture latched after an out-and-back move and ignores 
     assert.equal(quota.invoke('drag-end', { x: 651, y: 407 }), true);
     assert.deepEqual(readUnifiedConfig().quotaRingPosition, { x: 651, y: 407 });
   `);
+});
+
+test('Linux X11 drag uses host cursor without coordinate feedback, throttles moves, keeps constant bounds, and locks side mid-drag', t => {
+  runDesktopMain(t, { side: 'left', scale: 0.6, characterPosition: { x: 600, y: 300 } }, `
+    assert.equal(cat.invoke('init').hostDragCursor, true);
+    assert.equal(cat.messages.get('pet:update').side, 'left');
+
+    let setBoundsCalls = 0;
+    const seenSizes = new Set();
+    const origSetBounds = cat.setBounds.bind(cat);
+    cat.setPosition = () => { throw new Error('must not call setPosition on X11 fractional scaling'); };
+    cat.setBounds = bounds => {
+      setBoundsCalls++;
+      seenSizes.add(bounds.width + 'x' + bounds.height);
+      origSetBounds({ x: cat.bounds?.x ?? bounds.x, y: cat.bounds?.y ?? bounds.y, width: bounds.width + 1, height: bounds.height + 1 });
+    };
+
+    screen.point = { x: 600, y: 300 };
+    cat.send('drag-start', { x: 600, y: 300 });
+
+    for (let i = 1; i <= 20; i++) {
+      screen.point = { x: 600 - Math.round(560 * i / 20), y: 300 };
+      cat.send('drag-move');
+    }
+    assert.equal(globalThis.shapePaused, true, 'pauses ShapeNotify auto-restore during active drag');
+    assert.ok(setBoundsCalls <= 2, 'coalesces rapid drag-move burst within frame interval');
+    assert.deepEqual([...seenSizes], ['384x192'], 'keeps requested DIP size constant without fractional getBounds inflation');
+    assert.equal(cat.messages.get('pet:update').side, 'left', 'keeps layout side locked mid-drag to prevent 150px origin oscillation');
+
+    assert.equal(await cat.invoke('drag-end'), true);
+    assert.equal(globalThis.shapePaused, false, 'resumes ShapeNotify after drag finishes');
+    assert.deepEqual(readUnifiedConfig().characterPosition, { x: 46, y: 300 });
+    assert.equal(cat.messages.get('pet:update').side, 'right', 'flips layout side cleanly once on drop near left edge');
+  `);
+
+  runDesktopMain(t, { side: 'left', scale: 0.6, characterPosition: { x: 600, y: 300 } }, `
+    assert.equal(cat.invoke('init').hostDragCursor, false);
+    cat.send('drag-start', { x: 600, y: 300 });
+    cat.send('drag-move', { x: 40, y: 300 });
+    assert.equal(cat.messages.get('pet:update').side, 'right', 'preserves immediate mid-drag side flip on non-Linux platforms');
+    assert.equal(await cat.invoke('drag-end', { x: 40, y: 300 }), true);
+  `, {}, `Object.defineProperty(process, 'platform', { value: 'win32' });`);
 });
 
 test('desktop reloads a crashed renderer twice and quits cleanly when the only requested window cannot recover', t => {

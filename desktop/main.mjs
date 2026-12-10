@@ -118,6 +118,9 @@ async function start() {
   let ringsRevealed = false;
   let nearEdge = false;
   let drag;
+  let dragMoveTimer;
+  let lastDragMoveAt = 0;
+  const dragFrameMs = 16;
   let patCount = 0;
   let sleepyTapCount = 0;
   let current;
@@ -328,8 +331,26 @@ async function start() {
 
   function placeOverlay(overlay, bounds, scale, display) {
     const { window, page, input } = overlay;
-    window.setBounds(bounds);
-    const actual = window.getBounds();
+    let actual;
+    if (x11) {
+      const prev = overlay.requestedBounds;
+      const sameBounds = Boolean(prev && overlay.displayId === display.id &&
+        prev.x === bounds.x && prev.y === bounds.y && prev.width === bounds.width && prev.height === bounds.height);
+      actual = overlay.actualBounds;
+      if (!sameBounds || !actual) {
+        const normalized = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+        overlay.requestedBounds = normalized;
+        overlay.displayId = display.id;
+        window.setBounds(normalized);
+        // On X11, ConfigureNotify is asynchronous so a synchronous getBounds() right after
+        // setBounds() returns the previous frame's position and rounds fractional-DPI sizes up.
+        actual = normalized;
+        overlay.actualBounds = actual;
+      }
+    } else {
+      window.setBounds(bounds);
+      actual = window.getBounds();
+    }
     input.place(actual, scale, display.scaleFactor || 1);
     if (overlay.scale !== scale) {
       page.setZoomFactor(scale);
@@ -346,20 +367,27 @@ async function start() {
     const { bounds, center, scale, ring } = placement;
     const actual = placeOverlay(overlay, bounds, scale, display);
     overlay.center = center;
-    overlay.ring = { x: ring.x + (bounds.x - actual.x) / scale, y: ring.y + (bounds.y - actual.y) / scale };
-    if (!overlay.loading && !overlay.page.isCrashed()) overlay.page.send('pet:ring-layout', overlay.ring);
+    const nextRing = { x: ring.x + (bounds.x - actual.x) / scale, y: ring.y + (bounds.y - actual.y) / scale };
+    const ringChanged = !overlay.ring || overlay.ring.x !== nextRing.x || overlay.ring.y !== nextRing.y;
+    overlay.ring = nextRing;
+    if (ringChanged && !overlay.loading && !overlay.page.isCrashed()) overlay.page.send('pet:ring-layout', overlay.ring);
   }
 
   function place(target = presentation.characterPosition, display, dragging = false) {
     const petDisplay = display ?? (target ? screen.getDisplayNearestPoint(target) : screen.getPrimaryDisplay());
     const workArea = petDisplay.workArea;
-    const config = { ...presentation, showPet: true, showQuotaRing: false, showContextRing: false, contourEdges: true };
+    const lockSide = x11 && dragging;
+    const config = {
+      ...presentation, showPet: true, showQuotaRing: false, showContextRing: false, contourEdges: true,
+      ...(lockSide && { lockSide: true })
+    };
+    const referenceSide = lockSide ? layoutSide : config.side;
     // A saved point is the stage anchor in screen DIPs. Convert it using the
     // destination zoom so changing size or display does not shift the anchor.
-    const { scale } = placeDesktopWindow(null, workArea, config);
-    const offset = desktopAnchorPoint({ x: 0, y: 0 }, config.side, scale, config);
+    const { scale } = placeDesktopWindow(null, workArea, config, referenceSide);
+    const offset = desktopAnchorPoint({ x: 0, y: 0 }, referenceSide, scale, config);
     const origin = target && { x: target.x - offset.x, y: target.y - offset.y };
-    const { side, ...bounds } = placeDesktopWindow(origin, workArea, config);
+    const { side, ...bounds } = placeDesktopWindow(origin, workArea, config, referenceSide);
     const changedSide = layoutSide !== side;
     layoutSide = side;
     windowScale = bounds.scale;
@@ -794,13 +822,28 @@ async function start() {
     ]);
   }
 
-  function moveDrag(overlay, cursor) {
-    if (drag?.overlay !== overlay || !validScreenPoint(cursor)) return;
-    const dx = cursor.x - drag.cursor.x;
-    const dy = cursor.y - drag.cursor.y;
-    const started = !drag.moving && Math.hypot(dx, dy) >= 5;
+  function resolveDragSample(point) {
+    if (validScreenPoint(point)) {
+      return { cursor: point, dx: point.x - drag.cursor.x, dy: point.y - drag.cursor.y, hostSample: false };
+    }
+    if (point === undefined && x11) {
+      const live = screen.getCursorScreenPoint();
+      if (!validScreenPoint(live)) return null;
+      return { cursor: live, dx: live.x - drag.hostCursor.x, dy: live.y - drag.hostCursor.y, hostSample: true };
+    }
+    return null;
+  }
+
+  function applyDragMove(overlay, point) {
+    if (drag?.overlay !== overlay) return;
+    const sample = resolveDragSample(point);
+    if (!sample) return;
+    const { cursor, dx, dy, hostSample } = sample;
+    const started = !drag.moving && (hostSample || Math.hypot(dx, dy) >= 5);
+    if (started) inputShape?.setPaused?.(true);
     drag.moving ||= started;
     if (!drag.moving) return;
+    lastDragMoveAt = Date.now();
     const target = { x: Math.round(drag.position.x + dx), y: Math.round(drag.position.y + dy) };
     const display = screen.getDisplayNearestPoint({ x: Math.round(cursor.x), y: Math.round(cursor.y) });
     if (drag.character) {
@@ -809,13 +852,47 @@ async function start() {
     } else placeRing(overlay.kind, target, display);
   }
 
+  function moveDrag(overlay, point) {
+    if (drag?.overlay !== overlay) return;
+    if (!x11) {
+      applyDragMove(overlay, point);
+      return;
+    }
+    if (point !== undefined && !validScreenPoint(point)) return;
+    const elapsed = Date.now() - lastDragMoveAt;
+    if (!drag.moving || elapsed >= dragFrameMs) {
+      clearTimeout(dragMoveTimer);
+      dragMoveTimer = undefined;
+      drag.hasPendingPoint = false;
+      drag.pendingPoint = undefined;
+      applyDragMove(overlay, point);
+      return;
+    }
+    drag.pendingPoint = point;
+    drag.hasPendingPoint = true;
+    if (!dragMoveTimer) {
+      dragMoveTimer = setTimeout(() => {
+        dragMoveTimer = undefined;
+        if (!drag || drag.overlay !== overlay || !drag.hasPendingPoint) return;
+        const nextPoint = drag.pendingPoint;
+        drag.hasPendingPoint = false;
+        drag.pendingPoint = undefined;
+        applyDragMove(overlay, nextPoint);
+      }, dragFrameMs - elapsed);
+    }
+  }
+
   function endDrag() {
     const finished = drag;
     if (!finished) return false;
+    clearTimeout(dragMoveTimer);
+    dragMoveTimer = undefined;
     drag = null;
+    inputShape?.setPaused?.(false);
     finished.overlay.input.capture(false);
     finished.overlay.input.poll(screen.getCursorScreenPoint());
     if (finished.moving) {
+      if (x11 && finished.character) placementPending = true;
       const { kind, center } = finished.overlay;
       try {
         if (!setUnifiedConfig({ [desktopPositionKeys[kind]]: finished.character ? petAnchor : center })) {
@@ -867,7 +944,7 @@ async function start() {
 
   handle('pet:init', ({ kind, ring }) => {
     update();
-    return { ...stateFor(kind), kind, ring, name: character.name, sidebarWidth,
+    return { ...stateFor(kind), kind, ring, hostDragCursor: x11, name: character.name, sidebarWidth,
       actions: kind === 'character' ? assets.actions : [],
       quote: kind === 'character' && currentQuote?.expiresAt > Date.now() ? currentQuote : undefined };
   });
@@ -956,8 +1033,13 @@ async function start() {
   listen('pet:drag-start', (overlay, cursor) => {
     if (drag || !overlay.window.isVisible() || !validScreenPoint(cursor)) return;
     const character = overlay.kind === 'character';
-    drag = { overlay, cursor, position: character ? petAnchor : overlay.center,
-      moving: false, character, before: current?.action.id };
+    const hostStart = x11 ? screen.getCursorScreenPoint() : null;
+    drag = {
+      overlay, cursor,
+      hostCursor: validScreenPoint(hostStart) ? hostStart : cursor,
+      position: character ? petAnchor : overlay.center,
+      moving: false, character, before: current?.action.id
+    };
     overlay.input.capture(true);
     overlay.input.poll(drag.cursor);
   }, null);
@@ -965,7 +1047,11 @@ async function start() {
   listen('pet:drag-cancel', overlay => { if (drag?.overlay === overlay) endDrag(); }, null);
   handle('pet:drag-end', (overlay, point) => {
     if (drag?.overlay !== overlay) return false;
-    moveDrag(overlay, point);
+    clearTimeout(dragMoveTimer);
+    dragMoveTimer = undefined;
+    drag.hasPendingPoint = false;
+    drag.pendingPoint = undefined;
+    applyDragMove(overlay, point);
     return endDrag();
   });
 
@@ -982,6 +1068,7 @@ async function start() {
     clearInterval(updateTimer);
     clearInterval(inputTimer);
     clearTimeout(dockHideTimer);
+    clearTimeout(dragMoveTimer);
     clearInterval(heartbeatTimer);
     clearInterval(quitTimer);
     stopWatchdog?.();
@@ -989,6 +1076,7 @@ async function start() {
   });
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, () => {
+      for (const overlay of overlays.values()) overlay.requestedBounds = undefined;
       if (!windowsReady || exiting) return;
       if (drag) placementPending = true;
       else place();
