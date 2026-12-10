@@ -310,11 +310,11 @@ export function connectX11InputShape({
                 packet = encodeShapeInputRectangles(shapeOpcode, id, rects.slice(0, maxRects));
                 desiredPackets.set(id, packet);
               }
-              socket.write(packet);
               if (shapeEventBase && !selectedWindows.has(id)) {
                 selectedWindows.add(id);
                 socket.write(encodeSelectShapeInput(shapeOpcode, id, true));
               }
+              socket.write(packet);
               return true;
             },
             setPaused(nextPaused) {

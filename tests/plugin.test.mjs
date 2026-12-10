@@ -5003,9 +5003,16 @@ test('X11 input shape subscribes to ShapeNotify and coalesces ShapeInput restora
   const ringXid = 0x2000005;
   assert.equal(client.setRectangles(ringXid, [{ x: 108, y: 139, width: 39, height: 39 }]), true);
 
-  assert.ok(writes.some(buf => buf[0] === 129 && buf[1] === 6 && buf.readUInt32LE(4) === ringXid && buf[8] === 1),
-    'subscribes to X11 ShapeNotify events on the window');
+  assert.equal(writes.length, 4);
+  assert.equal(writes[2][0], 129);
+  assert.equal(writes[2][1], 6, 'sends SelectInput before the first setRectangles packet');
+  assert.equal(writes[2].readUInt32LE(4), ringXid);
+  assert.equal(writes[2][8], 1);
+  assert.equal(writes[3][0], 129);
+  assert.equal(writes[3][1], 1, 'sends ShapeRectangles right after SelectInput');
+  const selectWrites = () => writes.filter(buf => buf[0] === 129 && buf[1] === 6).length;
   const rectWrites = () => writes.filter(buf => buf[0] === 129 && buf[1] === 1).length;
+  assert.equal(selectWrites(), 1);
   assert.equal(rectWrites(), 1);
 
   const makeShapeNotify = ({ xid, shaped, width = 255, height = 318, kind = 2 }) => {
@@ -5036,6 +5043,7 @@ test('X11 input shape subscribes to ShapeNotify and coalesces ShapeInput restora
   assert.equal(rectWrites(), 3);
 
   assert.equal(client.setRectangles(ringXid, null), true);
+  assert.equal(selectWrites(), 1, 'sends SelectInput only once per XID');
   socket.emit('data', makeShapeNotify({ xid: ringXid, shaped: 0 }));
   await new Promise(resolve => setTimeout(resolve, 35));
   assert.equal(rectWrites(), 3);
