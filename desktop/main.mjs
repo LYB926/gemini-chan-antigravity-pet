@@ -121,6 +121,7 @@ async function start() {
   let dragMoveTimer;
   let lastDragMoveAt = 0;
   const dragFrameMs = 16;
+  const x11CalibrateMs = 80;
   let patCount = 0;
   let sleepyTapCount = 0;
   let current;
@@ -329,6 +330,54 @@ async function start() {
     inputTimer = setInterval(pollInput, interval);
   }
 
+  function clearOverlayCalibration(overlay) {
+    if (overlay.calibrateTimer) {
+      clearTimeout(overlay.calibrateTimer);
+      overlay.calibrateTimer = undefined;
+    }
+  }
+
+  function calibrateOverlayBounds(overlay) {
+    overlay.calibrateTimer = undefined;
+    if (!x11 || exiting || drag || overlay.window.isDestroyed() || !overlay.window.isVisible()) return;
+    const requested = overlay.requestedBounds;
+    if (!requested) return;
+    const live = overlay.window.getBounds();
+    if (!Number.isFinite(live?.x) || !Number.isFinite(live?.y)) return;
+    // Ignore <= 1 DIP fractional-scale pixel rounding; calibrate only when the WM clamped the window.
+    if (Math.abs(live.x - requested.x) <= 1 && Math.abs(live.y - requested.y) <= 1) return;
+    const calibrated = { x: live.x, y: live.y, width: requested.width, height: requested.height };
+    overlay.actualBounds = calibrated;
+    overlay.requestedBounds = calibrated;
+    const scale = overlay.scale ?? windowScale ?? 1;
+    const display = screen.getDisplayNearestPoint({ x: calibrated.x, y: calibrated.y });
+    overlay.input.place(calibrated, scale, display.scaleFactor || 1);
+    overlay.input.poll(screen.getCursorScreenPoint());
+    if (overlay.kind === 'character') {
+      position = calibrated;
+      const config = { ...presentation, showPet: true, showQuotaRing: false, showContextRing: false, contourEdges: true };
+      petAnchor = desktopAnchorPoint(calibrated, layoutSide, scale, config);
+    } else if (overlay.ringTargetBounds && overlay.ringBase) {
+      const nextRing = {
+        x: overlay.ringBase.x + (overlay.ringTargetBounds.x - calibrated.x) / scale,
+        y: overlay.ringBase.y + (overlay.ringTargetBounds.y - calibrated.y) / scale
+      };
+      const ringChanged = !overlay.ring || overlay.ring.x !== nextRing.x || overlay.ring.y !== nextRing.y;
+      overlay.ring = nextRing;
+      if (ringChanged && !overlay.loading && !overlay.page.isCrashed()) {
+        overlay.page.send('pet:ring-layout', overlay.ring);
+      }
+    }
+  }
+
+  function scheduleOverlayCalibration(overlay) {
+    if (!x11) return;
+    clearOverlayCalibration(overlay);
+    if (drag) return;
+    overlay.calibrateTimer = setTimeout(() => calibrateOverlayBounds(overlay), x11CalibrateMs);
+    overlay.calibrateTimer.unref?.();
+  }
+
   function placeOverlay(overlay, bounds, scale, display) {
     const { window, page, input } = overlay;
     let actual;
@@ -346,6 +395,7 @@ async function start() {
         // setBounds() returns the previous frame's position and rounds fractional-DPI sizes up.
         actual = normalized;
         overlay.actualBounds = actual;
+        scheduleOverlayCalibration(overlay);
       }
     } else {
       window.setBounds(bounds);
@@ -365,6 +415,8 @@ async function start() {
     presentation.scale, presentation.edgeInset)) {
     const overlay = overlays.get(kind);
     const { bounds, center, scale, ring } = placement;
+    overlay.ringTargetBounds = bounds;
+    overlay.ringBase = ring;
     const actual = placeOverlay(overlay, bounds, scale, display);
     overlay.center = center;
     const nextRing = { x: ring.x + (bounds.x - actual.x) / scale, y: ring.y + (bounds.y - actual.y) / scale };
@@ -905,6 +957,11 @@ async function start() {
       }
     }
     if (finished.moving || placementPending) update({ interactive: finished.character, forceConfig: true });
+    if (x11 && finished.moving) {
+      for (const item of overlays.values()) {
+        if (item.requestedBounds) scheduleOverlayCalibration(item);
+      }
+    }
     return finished.moving;
   }
 
@@ -1069,6 +1126,7 @@ async function start() {
     clearInterval(inputTimer);
     clearTimeout(dockHideTimer);
     clearTimeout(dragMoveTimer);
+    for (const overlay of overlays.values()) clearOverlayCalibration(overlay);
     clearInterval(heartbeatTimer);
     clearInterval(quitTimer);
     stopWatchdog?.();
@@ -1076,7 +1134,10 @@ async function start() {
   });
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(event, () => {
-      for (const overlay of overlays.values()) overlay.requestedBounds = undefined;
+      for (const overlay of overlays.values()) {
+        clearOverlayCalibration(overlay);
+        overlay.requestedBounds = undefined;
+      }
       if (!windowsReady || exiting) return;
       if (drag) placementPending = true;
       else place();

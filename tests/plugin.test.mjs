@@ -5805,7 +5805,11 @@ test('Linux X11 drag uses host cursor without coordinate feedback, throttles mov
     cat.setBounds = bounds => {
       setBoundsCalls++;
       seenSizes.add(bounds.width + 'x' + bounds.height);
-      origSetBounds({ x: cat.bounds?.x ?? bounds.x, y: cat.bounds?.y ?? bounds.y, width: bounds.width + 1, height: bounds.height + 1 });
+      const stale = cat.bounds ?? bounds;
+      origSetBounds({ x: stale.x, y: stale.y, width: bounds.width + 1, height: bounds.height + 1 });
+      queueMicrotask(() => {
+        origSetBounds({ x: bounds.x + 1, y: bounds.y, width: bounds.width + 1, height: bounds.height + 1 });
+      });
     };
 
     screen.point = { x: 600, y: 300 };
@@ -5820,10 +5824,50 @@ test('Linux X11 drag uses host cursor without coordinate feedback, throttles mov
     assert.deepEqual([...seenSizes], ['384x192'], 'keeps requested DIP size constant without fractional getBounds inflation');
     assert.equal(cat.messages.get('pet:update').side, 'left', 'keeps layout side locked mid-drag to prevent 150px origin oscillation');
 
+    // Fast release while a throttled drag-move is pending immediately flushes the live release cursor.
+    screen.point = { x: 40, y: 312 };
+    cat.send('drag-move');
     assert.equal(await cat.invoke('drag-end'), true);
     assert.equal(globalThis.shapePaused, false, 'resumes ShapeNotify after drag finishes');
-    assert.deepEqual(readUnifiedConfig().characterPosition, { x: 46, y: 300 });
+    assert.deepEqual(readUnifiedConfig().characterPosition, { x: 46, y: 312 });
     assert.equal(cat.messages.get('pet:update').side, 'right', 'flips layout side cleanly once on drop near left edge');
+
+    // Drag cancellation mid-drag clears pending throttle timer and unpauses ShapeNotify.
+    screen.point = { x: 46, y: 312 };
+    cat.send('drag-start', { x: 46, y: 312 });
+    screen.point = { x: 220, y: 312 };
+    cat.send('drag-move');
+    screen.point = { x: 260, y: 312 };
+    cat.send('drag-move');
+    assert.equal(globalThis.shapePaused, true);
+    cat.send('drag-cancel');
+    assert.equal(globalThis.shapePaused, false, 'resumes ShapeNotify on drag cancellation');
+    const callsAfterCancel = setBoundsCalls;
+    await delay(100);
+    assert.equal(setBoundsCalls, callsAfterCancel, 'ignores 1-DIP fractional rounding and fires no extra setBounds');
+
+    // Bounded post-drag WM-clamp calibration realigns ring layout & cache once without re-calling setBounds.
+    let quotaSetBoundsCalls = 0;
+    const origQuotaSetBounds = quota.setBounds.bind(quota);
+    quota.setBounds = bounds => {
+      quotaSetBoundsCalls++;
+      const stale = quota.bounds ?? bounds;
+      origQuotaSetBounds({ x: stale.x, y: stale.y, width: bounds.width + 1, height: bounds.height + 1 });
+      queueMicrotask(() => {
+        // Simulate WM panel strut clamping the window upward by 30 DIPs.
+        origQuotaSetBounds({ x: bounds.x, y: bounds.y - 30, width: bounds.width + 1, height: bounds.height + 1 });
+      });
+    };
+    const qStart = { x: 500, y: 500 };
+    screen.point = qStart;
+    quota.send('drag-start', qStart);
+    screen.point = { x: 520, y: 540 };
+    quota.send('drag-move');
+    assert.equal(await quota.invoke('drag-end'), true);
+    const beforeCalibrateRingY = quota.messages.get('pet:ring-layout').y;
+    const callsBeforeCalibrate = quotaSetBoundsCalls;
+    await eventually(() => quota.messages.get('pet:ring-layout').y === beforeCalibrateRingY + 30 / quota.scale);
+    assert.equal(quotaSetBoundsCalls, callsBeforeCalibrate, 'post-drag WM calibration is bounded and does not re-issue setBounds');
   `);
 
   runDesktopMain(t, { side: 'left', scale: 0.6, characterPosition: { x: 600, y: 300 } }, `
