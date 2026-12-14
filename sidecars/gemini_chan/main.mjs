@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, watchFile } from 'node:fs';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverSkinPacks, resolveActiveSkinId, resolveCharacterAssets } from '../../scripts/asset-resolver.mjs';
 import { createDesktopController } from '../../scripts/desktop-pet.mjs';
@@ -238,7 +238,10 @@ function contextFor(data, hook, now, activate = false) {
   const id = paneConversation(data);
   const activeHook = isConversationId(hook?.conversationId) ? hook : hook?.contextActivity;
   const selected = id === undefined ? readActiveConversation(undefined, undefined, now) : id;
-  const target = contextSource.select(selected, activeHook, hostAppDataDir);
+  const hookAppDataDir = id === undefined && typeof activeHook?.appDataDir === 'string' &&
+    isAbsolute(activeHook.appDataDir) && (!selected || activeHook.conversationId === selected)
+    ? activeHook.appDataDir : undefined;
+  const target = contextSource.select(selected, activeHook, hookAppDataDir ?? hostAppDataDir);
   const activity = activeHook?.eventId ?? activeHook?.updatedAt;
   const activatedAt = data?.activatedAt ?? now;
   const newActivation = activate && (lastContextActivation?.id !== id ||

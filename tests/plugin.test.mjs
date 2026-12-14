@@ -28,6 +28,8 @@ import { boundQuotaTier, emptyQuota, lowQuotaThreshold, parseQuota, quotaPool, q
 import { fetchAgyQuota, resolveAgyExecutable } from '../sidecars/gemini_chan/quota-client.mjs';
 import { formatCountdown, formatPercent, normalizeWeeklyQuotaDays, normalizeWeeklyQuotaSegments, quotaMeterCopy, renderQuotaMeter, weeklyQuotaMeter } from '../sidecars/gemini_chan/quota-format.mjs';
 import { characterPack, createAntigravityAdapter } from '../desktop/adapters/antigravity.mjs';
+import { resolveHookAppDataDir } from '../scripts/context-engine.mjs';
+import { createDesktopQuotaPoller, hasActiveSidecarQuota, preferredActiveUsageHome } from '../desktop/quota-fallback.mjs';
 import { actionPlaybackRate, createActionPlayback, createTokenReward, createVideoSlots, dragAction, dragInteracts } from '../desktop/action-playback.mjs';
 import { createToyRenderer, createWandPhysics, featherGesture } from '../desktop/toy-renderer.mjs';
 import { loadCharacter } from '../desktop/character-loader.mjs';
@@ -6149,11 +6151,21 @@ function runDesktopMain(t, config, scenario, firstLoads = {}, beforeImport = '')
       };
     }
   `);
+  const quotaClientUrl = 'data:text/javascript,' + encodeURIComponent(`
+    export async function fetchAgyQuota(options) {
+      return typeof globalThis.mockQuota === 'function'
+        ? await globalThis.mockQuota(options)
+        : (globalThis.mockQuota ?? { available: false, windows: {} });
+    }
+  `);
   const loader = `
     export function resolve(name, context, next) {
       if (name === 'electron') return { url: ${JSON.stringify(electronUrl)}, shortCircuit: true };
       if (name === './x11-input-shape.mjs' && context.parentURL.endsWith('/desktop/main.mjs')) {
         return { url: ${JSON.stringify(shapeUrl)}, shortCircuit: true };
+      }
+      if (name === '../sidecars/gemini_chan/quota-client.mjs' && context.parentURL.endsWith('/desktop/quota-fallback.mjs')) {
+        return { url: ${JSON.stringify(quotaClientUrl)}, shortCircuit: true };
       }
       return next(name, context);
     }
@@ -7322,4 +7334,141 @@ test('desktop waits out a completion clip across 22:00 and saves outfit choices 
     assert.equal(readUnifiedConfig().skin, 'pajamas');
     assert.equal(cat.invoke('init').activeSkinId, 'pajamas');
   `, {}, pajamasFixture);
+});
+
+test('hook-bridge records session appDataDir so desktop CTX resolves isolated transcripts without GUI cross-talk', t => {
+  const { runtime } = bridge(t);
+  const stateFile = join(runtime, 'state.json');
+  const isolatedHost = join(runtime, 't3/providers/antigravity/abc/antigravity-acp');
+  const guiHost = join(runtime, 'gui-antigravity');
+  const convId = 'acp-session-42';
+  const logsDir = join(isolatedHost, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  mkdirSync(join(guiHost, 'brain'), { recursive: true });
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  writeFileSync(transcriptPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Hello' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 42000, cache_read_tokens: 38000, output_tokens: 1200 })
+  ].join('\n') + '\n');
+
+  assert.equal(resolveHookAppDataDir({ transcriptPath }), isolatedHost);
+  assert.equal(resolveHookAppDataDir({ conversationId: convId }, { ANTIGRAVITY_APP_DATA_DIR: isolatedHost, ANTIGRAVITY_CONVERSATION_ID: 'other' }), null);
+  assert.equal(resolveHookAppDataDir({ transcriptPath: 'relative/brain/a/transcript.jsonl' }, {}), null);
+
+  const hookRun = spawnSync(process.execPath, [join(root, 'scripts/hook-bridge.mjs')], {
+    input: JSON.stringify({ hookEventName: 'PreToolUse', conversationId: convId, transcriptPath, toolCall: { name: 'run_command' } }),
+    env: { ...process.env, GEMINI_CHAN_DATA_DIR: runtime, GEMINI_CHAN_DISABLE_AUTOSTART: '1', ANTIGRAVITY_APP_DATA_DIR: '' },
+    encoding: 'utf8', timeout: 5000
+  });
+  assert.equal(hookRun.status, 0);
+  const stored = readJson(stateFile);
+  assert.equal(stored.sessions[convId].appDataDir, isolatedHost);
+
+  const now = Date.now(), activeFile = join(runtime, 'active-conversation.json'), contextFile = join(runtime, 'context-snapshot.json');
+  writeJson(activeFile, { conversationId: 'old-gui', appDataDir: guiHost, activatedAt: now - 30_000, updatedAt: now - 30_000 });
+  writeJson(contextFile, {
+    context: { conversationId: convId, available: false, isEmpty: true, usedTokens: 0, etag: 'stale' },
+    appDataDir: guiHost, activity: stored.sessions[convId].eventId, updatedAt: now
+  });
+
+  const adapter = createAntigravityAdapter(loadCharacter({ ...characterPack, skin: 'default' }), {
+    stateFile, quotaFile: join(runtime, 'quota-snapshot.json'), refreshFile: join(runtime, 'quota-refresh.json'),
+    activeConversationFile: activeFile, contextFile, clock: () => now
+  });
+  const snap = adapter.snapshot(false, 'gemini:5h', true);
+  assert.equal(snap.conversationId, convId);
+  assert.equal(snap.context.usedTokens, 81200);
+});
+
+test('desktop quota fallback yields to active sidecar, follows isolated usage-home tokens, retries failures, and wires desktop main', async t => {
+  const { runtime } = bridge(t);
+  const home = join(runtime, 'home');
+  const providerDir = join(home, '.t3/userdata/providers/antigravity/prov-live');
+  const acpAppData = join(providerDir, 'antigravity-acp'), usageHome = join(providerDir, 'usage-home');
+  mkdirSync(acpAppData, { recursive: true });
+  mkdirSync(join(usageHome, '.gemini/antigravity-cli'), { recursive: true });
+  writeFileSync(join(usageHome, '.gemini/antigravity-cli/antigravity-oauth-token'), 'oauth-token', { mode: 0o600 });
+
+  const fakeAgy = join(runtime, 'agy');
+  const payload = JSON.stringify(usagePayload({
+    buckets: [usageBucket('gemini-weekly', 0.71, late), usageBucket('gemini-5h', 0.91, late)]
+  }));
+  writeFileSync(fakeAgy, `#!/bin/sh
+if [ "$HOME" = '${usageHome}' ] && [ -n "$SSH_TTY" ] && [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ "$XDG_CONFIG_HOME" = '${usageHome}/.config' ] && [ "$1" = "usage" ]; then
+  printf '%s\\n' '${payload}'; exit 0
+fi
+echo 'Please sign in' >&2; exit 1
+`, { mode: 0o755 });
+
+  assert.equal(resolveAgyExecutable({ env: { GEMINI_CHAN_AGY_BIN: fakeAgy, PATH: '' }, home: runtime, platform: 'linux' }), fakeAgy);
+  assert.equal(resolveAgyExecutable({ env: { GEMINI_CHAN_AGY_BIN: 'rel/agy', PATH: '' }, home: runtime, platform: 'linux' }), undefined);
+
+  const hostEnv = { HOME: home, PATH: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' };
+  assert.deepEqual(await fetchAgyQuota({ executable: fakeAgy, home, platform: 'linux', env: hostEnv }), emptyQuota);
+  const isolatedQuota = await fetchAgyQuota({ executable: fakeAgy, home, usageHome, platform: 'linux', env: hostEnv });
+  assert.equal(isolatedQuota.windows.geminiWeekly.fraction, 0.71);
+
+  const stateFile = join(runtime, 'state.json'), activeFile = join(runtime, 'active-conversation.json');
+  const quotaFile = join(runtime, 'quota-snapshot.json');
+  let now = 1_700_000_000_000;
+  const seenHomes = [];
+  const poller = createDesktopQuotaPoller({
+    quotaFile, stateFile, activeConversationFile: activeFile, home, env: hostEnv, clock: () => now,
+    fetchQuota: ({ signal, usageHome: candidate }) => {
+      seenHomes.push(candidate ?? null);
+      return fetchAgyQuota({ executable: fakeAgy, signal, home, usageHome: candidate, platform: 'linux', env: hostEnv });
+    }
+  });
+
+  // Yields completely while an IDE sidecar heartbeat is fresh
+  writeJson(quotaFile, { quota: emptyQuota, quotaUpdatedAt: 0, updatedAt: now - 5_000 });
+  assert.equal(hasActiveSidecarQuota(readJson(quotaFile), now), true);
+  assert.equal(await poller.refresh({ force: true }), false);
+  assert.equal(seenHomes.length, 0);
+
+  // Active T3 session queries its sibling usage-home directly on try #1
+  now += 25_000;
+  writeJson(stateFile, { latestConversationId: 'c1', sessions: { c1: { conversationId: 'c1', appDataDir: acpAppData, updatedAt: now } } });
+  assert.equal(preferredActiveUsageHome({ stateFile, activeConversationFile: activeFile, now }), usageHome);
+  assert.equal(await poller.refresh({ force: false }), true);
+  assert.deepEqual(seenHomes, [usageHome]);
+  assert.equal(readJson(quotaFile).source, 'desktop');
+
+  // Native agy session tries default HOME first, then falls back to usage-home when signed out
+  seenHomes.length = 0;
+  now += 5_000;
+  writeJson(stateFile, { latestConversationId: 'c2', sessions: { c2: { conversationId: 'c2', appDataDir: join(home, '.gemini/antigravity'), updatedAt: now } } });
+  assert.equal(preferredActiveUsageHome({ stateFile, activeConversationFile: activeFile, now }), null);
+  assert.equal(await poller.refresh({ force: true }), true);
+  assert.deepEqual(seenHomes, [null, usageHome]);
+  poller.stop();
+
+  // Aborts cleanly on stop and retries transient failures
+  let aborted = false, attempts = 0;
+  const abortPoller = createDesktopQuotaPoller({
+    quotaFile: join(runtime, 'abort.json'), stateFile, clock: () => now,
+    fetchQuota: ({ signal }) => new Promise(r => signal.addEventListener('abort', () => { aborted = true; r(emptyQuota); }, { once: true }))
+  });
+  const pending = abortPoller.refresh({ force: true });
+  abortPoller.stop();
+  assert.equal(await pending, false);
+  assert.equal(aborted, true);
+
+  const retryFile = join(runtime, 'retry.json');
+  const retryPoller = createDesktopQuotaPoller({
+    quotaFile: retryFile, stateFile, home: join(runtime, 'empty'), env: {}, clock: () => now, retryIntervalMs: 20,
+    fetchQuota: async () => (++attempts >= 2 ? isolatedQuota : emptyQuota)
+  });
+  retryPoller.start();
+  for (let i = 0; i < 40 && !readJson(retryFile)?.quota?.available; i++) await new Promise(r => setTimeout(r, 10));
+  retryPoller.stop();
+  assert.equal(readJson(retryFile)?.quota?.available, true);
+
+  runDesktopMain(t, { showPet: false, showQuotaRing: true, showContextRing: false }, `
+    const { quotaSnapshotPath } = await import('./scripts/runtime-paths.mjs');
+    await eventually(() => readJson(quotaSnapshotPath)?.quota?.windows?.gemini5h?.fraction === 0.64);
+    globalThis.mockQuota = { available: true, windows: { gemini5h: { fraction: 0.72, resetTime: null } } };
+    quota.send('report-quota');
+    await eventually(() => readJson(quotaSnapshotPath)?.quota?.windows?.gemini5h?.fraction === 0.72);
+  `, {}, `globalThis.mockQuota = { available: true, windows: { gemini5h: { fraction: 0.64, resetTime: null } } };`);
 });

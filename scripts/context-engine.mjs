@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 const fallbackLimit = 512_000;
 const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128 && !/[^\w-]/.test(id);
@@ -20,13 +20,28 @@ function entries(path) {
 }
 
 export function findHostAppDataDir(dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
-  if (!dataDir) return;
+  if (typeof dataDir !== 'string' || !dataDir) return;
   for (let path = resolve(dataDir); ; path = dirname(path)) {
     if (stat(join(path, 'brain'))?.isDirectory()) return path;
-    // The host can start a sidecar before it creates its first brain folder.
-    if (basename(path) === 'sidecar_data') return dirname(path);
+    // The host can start a sidecar or hook before it creates its first brain folder.
+    if (basename(path) === 'sidecar_data' || basename(path) === 'brain') return dirname(path);
     if (path === dirname(path)) return;
   }
+}
+
+export function resolveHookAppDataDir(payload, env = process.env) {
+  for (const candidate of [payload?.transcriptPath, payload?.artifactDirectoryPath]) {
+    const found = typeof candidate === 'string' && isAbsolute(candidate) && findHostAppDataDir(candidate);
+    if (found) return found;
+  }
+  const id = payload?.conversationId ?? payload?.conversation_id;
+  if (env?.ANTIGRAVITY_CONVERSATION_ID && id && env.ANTIGRAVITY_CONVERSATION_ID !== id) return null;
+  for (const candidate of [env?.ANTIGRAVITY_APP_DATA_DIR, env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR]) {
+    const found = typeof candidate === 'string' && isAbsolute(candidate) && findHostAppDataDir(candidate);
+    if (found) return found;
+  }
+  return typeof env?.ANTIGRAVITY_APP_DATA_DIR === 'string' && isAbsolute(env.ANTIGRAVITY_APP_DATA_DIR)
+    ? resolve(env.ANTIGRAVITY_APP_DATA_DIR) : null;
 }
 
 export function findAppDataDirs({ dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, home = homedir() } = {}) {

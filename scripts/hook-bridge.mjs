@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLogger } from '../desktop/logger.mjs';
+import { resolveHookAppDataDir } from './context-engine.mjs';
 import {
   claimAutoStartAttempt, desktopAutoStartPath, desktopMask, desktopPidPath, desktopRuntimeDir,
   isConversationId, readUnifiedConfig, updateHookState
@@ -27,9 +28,10 @@ function nextState(payload, previous, now) {
   const id = payload.conversationId ?? payload.conversation_id;
   const conversationId = isConversationId(id) ? id : null;
   const eventId = randomUUID();
-  const contextActivity = conversationId && contextEvents.has(event)
-    ? { conversationId, updatedAt: now, eventId } : previous?.contextActivity;
   const old = previous?.conversationId === conversationId ? previous : null;
+  const appDataDir = resolveHookAppDataDir(payload) ?? old?.appDataDir ?? null;
+  const contextActivity = conversationId && contextEvents.has(event)
+    ? { conversationId, updatedAt: now, eventId, ...(appDataDir && { appDataDir }) } : previous?.contextActivity;
   const rawTool = payload.toolCall?.name;
   const tool = typeof rawTool === 'string' && /^[\w.:/-]{1,160}$/.test(rawTool)
     ? rawTool.toLowerCase().replace(/^(?:client:|mcp:[^:]+:|default_api:|cortex_step_type_)+/, '') : null;
@@ -40,7 +42,7 @@ function nextState(payload, previous, now) {
   const stopReason = String(payload.terminationReason || '').toUpperCase()
     .replace(/^EXECUTOR_TERMINATION_REASON_/, '');
   const state = {
-    conversationId, contextActivity, event, state: 'idle', tool: null, updatedAt: now, eventId,
+    conversationId, ...(appDataDir && { appDataDir }), contextActivity, event, state: 'idle', tool: null, updatedAt: now, eventId,
     turnId: old?.turnId ?? null,
     turnStartedAt: old?.turnStartedAt ?? null,
     turnToolCount: old?.turnToolCount ?? 0,
