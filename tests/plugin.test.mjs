@@ -19,6 +19,8 @@ import { createConversationBubbles, createEventBubbles, createSleepTaps, createT
 import { clipTimeoutMs, createClipPlayback, createHookOneShots, createIdleCycle, oneShotMs } from '../sidecars/gemini_chan/idle.mjs';
 import { resolveVideo } from '../sidecars/gemini_chan/video-assets.mjs';
 import { clearDesktopRecord, createDesktopController, currentDesktopHost, electronArgs, electronExecutable, launchDesktopDetached, liveDesktopInstance, watchDesktopParent } from '../scripts/desktop-pet.mjs';
+import { discoverT3CodeConfigDirs, installPlugin, parseInstallArgs, registerPluginInConfig } from '../scripts/install.mjs';
+import { parseDesktopCliArgs, runDesktopCli } from '../scripts/start-desktop.mjs';
 import { desktopMask, desktopPositionKeys, desktopScales, displayKeys, readActiveConversation, readHookState, readJson, readPresentation, readUnifiedConfig,
   reportVisibleConversation, resetDesktopPositions, resolveRuntimeDirectory, setPresentation, setUnifiedConfig, toggleDesktopMask, watchUnifiedConfig, weeklyQuotaDefaults, withFileLock, writeJson } from '../scripts/runtime-paths.mjs';
 import { actionLabel, contextTooltip, languages, normalizeLanguage, t as translate } from '../sidecars/gemini_chan/i18n.mjs';
@@ -1721,6 +1723,72 @@ test('installer copies plugin and desktop sources without Electron dependencies'
   assert.ifError(native.error);
   assert.equal(native.status, 0, native.stderr);
   assert.equal(existsSync(join(nativeRuntime, 'desktop-launcher.json')), false);
+});
+
+test('install.mjs auto-merges into existing T3 Code configs, stays silent without ~/.t3, and start-desktop CLI manages lifecycle', async t => {
+  const { runtime } = bridge(t);
+  const cleanHome = join(runtime, 'clean-home'), cleanOut = [], cleanErr = [];
+  assert.equal(installPlugin({
+    argv: [], home: cleanHome, env: {}, runtimeDir: join(runtime, 'clean-rt'),
+    launcherPath: join(runtime, 'clean-launch.json'), stdout: { write: s => cleanOut.push(s) }, stderr: { write: s => cleanErr.push(s) }
+  }), 0, cleanErr.join(''));
+  assert.deepEqual(cleanErr, []);
+  assert.equal(existsSync(join(cleanHome, '.t3')), false);
+  assert.match(cleanOut.join(''), /Restart Antigravity and open Gemini-chan in the side panel/);
+
+  const home = join(runtime, 'home');
+  const t3ConfigA = join(home, '.t3/userdata/providers/antigravity/prov-a/config');
+  const t3ConfigB = join(home, '.t3/userdata/providers/antigravity/prov-b/config');
+  const customConfig = join(runtime, 'custom-acp/config');
+  mkdirSync(t3ConfigA, { recursive: true });
+  mkdirSync(join(home, '.t3/userdata/providers/antigravity/prov-b/antigravity-acp'), { recursive: true });
+  mkdirSync(customConfig, { recursive: true });
+
+  const pluginsRoot = join(home, '.gemini/config/plugins');
+  writeJson(join(t3ConfigA, 'plugins.json'), {
+    inherits: [{ path: '/shared/plugins.json' }],
+    entries: [{ path: '/other' }, { path: pluginsRoot, include_only: ['other'], exclude: ['gemini-chan', 'blocked'] }]
+  });
+
+  assert.deepEqual(parseInstallArgs([]), { registerConfigs: [], t3Code: 'auto', help: false });
+  assert.deepEqual(discoverT3CodeConfigDirs({ home, env: {} }), [t3ConfigA, t3ConfigB]);
+  assert.equal(installPlugin({
+    argv: ['--no-t3-code'], home, env: {}, runtimeDir: join(runtime, 'rt'), launcherPath: join(runtime, 'l.json'),
+    stdout: { write() {} }, stderr: { write() {} }
+  }), 0);
+  assert.equal(existsSync(join(t3ConfigB, 'plugins.json')), false);
+
+  assert.equal(installPlugin({
+    argv: [`--register-config=${customConfig}`], home, env: {}, runtimeDir: join(runtime, 'rt'),
+    launcherPath: join(runtime, 'l.json'), stdout: { write() {} }, stderr: { write() {} }
+  }), 0);
+  assert.deepEqual(readJson(join(t3ConfigA, 'plugins.json')).entries[1], {
+    path: pluginsRoot, include_only: ['other', 'gemini-chan'], exclude: ['blocked']
+  });
+  for (const dir of [t3ConfigB, customConfig]) {
+    assert.deepEqual(readJson(join(dir, 'plugins.json')), { entries: [{ path: pluginsRoot, include_only: ['gemini-chan'] }] });
+  }
+  registerPluginInConfig(t3ConfigB, pluginsRoot, { home });
+  assert.equal(readJson(join(t3ConfigB, 'plugins.json')).entries.length, 1);
+
+  const configPath = join(runtime, 'unified-config.json');
+  setUnifiedConfig({ showPet: false, showQuotaRing: false, showContextRing: false }, configPath);
+  let running = false, out = [], err = [];
+  const io = {
+    configPath, stdout: { write: s => out.push(s) }, stderr: { write: s => err.push(s) },
+    controller: {
+      status: () => ({ available: true, running }),
+      ensureRunning: async () => ({ available: true, running: (running = true) }),
+      ensureStopped: async () => ({ available: true, running: (running = false) }),
+      toggle: async () => ({ available: true, running: (running = !running) })
+    }
+  };
+  assert.deepEqual(parseDesktopCliArgs(['status', '--json']), { action: 'status', json: true, help: false });
+  assert.equal(await runDesktopCli(['start', '--json'], io), 0);
+  assert.equal(JSON.parse(out.at(-1)).running, true);
+  assert.ok(desktopMask(readUnifiedConfig(configPath)) > 0);
+  assert.equal(await runDesktopCli(['stop'], io), 0);
+  assert.match(out.at(-1), /stopped/i);
 });
 
 test('desktop toggle probes PID liveness, launches once and requests a clean quit', async t => {

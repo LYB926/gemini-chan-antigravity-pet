@@ -100,6 +100,13 @@ Use **Copy desktop install command** in the sidebar when Electron is missing. Pa
 node scripts/setup-desktop.mjs
 ```
 
+### Headless CLI & ACP Hosts (e.g. `agy` CLI, T3 Code)
+
+You can also run the desktop pet without opening the Antigravity IDE sidebar — for example with `agy` CLI in a terminal or headless ACP clients such as **T3 Code**:
+
+- **Hook registration**: `./scripts/install.sh` (or `node scripts/install.mjs`) automatically merges `gemini-chan` into any existing T3 Code Antigravity provider `plugins.json` without duplicating assets (leaving machines without `~/.t3` untouched). For custom ACP config directories, run `node scripts/install.mjs --register-config /path/to/config`.
+- **Command-line control**: Run `node scripts/start-desktop.mjs` (`start | stop | toggle | status`, or `npm run desktop`) to launch or stop the floating pet from a terminal, or enable **Auto-Start with Antigravity** in the right-click menu.
+
 ### Controls & Shortcuts
 
 - Click **Desktop Pet** (**桌宠** in Chinese) in the Gemini-chan sidebar to pause or restore the desktop overlay. If only the rings are visible, the first click shows Gemini-chan alongside the rings.
