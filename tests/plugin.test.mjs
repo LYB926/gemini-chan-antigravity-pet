@@ -3948,6 +3948,25 @@ test('desktop switches at the loop boundary, retains only the latest target, and
     choose('coding', undefined, true);
     a.decode();
   }
+  choose('dangling');
+  assert.equal(b.src, 'dangling.webm');
+  b.decode();
+  b.currentTime = 1.2;
+  choose('idle');
+  assert.equal(a.src, 'idle.webm', 'releasing a drag exits dangling immediately instead of floating until loop end');
+  a.decode();
+  choose('sleeping');
+  assert.equal(b.src, 'sleeping.webm');
+  b.decode();
+  b.currentTime = 2.4;
+  choose('thinking');
+  assert.equal(a.src, 'thinking.webm', 'waking from sleeping starts work or interaction immediately');
+  a.decode();
+  a.currentTime = 1.5;
+  choose('idle');
+  assert.equal(a.loop, false, 'work-to-idle still waits for loop boundary');
+  video.flush();
+  assert.equal(b.src, 'idle.webm', 'flush completes a pending work-to-idle transition immediately when a toy starts');
 });
 
 test('feather wand separates grip and tail inertia and classifies distance, flicks and cooldown', () => {
